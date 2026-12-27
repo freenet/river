@@ -87,6 +87,7 @@ impl RiverApp {
             }
         }
         self.drop_read_held();
+        self.save_inbox();
     }
 
     /// Open the direct-message thread `(room, peer)`. False if the room is gone, or the peer has

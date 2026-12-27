@@ -123,8 +123,10 @@ pub struct RiverApp {
     /// Active in-window pop-up menu requested by Rune on platforms without native pop-up menus
     /// (Linux). Always `None` on macOS and Windows, which show native menus instead.
     pub(crate) popup_menu: Option<rune::PopupMenuRequest>,
-    /// Where the inbox is kept across restarts. `None` in snapshots and tests, and in a shell
-    /// without a config directory: it then lasts for this run.
+    /// The app's config directory, for the inbox. `None` in snapshots and tests, and in a shell
+    /// without one: the inbox then lasts for this run.
+    inbox_dir: Option<std::path::PathBuf>,
+    /// Where the inbox of the node in use is kept across restarts.
     inbox_store: Option<rooms::inbox_store::InboxStore>,
     /// Screen/room/DM/dialog snapshot captured when `popup_menu` opened so any room or screen
     /// transition automatically dismisses a stale menu before it can act on the new view.
@@ -324,6 +326,7 @@ impl RiverApp {
             pending_save: None,
             self_install: None,
             popup_menu: None,
+            inbox_dir: None,
             inbox_store: None,
             popup_menu_context: None,
         }
@@ -418,6 +421,7 @@ impl RiverApp {
             pending_save: None,
             self_install: None,
             popup_menu: None,
+            inbox_dir: None,
             inbox_store: None,
             popup_menu_context: None,
         }
@@ -429,28 +433,32 @@ impl RiverApp {
         self
     }
 
-    /// Keep the inbox (the Mentions & Replies log and how far each room was read) in `dir`, the
-    /// app's config directory, and take up what is there.
-    pub fn with_inbox_in(mut self, dir: Option<&std::path::Path>) -> Self {
-        self.inbox_store = dir.map(rooms::inbox_store::InboxStore::open);
+    /// Keep the inbox (the Mentions & Replies log) in `dir`, the app's config directory, and take
+    /// up what is there.
+    pub fn with_inbox_in(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.inbox_dir = dir;
         self.load_inbox();
         self
     }
 
-    /// Take up what is kept for the node in use.
+    /// Take up the inbox of the node in use.
     fn load_inbox(&mut self) {
-        if let Some(store) = &self.inbox_store {
-            let node = self.chat.node.choice.address.authority();
-            self.chat.inbox.load(store.load(&node));
-        }
+        let Some(dir) = &self.inbox_dir else {
+            return;
+        };
+        let node = &self.chat.node.choice;
+        let dir = rooms::token::node_dir(dir, &node.address.authority(), node.is_existing_node());
+        let (store, held) = rooms::inbox_store::InboxStore::open(&dir);
+        self.chat.inbox.load(held);
+        self.inbox_store = Some(store);
     }
 
-    /// Save the inbox if it changed.
-    fn save_inbox(&mut self) {
-        if let Some(store) = &mut self.inbox_store
-            && let Some(saved) = self.chat.inbox.take_dirty()
+    /// Save the inbox if it changed: every frame, and where a hidden window draws none.
+    pub fn save_inbox(&mut self) {
+        if let Some(store) = &self.inbox_store
+            && let Some(items) = self.chat.inbox.take_dirty()
         {
-            store.save(&self.chat.node.choice.address.authority(), saved);
+            store.save(items);
         }
     }
 
@@ -525,6 +533,7 @@ impl RiverApp {
 
     /// Restart without asking.
     pub(crate) fn restart_now(&mut self) {
+        self.save_inbox();
         self.chat.update.confirm_restart = None;
         self.chat.update.restart_error = None;
         if let Some(u) = &self.updates {
@@ -1230,7 +1239,7 @@ impl RiverApp {
                 self.chat.show_work(work);
                 self.notify_arrivals(arrived, std::time::Instant::now());
                 // Also here: `poll` is not run for an update that arrives while the window is
-                // hidden, and the title and count must still follow.
+                // hidden, and the title and count must still follow, and a mention be kept.
                 self.sync_unread(tx);
             }
             RoomsUpdate::Dms(dms) => {
@@ -1897,7 +1906,7 @@ fn overview_scene(s: &mut RiverApp, caught_up: bool) {
 /// The inbox's Mentions tab: an unread mention, a read reply, and one its room no longer holds,
 /// opened to show what was kept of it.
 fn inbox_mentions_scene(s: &mut RiverApp) {
-    use chat::mentions::{MentionItem, Saved};
+    use chat::mentions::MentionItem;
     overview_scene(s, false);
     let now = s.chat.now;
     let held = s
@@ -1910,6 +1919,7 @@ fn inbox_mentions_scene(s: &mut RiverApp) {
         .unwrap_or_default();
     let item = |room: &str, message: &str, by: &str, ago: u32, text: &str| MentionItem {
         room: room.into(),
+        me: 0,
         message: message.into(),
         author: 0,
         author_name: by.into(),
@@ -1920,24 +1930,21 @@ fn inbox_mentions_scene(s: &mut RiverApp) {
     };
     let gone = "@Sam can you check the draft before Friday? The second half still says the old \
                  dates, and I would rather not send it out twice.";
-    s.chat.inbox.load(Saved {
-        mentions: vec![
-            item("rust-help", &held.0, "Priya", 12, &held.1),
-            item("design-crew", "gone", "Mei", 1500, gone),
-            MentionItem {
-                reply: true,
-                read: true,
-                ..item(
-                    "town-square",
-                    "older",
-                    "Theo",
-                    3100,
-                    "Thanks, that fixed it.",
-                )
-            },
-        ],
-        read: Default::default(),
-    });
+    s.chat.inbox.load(vec![
+        item("rust-help", &held.0, "Priya", 12, &held.1),
+        item("design-crew", "gone", "Mei", 1500, gone),
+        MentionItem {
+            reply: true,
+            read: true,
+            ..item(
+                "town-square",
+                "older",
+                "Theo",
+                3100,
+                "Thanks, that fixed it.",
+            )
+        },
+    ]);
     s.chat.overview_tab = chat::overview::Tab::Mentions;
     s.chat
         .open_mention("design-crew", "gone", std::time::Instant::now());
@@ -3851,10 +3858,10 @@ pub fn spec() -> AppSpec<RiverApp> {
         scenes: SCENES,
         min_size: Some((640.0, 480.0)),
         setup: Some(load_logo),
-        poll: Some(|s, _, tx| {
-            let (read, again) = s.chat.read_mentions_on_screen(s.window_in_front());
+        poll: Some(|s, now, tx| {
+            let (read, again) = s.chat.read_mentions_on_screen(s.window_in_front(), now);
             if again {
-                tx.wake_after(std::time::Duration::from_millis(30));
+                tx.wake_after(std::time::Duration::from_millis(100));
             }
             let popup_changed = s.sync_unread(tx);
             // A send nobody answered says so, on the clock's time and not on a frame count.

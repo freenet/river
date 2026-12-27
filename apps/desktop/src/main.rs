@@ -260,7 +260,7 @@ fn main() {
             startup,
         )
         .with_notifier(Box::new(notifier))
-        .with_inbox_in(inbox_dir.as_deref())
+        .with_inbox_in(inbox_dir)
         .with_background(for_settings)
         .with_window_shown(!windowless_in.load(std::sync::atomic::Ordering::Acquire));
         let app = app.with_log(Arc::new(diagnostics::DesktopLog::new(log_state)));
@@ -312,8 +312,9 @@ fn main() {
             badge.attach(window);
             window_place::attach(window);
         })
-        .on_quit(|_, _| {
+        .on_quit(|s, _| {
             window_place::save_now();
+            s.save_inbox();
             // Before Rune destroys its windows: the icon's message window is one of them, and
             // removing the icon needs it alive. `fast_exit` below is the backstop.
             #[cfg(any(windows, target_os = "macos"))]

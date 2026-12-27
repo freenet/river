@@ -444,6 +444,15 @@ pub enum Proof {
     WaitingForConnection,
 }
 
+/// A room's read position, as the node keeps it for every device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTo {
+    /// The key of the last message read, which the room may no longer show.
+    pub key: String,
+    /// How many of `Room::messages`, from the first, are up to it.
+    pub shown: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Stable across renames; River uses the owner's verifying key.
@@ -462,9 +471,9 @@ pub struct Room {
     pub me_full_id: i64,
     /// Messages that arrived since this device last read the room.
     pub unread: usize,
-    /// The key of the message the node has as the last one read, while the room still shows it.
-    /// `None` also when nothing was read: `unread` is then 0 without meaning "all read".
-    pub read_to: Option<String>,
+    /// How far the node has the room as read. `None` when it was never read: `unread` is then 0
+    /// without meaning "all read".
+    pub read_to: Option<ReadTo>,
     /// The messages (by key) their authors deleted, as far as the room still knows.
     pub deleted: std::collections::BTreeSet<String>,
     /// Why you can't send here, if you can't: the composer says it instead of taking text.

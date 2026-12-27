@@ -193,7 +193,17 @@ impl Chat {
             .is_none_or(|old| (old.time, old.at_time) < (mark.time, mark.at_time));
         if later {
             self.read.insert(key.to_owned(), mark);
+            // The node keeps it, so a restart does not bring the message back as unread.
+            self.report_read_to(key.to_owned(), message.to_owned());
         }
+        let read: std::collections::HashSet<String> = self
+            .rooms
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| r.messages[..=at].iter().map(|m| m.key.clone()).collect())
+            .unwrap_or_default();
+        self.inbox
+            .mark_read(|i| i.room == key && read.contains(&i.message));
         moved || later
     }
 

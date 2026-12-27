@@ -841,7 +841,13 @@ impl LiveRoom {
             // No local identity: nobody on screen is "you".
             None => 0,
         };
-        let unread = self.unread(&shown, me);
+        let read_to = self.read_to(&shown);
+        let unread = read_to.as_ref().map_or(0, |r| {
+            shown[r.shown..]
+                .iter()
+                .filter(|m| Some(m.message.author) != me)
+                .count()
+        });
         let description = state
             .configuration
             .configuration
@@ -897,12 +903,7 @@ impl LiveRoom {
             me: me_id,
             me_full_id: me.map_or(0, |me| me.0.0),
             unread,
-            read_to: self
-                .stored
-                .last_read_message_id
-                .as_ref()
-                .filter(|id| message_ids.contains_key(id))
-                .map(message_key),
+            read_to,
             deleted: state
                 .recent_messages
                 .actions_state
@@ -1006,18 +1007,22 @@ impl LiveRoom {
         }
     }
 
-    /// Messages from others after the last one this user read, as the web UI counts them.
-    fn unread(&self, shown: &[&AuthorizedMessageV1], me: Option<RiverMemberId>) -> usize {
-        let Some(last) = &self.stored.last_read_message_id else {
-            return 0;
-        };
-        let Some(pos) = shown.iter().position(|m| m.id() == *last) else {
-            return 0;
-        };
-        shown[pos + 1..]
+    /// The last message this user read and how many of `shown` are up to it, by the web UI's rule
+    /// (`unread_candidate_messages` in `ui/src/components/app/document_title.rs`): it is looked
+    /// for among all the room's messages, where a deleted one keeps its place, and one the room
+    /// has dropped leaves everything unread, because what the room still holds is newer.
+    fn read_to(&self, shown: &[&AuthorizedMessageV1]) -> Option<model::ReadTo> {
+        let last = self.stored.last_read_message_id.as_ref()?;
+        let all = &self.stored.room_state.recent_messages.messages;
+        let up_to: std::collections::HashSet<RiverMessageId> = all
             .iter()
-            .filter(|m| Some(m.message.author) != me)
-            .count()
+            .position(|m| m.id() == *last)
+            .map(|at| all[..=at].iter().map(|m| m.id()).collect())
+            .unwrap_or_default();
+        Some(model::ReadTo {
+            key: message_key(last),
+            shown: shown.iter().take_while(|m| up_to.contains(&m.id())).count(),
+        })
     }
 
     /// [`NameTags`] for this room's current members, keyed by full member id.

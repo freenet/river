@@ -1,5 +1,5 @@
 //! The Mentions & Replies log: the last [`MAX_ITEMS`] messages, across every room, that mention
-//! you or reply to one of yours, and how far each room was read on this device.
+//! you or reply to one of yours.
 //!
 //! It is kept apart from the rooms because a room holds only its newest messages
 //! (`max_recent_messages`): a mention that arrived while you were away can leave the room before
@@ -11,12 +11,12 @@
 //! first update after a start or a reconnect, which is the one that brings what was sent while you
 //! were away.
 //!
-//! **Read** means the message was on screen in a window in front, or you opened it from the inbox,
-//! or marked it read. Opening its room is not enough: the mention may be further up. A message the
-//! app meets for the first time counts as read when the room's read position is already past it.
-//! Read items stay listed.
+//! **Read** means the message was on screen for a moment in a window in front, or you opened it
+//! from the inbox, or marked it read. Opening its room is not enough: the mention may be further
+//! up. A message the app meets for the first time counts as read when the room's read position
+//! (which the node keeps) is already past it. Read items stay listed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,15 +30,24 @@ pub const MAX_ITEMS: usize = 200;
 /// The most characters of a message kept.
 const SNIPPET_CHARS: usize = 280;
 
-/// How many frames drawn with the same rooms it takes to know what is on screen: one draws them
-/// (scrolled to the end, when that is where the history was), and the next hears what it showed.
-const SETTLE_FRAMES: u8 = 3;
+/// How long, in seconds, a room's history must have been in view with nothing over it before what
+/// it shows counts as seen: a room is drawn at its end before it is scrolled to where it was left,
+/// or to the message asked for.
+const STEADY_SECS: f64 = 0.5;
+
+/// How long, and for how many looks (there can be two in a frame), the rooms must have been the
+/// same: what a frame drew is only heard in the one after it, and new messages can push a mention
+/// out of view.
+const DRAWN_SECS: f64 = 0.1;
+const DRAWN_LOOKS: u8 = 5;
 
 /// One message that mentions you or replies to you.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MentionItem {
     /// `Room::key`.
     pub room: String,
+    /// Who you were in the room (`Room::me_full_id`): an identity can be replaced.
+    pub me: i64,
     /// `Message::key`.
     pub message: String,
     /// The author's `Member::full_id`.
@@ -57,54 +66,22 @@ pub struct MentionItem {
     pub read: bool,
 }
 
-/// How far a room was read: its newest message then.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedMark {
-    /// `Message::key`.
-    pub message: String,
-    /// Its time, never later than when it was read. Used once the room no longer holds it.
-    pub time: u32,
+/// Since when the open room's history has been in view as it is now.
+struct Steady {
+    room: String,
+    since: f64,
+    /// The version of the rooms, since when, and how many looks ago it changed.
+    rev: u64,
+    rev_since: f64,
+    looks: u8,
 }
 
-impl SavedMark {
-    /// The index of the first message of `room` after this mark. Without the marked message,
-    /// that is the first one not older than it: the room drops its oldest messages first, so what
-    /// is left with the very same time came after it.
-    fn first_after(&self, room: &Room) -> usize {
-        match room.messages.iter().position(|m| m.key == self.message) {
-            Some(at) => at + 1,
-            None => room
-                .messages
-                .iter()
-                .position(|m| m.time >= self.time)
-                .unwrap_or(room.messages.len()),
-        }
-    }
-
-    /// How many messages from others `room` holds after this mark.
-    pub fn unread(&self, room: &Room) -> usize {
-        room.messages[self.first_after(room)..]
-            .iter()
-            .filter(|m| m.author != room.me && m.pending.is_none())
-            .count()
-    }
-}
-
-/// What is kept for one node (the rooms are the node's).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Saved {
-    /// Newest first.
-    #[serde(default)]
-    pub mentions: Vec<MentionItem>,
-    /// By `Room::key`.
-    #[serde(default)]
-    pub read: BTreeMap<String, SavedMark>,
-}
-
-/// [`Saved`] in use, and whether it has changed since it was last saved.
+/// The log, and what of the open room is on screen.
 #[derive(Default)]
 pub struct InboxLog {
-    saved: Saved,
+    /// Newest first.
+    items: Vec<MentionItem>,
+    /// Whether the items changed since they were last saved.
     dirty: bool,
     /// Rooms being left: nothing of theirs is recorded while the list still shows them.
     leaving: HashSet<String>,
@@ -113,51 +90,30 @@ pub struct InboxLog {
     on_screen: HashSet<String>,
     /// The rows of a long room's history that are in view.
     rows: Option<std::ops::Range<usize>>,
-    /// The version of the rooms the last frame in front was drawn with, and how many frames in a
-    /// row had it; `None` while away. What is on screen is only known after [`SETTLE_FRAMES`].
-    drawn: Option<(u64, u8)>,
+    /// `None` while the history is not in view.
+    steady: Option<Steady>,
 }
 
 impl InboxLog {
-    pub fn load(&mut self, saved: Saved) {
-        self.saved = saved;
+    pub fn load(&mut self, items: Vec<MentionItem>) {
+        self.items = items;
         self.dirty = false;
     }
 
     /// What to save, once, if it changed since the last call.
-    pub fn take_dirty(&mut self) -> Option<Saved> {
-        std::mem::take(&mut self.dirty).then(|| self.saved.clone())
+    pub fn take_dirty(&mut self) -> Option<&[MentionItem]> {
+        std::mem::take(&mut self.dirty).then_some(self.items.as_slice())
     }
 
     /// Every item, newest first.
     pub fn items(&self) -> &[MentionItem] {
-        &self.saved.mentions
-    }
-
-    /// Where `room` was read up to on this device.
-    pub fn read_mark(&self, room: &str) -> Option<&SavedMark> {
-        self.saved.read.get(room)
-    }
-
-    /// Record that `room` was read up to its message `message`, of `time`.
-    pub fn note_read(&mut self, room: &str, message: &str, time: u32) {
-        if self.leaving.contains(room) {
-            return;
-        }
-        let mark = SavedMark {
-            message: message.to_owned(),
-            time,
-        };
-        if self.saved.read.get(room) != Some(&mark) {
-            self.saved.read.insert(room.to_owned(), mark);
-            self.dirty = true;
-        }
+        &self.items
     }
 
     /// Mark the items `which` picks as read. Whether anything changed.
     pub fn mark_read(&mut self, which: impl Fn(&MentionItem) -> bool) -> bool {
         let mut changed = false;
-        for item in &mut self.saved.mentions {
+        for item in &mut self.items {
             if !item.read && which(item) {
                 item.read = true;
                 changed = true;
@@ -169,10 +125,9 @@ impl InboxLog {
 
     /// The user is leaving `room`: forget what is kept of it.
     pub fn forget_room(&mut self, room: &str) {
-        let before = self.saved.mentions.len();
-        self.saved.mentions.retain(|i| i.room != room);
-        let mark = self.saved.read.remove(room);
-        self.dirty |= mark.is_some() || self.saved.mentions.len() != before;
+        let before = self.items.len();
+        self.items.retain(|i| i.room != room);
+        self.dirty |= self.items.len() != before;
         self.leaving.insert(room.to_owned());
     }
 
@@ -185,48 +140,44 @@ impl InboxLog {
     /// Record the mentions and replies in `new`, the rooms about to replace `old`, and drop those
     /// whose author deleted them. `now` is in message time's minutes.
     pub fn scan(&mut self, old: &[Room], new: &[Room], now: u32) {
-        let mut items = self.saved.mentions.clone();
+        let mut items = self.items.clone();
         for room in new {
             if room.me_full_id == 0 || self.leaving.contains(&room.key) {
                 continue;
             }
-            if !room.deleted.is_empty() {
-                items.retain(|i| i.room != room.key || !room.deleted.contains(&i.message));
-            }
-            let prev = old
-                .iter()
-                .find(|r| r.key == room.key && !r.messages.is_empty());
-            // Messages up to here were read, on this device or (by the node's read position)
-            // another one.
-            let by_node = room
-                .read_to
-                .as_ref()
-                .and_then(|k| room.messages.iter().position(|m| &m.key == k))
-                .map_or(0, |at| at + 1);
-            let here = self
-                .saved
-                .read
-                .get(&room.key)
-                .map_or(0, |mark| mark.first_after(room));
-            let first_unread = by_node.max(here);
+            items.retain(|i| {
+                i.room != room.key
+                    || (i.me == room.me_full_id && !room.deleted.contains(&i.message))
+            });
+            let prev = old.iter().find(|r| {
+                r.key == room.key && r.me_full_id == room.me_full_id && !r.messages.is_empty()
+            });
+            // Messages up to the room's read position were read, here or on another device.
+            let first_unread = room.read_to.as_ref().map_or(0, |r| r.shown);
             // Whether that position was set before the messages new in this update came: then it
             // says nothing about them, however early their senders' clocks put them.
             let position_is_older = prev.is_some_and(|prev| {
-                room.read_to
-                    .as_ref()
-                    .is_none_or(|k| prev.message_by_key(k).is_some())
+                room.read_to.as_ref().is_none_or(|r| {
+                    prev.read_to.as_ref().is_some_and(|was| was.key == r.key)
+                        || prev.message_by_key(&r.key).is_some()
+                })
             });
             for (at, m) in room.messages.iter().enumerate() {
-                if m.author == room.me || m.pending.is_some() || !room.is_for_me(m) {
+                if m.author == room.me || m.pending.is_some() {
                     continue;
                 }
-                if let Some(item) = items
+                let recorded = items
                     .iter_mut()
-                    .find(|i| i.message == m.key && i.room == room.key)
-                {
+                    .find(|i| i.message == m.key && i.room == room.key);
+                if let Some(item) = recorded {
                     if m.edited {
+                        // Also when the edit took the mention out: the inbox shows what the
+                        // message says now.
                         item.snippet = model::preview(&m.text, SNIPPET_CHARS);
                     }
+                    continue;
+                }
+                if !room.is_for_me(m) {
                     continue;
                 }
                 // New since the last update, or an edit has just made it one for you. A message
@@ -238,6 +189,7 @@ impl InboxLog {
                     });
                 items.push(MentionItem {
                     room: room.key.clone(),
+                    me: room.me_full_id,
                     message: m.key.clone(),
                     author: room.member(m.author).map_or(0, |a| a.full_id),
                     author_name: room.shown_name(m.author),
@@ -251,8 +203,8 @@ impl InboxLog {
         // A total order, so what is past the bound is the same on every scan.
         items.sort_by(|a, b| (b.time, &b.room, &b.message).cmp(&(a.time, &a.room, &a.message)));
         items.truncate(MAX_ITEMS);
-        if items != self.saved.mentions {
-            self.saved.mentions = items;
+        if items != self.items {
+            self.items = items;
             self.dirty = true;
         }
     }
@@ -294,42 +246,74 @@ impl Chat {
             .count()
     }
 
+    /// Mark read every mention that counts as unread: not those in muted rooms.
+    pub(super) fn mark_counted_mentions_read(&mut self) {
+        let counted: HashSet<String> = self
+            .rooms()
+            .iter()
+            .filter(|r| self.mode_of(&r.key) != NotificationMode::Muted)
+            .map(|r| r.key.clone())
+            .collect();
+        self.inbox.mark_read(|i| counted.contains(&i.room));
+    }
+
     /// Mark read the mentions the open room's history shows, when the person can see them: the
-    /// window is in front and nothing covers the history. Called once at the start of every
-    /// frame, and only there: it goes by what the frame before drew. Returns whether that changed
-    /// anything, and whether it needs another frame to know.
-    pub fn read_mentions_on_screen(&mut self, in_front: bool) -> (bool, bool) {
-        let frames = match self.inbox.drawn {
-            Some((rev, n)) if rev == self.rooms_rev => n.saturating_add(1),
-            _ => 0,
-        };
-        self.inbox.drawn = in_front.then_some((self.rooms_rev, frames));
+    /// window is in front, nothing covers the history, it is not about to be scrolled, and it has
+    /// been so for a moment ([`STEADY_SECS`]). Called at the start of every frame with its time in
+    /// seconds. Returns whether that changed anything, and whether to look again soon.
+    pub fn read_mentions_on_screen(&mut self, in_front: bool, now: f64) -> (bool, bool) {
         if !in_front
-            || self.inbox.on_screen.is_empty()
             || self.dm.is_open()
             || self.modal_dialog_open()
             || self.switcher.is_some()
+            || (self.narrow && self.members_overlay)
+            || self.reveal.is_some()
+            || self.scroll_memory.has_pending_restore()
         {
+            self.inbox.steady = None;
             return (false, false);
         }
-        if frames < SETTLE_FRAMES {
-            return (false, true);
+        let rev = self.rooms_rev;
+        let steady = match self.inbox.steady.take() {
+            Some(s) if s.room == self.selected && s.rev == rev => Steady {
+                looks: s.looks.saturating_add(1),
+                ..s
+            },
+            Some(s) if s.room == self.selected => Steady {
+                rev,
+                rev_since: now,
+                looks: 0,
+                ..s
+            },
+            _ => Steady {
+                room: self.selected.clone(),
+                since: now,
+                rev,
+                rev_since: now,
+                looks: 0,
+            },
+        };
+        let ready = now - steady.since >= STEADY_SECS
+            && now - steady.rev_since >= DRAWN_SECS
+            && steady.looks >= DRAWN_LOOKS;
+        self.inbox.steady = Some(steady);
+        if self.inbox.on_screen.is_empty() {
+            return (false, false);
         }
         let Some(room) = self.room() else {
             return (false, false);
         };
-        let shown: HashSet<&str> = self
+        let shown: HashSet<String> = self
             .inbox
             .items()
             .iter()
             .filter(|i| !i.read && i.room == room.key && self.inbox.on_screen.contains(&i.message))
             .filter(|i| self.history_row_in(room, &i.message, self.inbox.rows.as_ref()))
-            .map(|i| i.message.as_str())
+            .map(|i| i.message.clone())
             .collect();
-        if shown.is_empty() {
-            return (false, false);
+        if shown.is_empty() || !ready {
+            return (false, !shown.is_empty());
         }
-        let shown: HashSet<String> = shown.into_iter().map(str::to_owned).collect();
         let room = room.key.clone();
         let changed = self
             .inbox

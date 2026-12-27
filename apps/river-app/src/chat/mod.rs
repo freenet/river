@@ -566,8 +566,7 @@ pub struct Chat {
     overview_expanded: Option<(String, String)>,
     /// The composer had the keyboard when the inbox opened: closing it gives it back.
     overview_restore: bool,
-    /// The Mentions & Replies log and how far each room was read, kept across restarts
-    /// ([`mentions`]).
+    /// The Mentions & Replies log, kept across restarts ([`mentions`]).
     pub inbox: mentions::InboxLog,
     /// A message to scroll to once the room it is in is on screen.
     reveal: Option<overview::Reveal>,
@@ -873,13 +872,18 @@ impl Chat {
         let Some(newest) = room.messages.iter().rev().find(|m| m.pending.is_none()) else {
             return;
         };
-        if self.read_sent.get(&room.key) == Some(&newest.key) {
+        let (room_key, up_to) = (room.key.clone(), newest.key.clone());
+        self.report_read_to(room_key, up_to);
+    }
+
+    /// Tell the node the room keyed `room_key` is read up to its message `up_to`, unless that was
+    /// the last thing it was told.
+    fn report_read_to(&mut self, room_key: String, up_to: String) {
+        if !matches!(self.source, Source::Node(_)) || self.read_sent.get(&room_key) == Some(&up_to)
+        {
             return;
         }
-        let (room_key, up_to) = (room.key.clone(), newest.key.clone());
-        let time = newest.time.min(self.now);
         self.read_sent.insert(room_key.clone(), up_to.clone());
-        self.inbox.note_read(&room_key, &up_to, time);
         // Not something the user asked for: it goes beside `outgoing`, not in it.
         let command = Command {
             room: room_key,
@@ -1293,14 +1297,6 @@ impl Chat {
         for room in &mut rooms {
             if let Some(mark) = self.read.get(&room.key) {
                 room.unread = mark.unread(room);
-            } else if let Some(mark) = self.inbox.read_mark(&room.key) {
-                // Read in an earlier run. The node's own position may be further on (read on
-                // another device), or gone with the message it named.
-                let here = mark.unread(room);
-                room.unread = match room.read_to {
-                    Some(_) => room.unread.min(here),
-                    None => here,
-                };
             }
         }
         if self.full_list {

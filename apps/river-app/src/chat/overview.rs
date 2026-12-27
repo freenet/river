@@ -336,13 +336,14 @@ impl Chat {
 }
 
 impl RiverApp {
-    /// Mark the listed rooms, the counted direct messages and every mention read, and reset the
-    /// count of what the window missed while away in the open room. `missed.0` (which room that count is for) is kept on purpose: the next
-    /// arrival in the same room keeps counting from zero, and one in another room replaces it.
+    /// Mark the listed rooms, the counted direct messages and the counted mentions read, and
+    /// reset the count of what the window missed while away in the open room. `missed.0` (which
+    /// room that count is for) is kept on purpose: the next arrival in the same room keeps
+    /// counting from zero, and one in another room replaces it.
     pub(crate) fn mark_everything_read(&mut self) {
         self.chat.mark_all_read();
         self.chat.mark_all_dms_seen();
-        self.chat.inbox.mark_read(|_| true);
+        self.chat.mark_counted_mentions_read();
         // The open room has nothing unread of its own (it is being read), but what the window
         // missed while away is on the badge: it is read now, here and on the node.
         if self.missed.1 > 0 {
@@ -350,6 +351,8 @@ impl RiverApp {
             self.chat.report_room_read(&room);
         }
         self.missed.1 = 0;
+        // The tray does this to a hidden window, which draws no frame to save it from.
+        self.save_inbox();
     }
 }
 
