@@ -4,6 +4,17 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.38] - 2026-12-27
+
+### Changed
+- The room contract keeps join events in a window of their own, half the size of
+  `max_recent_messages`, so a burst of joins no longer pushes messages out of a
+  room's history. `max_recent_messages` now counts only messages. This changes
+  the room contract, so every room moves to a new contract key: riverctl carries
+  a room over the first time it uses it. A room holding more join events than
+  the new window keeps the newest. Older riverctl versions keep using the old
+  key and do not see what is written after the move, so update.
+
 ### Fixed
 - `identity import` takes a token that lost its line breaks, for example in a
   notes app, instead of calling it empty. `--token` accepts a token that starts
