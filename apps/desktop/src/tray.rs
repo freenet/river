@@ -1406,7 +1406,7 @@ mod tests {
     #[test]
     fn the_tray_icon_is_removed_in_on_quit_with_fast_exit_and_after_loop_backstops() {
         let main = include_str!("main.rs");
-        let on_quit = &main[main.find(".on_quit(|_, _| {").expect("on_quit hook")..];
+        let on_quit = &main[main.find(".on_quit(|s, _| {").expect("on_quit hook")..];
         let body = &on_quit[..on_quit.find("});").unwrap()];
         assert!(body.contains("tray::stop();"));
         assert!(body.contains("cfg(any(windows, target_os = \"macos\"))"));

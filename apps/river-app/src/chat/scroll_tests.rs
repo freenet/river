@@ -314,7 +314,7 @@ fn the_arrows_do_not_scroll_behind_a_dialog() {
         ("Keyboard shortcuts", |s| {
             s.chat.open_shortcuts();
         }),
-        ("Unread and mentions", |s| {
+        ("Inbox", |s| {
             s.chat.toggle_overview();
         }),
         ("Settings", |s| {

@@ -194,6 +194,24 @@ impl Chat {
         if later {
             self.read.insert(key.to_owned(), mark);
         }
+        // The node keeps it, so a restart does not bring the message back as unread. Not decided
+        // by `later`: the open room counts as read here even while the window is away, which the
+        // node is not told.
+        let told = self.read_sent.get(key).and_then(|k| {
+            let room = self.rooms.iter().find(|r| r.key == key)?;
+            room.messages.iter().position(|m| &m.key == k)
+        });
+        if told.is_none_or(|told| told < at) {
+            self.report_read_to(key.to_owned(), message.to_owned());
+        }
+        let read: std::collections::HashSet<String> = self
+            .rooms
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| r.messages[..=at].iter().map(|m| m.key.clone()).collect())
+            .unwrap_or_default();
+        self.inbox
+            .mark_read(|i| i.room == key && read.contains(&i.message));
         moved || later
     }
 

@@ -23,7 +23,7 @@ fn connected_all() -> RiverApp {
     s
 }
 
-fn render(state: RiverApp, size: (f32, f32)) -> Runtime<RiverApp> {
+pub(super) fn render(state: RiverApp, size: (f32, f32)) -> Runtime<RiverApp> {
     let env = Env {
         system_dark: true,
         scale: 1.0,
@@ -63,7 +63,7 @@ fn key(rt: &mut Runtime<RiverApp>, key: Key) {
 }
 
 /// Every piece of text on screen, in tree order.
-fn texts(rt: &Runtime<RiverApp>) -> Vec<String> {
+pub(super) fn texts(rt: &Runtime<RiverApp>) -> Vec<String> {
     rt.elements().into_iter().filter_map(|e| e.text).collect()
 }
 

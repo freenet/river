@@ -86,6 +86,19 @@ struct RailRow {
     last_ts: u64,
 }
 
+/// A thread with unread messages, as the inbox lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadThread {
+    /// The key of its room.
+    pub room: String,
+    /// The peer's uid (`DmThread::peer_key`).
+    pub peer_key: String,
+    pub peer_name: String,
+    pub room_name: String,
+    pub preview: String,
+    pub unread: usize,
+}
+
 /// A thread's rail preview, kept while the thread is the very value it was made from (the
 /// background work hands the same `Arc` back for a room that did not change, and a new one when
 /// its messages, a name, an invitation's room label or the sent-text cache did), so a change
@@ -457,6 +470,22 @@ impl DmUi {
             .sum()
     }
 
+    /// The threads [`DmUi::counted_unread`] counts, in the rail's order.
+    pub fn unread_threads(&self, muted: impl Fn(&str) -> bool) -> Vec<UnreadThread> {
+        self.rows
+            .iter()
+            .filter(|r| r.unread > 0 && !muted(&r.room))
+            .map(|r| UnreadThread {
+                room: r.room.clone(),
+                peer_key: r.peer_key.clone(),
+                peer_name: r.peer_name.clone(),
+                room_name: r.room_name.clone(),
+                preview: r.preview.clone(),
+                unread: r.unread,
+            })
+            .collect()
+    }
+
     /// The thread to open to see what [`DmUi::counted_unread`] counts: the first on the rail with
     /// unread messages in a room `muted` does not name, as `(room, peer)`.
     pub fn first_unread_thread(&self, muted: impl Fn(&str) -> bool) -> Option<(String, String)> {
@@ -753,6 +782,55 @@ pub fn placeholder_text(p: Placeholder, hydrated: bool) -> &'static str {
     }
 }
 
+/// A thread with unread messages as a row of the inbox ([`super::overview`]).
+fn inbox_row(t: &UnreadThread, p: &Palette) -> El {
+    let (room, peer) = (t.room.clone(), t.peer_key.clone());
+    row()
+        .key(format!("overview-dm-{}-{}", t.room, t.peer_key))
+        .role("button")
+        .label(format!(
+            "Direct messages from {} in {}, {} unread",
+            t.peer_name, t.room_name, t.unread
+        ))
+        .w_full()
+        .h(54.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.row_hover)
+        .on_press(move |s: &mut RiverApp| s.chat.overview_open_dm(&room, &peer))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .child(
+                            label(t.peer_name.clone(), st::ROOM_STRONG, p.text)
+                                .truncate()
+                                .shrink(),
+                        )
+                        .child(
+                            label(
+                                format!("direct message in {}", t.room_name),
+                                st::SMALL,
+                                p.text_muted,
+                            )
+                            .truncate()
+                            .shrink(),
+                        ),
+                )
+                .child(label(t.preview.clone(), st::SMALL, p.text_muted).truncate()),
+        )
+        .child(super::overview::count_badge(t.unread, "overview-count", p))
+}
+
 // What the window does with it ---------------------------------------------------------------
 
 impl Chat {
@@ -790,6 +868,23 @@ impl Chat {
     pub fn dm_unread_counted(&self) -> usize {
         self.dm
             .counted_unread(|room| self.mode_of(room) == NotificationMode::Muted)
+    }
+
+    /// The threads with unread messages that [`Chat::dm_unread_counted`] counts.
+    pub fn unread_dms(&self) -> Vec<UnreadThread> {
+        self.dm
+            .unread_threads(|room| self.mode_of(room) == NotificationMode::Muted)
+    }
+
+    /// [`Chat::unread_dms`] as rows of the inbox.
+    pub(super) fn unread_dm_rows(&self, p: &Palette) -> Vec<El> {
+        self.unread_dms().iter().map(|t| inbox_row(t, p)).collect()
+    }
+
+    /// A click on a direct-message row: close the inbox and open the thread.
+    pub fn overview_open_dm(&mut self, room: &str, peer: &str) {
+        self.overview = false;
+        self.open_dm(room, peer);
     }
 
     /// The new direct messages since the last call, for the notifications.

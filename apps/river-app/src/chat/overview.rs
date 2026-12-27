@@ -1,22 +1,29 @@
-//! The "Unread and mentions" overview: every room with unread messages in one list, each row
-//! with the room, how many messages are unread, how many of them mention you or reply to one of
-//! yours, and the newest one. A click opens that room at the first mention (or the first
-//! unread message). "Mark all read" clears every room.
+//! The inbox, a dialog of two tabs, opened from the room list or with Ctrl+I (Cmd+I on a Mac).
 //!
-//! What counts follows [`Chat::unread_of`], so the overview, the dock and tray badge and the
+//! **Unread**: every direct-message thread and every room with unread messages, each row with how
+//! many are unread, how many of them mention you or reply to one of yours, and the newest one. A
+//! click opens that room at the first mention (or the first unread message). "Mark all read"
+//! clears every row.
+//!
+//! **Mentions**: each message that mentions you or replies to you, read ones too, from the log in
+//! [`super::mentions`]. A click goes to that message and leaves the others as they are; one its
+//! room no longer holds is shown whole in the list instead.
+//!
+//! What the Unread tab counts follows [`Chat::unread_of`], so it, the dock and tray badge and the
 //! tray menu always agree: a muted room counts for nothing and is left out, a room in
 //! "Mentions & replies only" counts just those messages. The room list's and the quick
 //! switcher's badges count every unread message instead ([`Chat::badge_of`],
 //! freenet/river#1254).
 //!
 //! The selection is a pure function ([`rows`]) over plain rooms, tested without a window.
-//! [`Chat`] holds whether the overview is open and acts on a choice; [`overview_dialog`] draws
+//! [`Chat`] holds whether the inbox is open and acts on a choice; [`overview_dialog`] draws
 //! it.
 
 use rune::{El, Tx, col, el, row};
 use rune_kit::{Button, ButtonVariant, Kit, ScrollBar};
 
 use super::dialog_kit::DialogSpec;
+use super::mentions::MentionItem;
 use super::model::{self, Message, Room};
 use super::style::{self as st, Palette};
 use super::view::label;
@@ -26,6 +33,19 @@ use crate::rooms::modes::NotificationMode;
 
 /// How many characters of the newest message a row shows before cutting it.
 const PREVIEW_CHARS: usize = 110;
+
+/// The inbox's tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Unread,
+    Mentions,
+}
+
+/// Whether `ev` is the chord that opens the inbox: Ctrl+I, or Cmd+I on macOS.
+pub fn is_chord(ev: &rune::KeyEvent) -> bool {
+    ev.is_command('i') && !ev.mods.alt && !ev.mods.shift
+}
 
 /// One room in the overview.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,11 +189,20 @@ impl Chat {
         UnreadSummary::of(&self.overview_rows())
     }
 
-    /// Open the overview, or close it when it is open. False (and nothing happens) while
-    /// another dialog is up or there are no rooms.
+    /// Open the inbox, or close it when it is open ([`Chat::open_overview`]).
     pub fn toggle_overview(&mut self) -> bool {
         if self.overview {
-            self.overview = false;
+            self.close_overview();
+            return true;
+        }
+        self.open_overview()
+    }
+
+    /// Open the inbox, on the Mentions tab when only that has something new. False (and nothing
+    /// happens) while another dialog is up or there are no rooms. When it is open already nothing
+    /// changes, so a held chord does not flicker it.
+    pub fn open_overview(&mut self) -> bool {
+        if self.overview {
             return true;
         }
         if self.other_dialog_open() || self.switcher.is_some() || self.rooms().is_empty() {
@@ -183,20 +212,31 @@ impl Chat {
         self.picker = None;
         self.members_overlay = false;
         self.drop_search();
-        self.composer.focused = false;
+        self.overview_restore = std::mem::take(&mut self.composer.focused);
+        self.overview_expanded = None;
+        let nothing_unread = self.overview_rows().is_empty() && self.dm_unread_counted() == 0;
+        self.overview_tab = if nothing_unread && self.unread_mentions() > 0 {
+            Tab::Mentions
+        } else {
+            Tab::Unread
+        };
         self.overview = true;
         true
     }
 
+    /// Close the inbox, giving the keyboard back to the composer if it had it.
     pub fn close_overview(&mut self) {
-        self.overview = false;
+        if std::mem::take(&mut self.overview) && std::mem::take(&mut self.overview_restore) {
+            self.composer.focused = true;
+        }
     }
 
     /// A click on a row: close the overview, open that room, and scroll to `reveal` in it.
     pub fn overview_open(&mut self, room: &str, reveal: Option<&str>) {
         self.overview = false;
-        // Computed before opening: opening a room marks it read.
-        let already_open = self.room().is_some_and(|r| r.key == room);
+        // Computed before opening: opening a room marks it read. A thread over the room means
+        // its history is not laid out.
+        let already_open = self.visible_room().is_some_and(|r| r.key == room);
         if !self.open_room(room) {
             return;
         }
@@ -206,6 +246,31 @@ impl Chat {
             message: m.to_owned(),
             wait: if already_open { 0 } else { 1 },
         });
+    }
+
+    /// A click on a mention, which is read now; the others stay as they are. Goes to the message,
+    /// or, when its room no longer holds it, shows what was kept of it (a second click folds it).
+    pub fn open_mention(&mut self, room: &str, message: &str, now: std::time::Instant) {
+        self.inbox
+            .mark_read(|i| i.room == room && i.message == message);
+        let held = self
+            .rooms()
+            .iter()
+            .any(|r| r.key == room && r.message_by_key(message).is_some());
+        if held {
+            self.overview_open(room, Some(message));
+            if let Some(r) = &mut self.reveal {
+                r.centre = true;
+            }
+            self.flash_message(room, message, now);
+        } else {
+            let this = Some((room.to_owned(), message.to_owned()));
+            self.overview_expanded = if self.overview_expanded == this {
+                None
+            } else {
+                this
+            };
+        }
     }
 
     /// Mark read the rooms the overview lists, as opening each of them would, and no others: a
@@ -271,12 +336,14 @@ impl Chat {
 }
 
 impl RiverApp {
-    /// Mark the listed rooms and the counted direct messages read, and reset the count of what the window missed while away in
-    /// the open room. `missed.0` (which room that count is for) is kept on purpose: the next
-    /// arrival in the same room keeps counting from zero, and one in another room replaces it.
+    /// Mark the listed rooms, the counted direct messages and the counted mentions read, and
+    /// reset the count of what the window missed while away in the open room. `missed.0` (which
+    /// room that count is for) is kept on purpose: the next arrival in the same room keeps
+    /// counting from zero, and one in another room replaces it.
     pub(crate) fn mark_everything_read(&mut self) {
         self.chat.mark_all_read();
         self.chat.mark_all_dms_seen();
+        self.chat.mark_mentions_read(false);
         // The open room has nothing unread of its own (it is being read), but what the window
         // missed while away is on the badge: it is read now, here and on the node.
         if self.missed.1 > 0 {
@@ -284,11 +351,13 @@ impl RiverApp {
             self.chat.report_room_read(&room);
         }
         self.missed.1 = 0;
+        // The tray does this to a hidden window, which draws no frame to save it from.
+        self.save_inbox();
     }
 }
 
 /// The overview's count badge (the room list draws its own, [`super::view::unread_badge`]).
-fn count_badge(n: usize, key: &str, p: &Palette) -> El {
+pub(super) fn count_badge(n: usize, key: &str, p: &Palette) -> El {
     el().key(key.to_owned())
         .h(18.0)
         .min_w(20.0)
@@ -299,13 +368,33 @@ fn count_badge(n: usize, key: &str, p: &Palette) -> El {
         .child(label(n.to_string(), st::BADGE, p.accent))
 }
 
-/// The room list's entry that opens the overview, with the total unread beside it.
+/// A badge of `n` mentions, in the accent.
+fn mentions_badge(n: usize, text: String, key: &'static str, p: &Palette) -> Option<El> {
+    (n > 0).then(|| {
+        el().key(key)
+            .h(18.0)
+            .px(6.0)
+            .radius(9.0)
+            .center()
+            .fill(p.accent)
+            .child(label(text, st::BADGE, p.bg))
+    })
+}
+
+/// The room list's entry that opens the inbox, with the unread mentions and the total unread
+/// beside it.
 pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
-    let total = chat.unread_total();
+    let total = chat.unread_total() + chat.dm_unread_counted();
+    let mentions = chat.unread_mentions();
+    let said = match mentions {
+        0 => "Inbox".to_owned(),
+        1 => "Inbox, 1 unread mention".to_owned(),
+        n => format!("Inbox, {n} unread mentions"),
+    };
     let mut r = row()
         .key("overview-open")
         .role("button")
-        .label("Unread and mentions")
+        .label(said)
         .w_full()
         .h(40.0)
         .px(10.0)
@@ -319,11 +408,19 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
         .hover(p.row_hover)
         .child(rune::icon(&icons::BELL, 16.0).color(p.text_secondary))
         .child(
-            label("Unread and mentions", st::ROOM, p.text_secondary)
+            label("Inbox", st::ROOM, p.text_secondary)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
         );
+    if let Some(b) = mentions_badge(
+        mentions,
+        format!("@ {mentions}"),
+        "overview-unread-mentions",
+        p,
+    ) {
+        r = r.child(b);
+    }
     if total > 0 {
         r = r.child(count_badge(total, "overview-total", p));
     }
@@ -366,50 +463,245 @@ fn overview_row(r: &OverviewRow, p: &Palette) -> El {
                 .child(name)
                 .child(label(r.preview.clone(), st::SMALL, p.text_muted).truncate()),
         );
-    if r.mentions > 0 {
-        line = line.child(
-            el().key("overview-mentions")
-                .h(18.0)
-                .px(6.0)
-                .radius(9.0)
-                .center()
-                .fill(p.accent)
-                .child(label(
-                    if r.mentions == 1 {
-                        "@ mention".to_owned()
-                    } else {
-                        format!("@ {} mentions", r.mentions)
-                    },
-                    st::BADGE,
-                    p.bg,
-                )),
-        );
+    let mentions = if r.mentions == 1 {
+        "@ mention".to_owned()
+    } else {
+        format!("@ {} mentions", r.mentions)
+    };
+    if let Some(b) = mentions_badge(r.mentions, mentions, "overview-mentions", p) {
+        line = line.child(b);
     }
     line.child(count_badge(r.unread, "overview-count", p))
 }
 
-/// The overview as a dialog, when open.
+fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
+    let held = r.message_by_key(&i.message).is_some();
+    let open = chat
+        .overview_expanded
+        .as_ref()
+        .is_some_and(|(room, message)| *room == i.room && *message == i.message);
+    let day = |minutes: u32| chat.day_zero + i64::from(minutes / model::MINUTES_PER_DAY);
+    let when = format!(
+        "{} {}",
+        model::day_label(day(i.time), chat.day_zero + i64::from(chat.today)),
+        model::clock(i.time)
+    );
+    let what = if i.reply {
+        "replied to you"
+    } else {
+        "mentioned you"
+    };
+    let (room, message) = (i.room.clone(), i.message.clone());
+    let snippet = label(
+        i.snippet.clone(),
+        st::BODY,
+        if i.read { p.text_muted } else { p.text },
+    )
+    .key("inbox-snippet");
+    let mut body = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    label(i.author_name.clone(), st::ROOM_STRONG, p.text)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    label(format!("{what} in {}", r.name), st::SMALL, p.text_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(label(when, st::SMALL, p.text_muted)),
+        )
+        .child(if open {
+            snippet.wrap().w_full()
+        } else {
+            snippet.truncate()
+        });
+    if !held {
+        body = body.child(label(
+            "No longer in the room. River kept this copy.",
+            st::SMALL,
+            p.text_muted,
+        ));
+    }
+    row()
+        .key(format!("inbox-mention-{}-{}", i.room, i.message))
+        .role("button")
+        .label(format!(
+            "{}{} {what} in {}: {}",
+            if i.read { "" } else { "Unread. " },
+            i.author_name,
+            r.name,
+            i.snippet
+        ))
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.row_hover)
+        .on_press(move |s: &mut RiverApp| {
+            s.chat
+                .open_mention(&room, &message, std::time::Instant::now())
+        })
+        // The dot's place is kept on a read row, so the text lines up.
+        .child({
+            let dot = el().size(7.0, 7.0).radius(3.5).a11y_hidden();
+            if i.read {
+                dot
+            } else {
+                dot.key("inbox-unread-dot").fill(p.accent)
+            }
+        })
+        .child(body)
+}
+
+fn tab_button(tab: Tab, title: &str, count: usize, current: Tab, p: &Palette) -> El {
+    let on = tab == current;
+    let mut t = row()
+        .key(match tab {
+            Tab::Unread => "inbox-tab-unread",
+            Tab::Mentions => "inbox-tab-mentions",
+        })
+        .role("tab")
+        .label(format!("{title}, {count} unread"))
+        .h(32.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .hover(p.row_hover)
+        .cursor(rune::Cursor::Pointer)
+        .focus_selected(on)
+        .on_press(move |s: &mut RiverApp| s.chat.overview_tab = tab)
+        .child(label(
+            title,
+            if on { st::ROOM_STRONG } else { st::ROOM },
+            if on { p.text } else { p.text_secondary },
+        ));
+    if on {
+        t = t.fill(p.surface_hover);
+    }
+    if count > 0 {
+        t = t.child(count_badge(count, "inbox-tab-count", p));
+    }
+    t
+}
+
+/// "5 unread in 2 rooms, 1 mention, 3 direct messages".
+fn summary_text(sum: UnreadSummary, rooms: usize, dms: usize) -> String {
+    let many = |n: usize, one: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {one}s"),
+    };
+    if rooms == 0 && dms == 0 {
+        return "You are all caught up.".to_owned();
+    }
+    if rooms == 0 {
+        return format!("{} unread", many(dms, "direct message"));
+    }
+    let mut text = format!("{} unread in {}", sum.total, many(rooms, "room"));
+    if sum.mentions > 0 {
+        text += &format!(", {}", many(sum.mentions, "mention"));
+    }
+    if dms > 0 {
+        text += &format!(", {}", many(dms, "direct message"));
+    }
+    text
+}
+
+/// The inbox as a dialog, when open.
 pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
     if !chat.overview {
         return;
     }
     let p = st::palette();
+    let tab = chat.overview_tab;
     let rows = chat.overview_rows();
+    // Drawn by the direct messages' own module: this one never reads a thread.
+    let dms = chat.unread_dm_rows(&p);
     let sum = UnreadSummary::of(&rows);
-    let summary = if rows.is_empty() {
-        "You are all caught up.".to_owned()
-    } else {
-        let rooms = if rows.len() == 1 {
-            "1 room".to_owned()
-        } else {
-            format!("{} rooms", rows.len())
-        };
-        let mentions = match sum.mentions {
-            0 => String::new(),
-            1 => ", 1 mention".to_owned(),
-            n => format!(", {n} mentions"),
-        };
-        format!("{} unread in {rooms}{mentions}", sum.total)
+    let dm_count = chat.dm_unread_counted();
+    let no_dms = dms.is_empty();
+    let unread_mentions = chat.unread_mentions();
+    let tabs = row()
+        .key("inbox-tabs")
+        .role("tablist")
+        .label("Inbox")
+        .gap(4.0)
+        .child(tab_button(
+            Tab::Unread,
+            "Unread",
+            sum.total + dm_count,
+            tab,
+            &p,
+        ))
+        .child(tab_button(
+            Tab::Mentions,
+            "Mentions",
+            unread_mentions,
+            tab,
+            &p,
+        ));
+    let mut list = col().w_full().gap(2.0);
+    let (summary, mark, note) = match tab {
+        Tab::Unread => {
+            list = list.key("overview-rows");
+            list = list.children(dms);
+            for r in &rows {
+                list = list.child(overview_row(r, &p));
+            }
+            let mark = Button::new("Mark all read")
+                .variant(ButtonVariant::Ghost)
+                .disabled(rows.is_empty() && no_dms)
+                .on_press(|s: &mut RiverApp| s.mark_everything_read())
+                .build(k)
+                .key("overview-mark-all");
+            (
+                summary_text(sum, rows.len(), dm_count),
+                mark,
+                "Muted rooms are left out. Rooms set to mentions and replies only count just those.",
+            )
+        }
+        Tab::Mentions => {
+            list = list.key("inbox-mentions");
+            let (mut any, mut any_unread) = (false, false);
+            for (i, r) in chat.mentions() {
+                any = true;
+                any_unread |= !i.read;
+                list = list.child(mention_row(chat, i, r, &p));
+            }
+            let mark = Button::new("Mark all read")
+                .variant(ButtonVariant::Ghost)
+                .disabled(!any_unread)
+                // Those it lists: during a reconnect some rooms can be missing.
+                .on_press(|s: &mut RiverApp| s.chat.mark_mentions_read(true))
+                .build(k)
+                .key("inbox-mentions-mark-all");
+            let summary = match (any, unread_mentions) {
+                (false, _) => "No mentions or replies yet.".to_owned(),
+                (true, 0) if any_unread => "Unread only in muted rooms.".to_owned(),
+                (true, 0) => "No unread mentions.".to_owned(),
+                (true, 1) => "1 unread mention or reply".to_owned(),
+                (true, n) => format!("{n} unread mentions and replies"),
+            };
+            (
+                summary,
+                mark,
+                "The newest messages that mention you or reply to you, kept on this computer. \
+                 Muted rooms are listed but not counted.",
+            )
+        }
     };
     let header = row()
         .key("overview-header")
@@ -422,23 +714,13 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            Button::new("Mark all read")
-                .variant(ButtonVariant::Ghost)
-                .disabled(rows.is_empty())
-                .on_press(|s: &mut RiverApp| s.mark_everything_read())
-                .build(k)
-                .key("overview-mark-all"),
-        );
-    let mut list = col().key("overview-rows").w_full().gap(2.0);
-    for r in &rows {
-        list = list.child(overview_row(r, &p));
-    }
-    DialogSpec::new("overview", "Unread and mentions", |s: &mut RiverApp| {
+        .child(mark);
+    DialogSpec::new("overview", "Inbox", |s: &mut RiverApp| {
         s.chat.close_overview()
     })
     .body_key("overview-body")
     .width(560.0)
+    .child(tabs)
     .child(header)
     .child(
         list.scroll(rune::ScrollSpec {
@@ -447,14 +729,10 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .scroll_bar(k),
     )
     .child(
-        label(
-            "Muted rooms are left out. Rooms set to mentions and replies only count just those.",
-            st::SMALL,
-            p.text_muted,
-        )
-        .wrap()
-        .w_full()
-        .key("overview-note"),
+        label(note, st::SMALL, p.text_muted)
+            .wrap()
+            .w_full()
+            .key("overview-note"),
     )
     .build(k, layer);
 }

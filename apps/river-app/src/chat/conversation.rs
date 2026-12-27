@@ -711,6 +711,29 @@ impl Chat {
         let plan = self.history_plan(room);
         plan.msg_to_group.get(msg_key).cloned()
     }
+
+    /// Whether the history row holding `msg_key` is among `rows`, the rows in view. True for any
+    /// message of a room short enough that every row is kept drawn.
+    pub(super) fn history_row_in(
+        &self,
+        room: &Room,
+        msg_key: &str,
+        rows: Option<&std::ops::Range<usize>>,
+    ) -> bool {
+        if room.messages.len() + room.joins.len() <= VIRTUALIZE_HISTORY_THRESHOLD {
+            return room.message_by_key(msg_key).is_some();
+        }
+        let plan = self.history_plan(room);
+        let (Some(rows), Some(first)) = (rows, plan.msg_to_group.get(msg_key)) else {
+            return false;
+        };
+        let key = format!("group-{first}");
+        plan.keys
+            .iter()
+            .take(rows.end)
+            .skip(rows.start)
+            .any(|k| *k == key)
+    }
 }
 
 fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
@@ -765,6 +788,10 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
             )
             .virtual_rows_version(version)
             .virtual_rows_append_only()
+            .on_visible_rows(|s: &mut RiverApp, rows| {
+                s.chat.inbox.set_rows(rows);
+                false
+            })
     } else {
         let mut list = col()
             .key("history")
@@ -813,6 +840,7 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .scroll_edge_fade(40.0)
                 .on_at_bottom(|s: &mut RiverApp, at| s.chat.set_at_bottom(at))
                 .on_scroll_offset(chat.history_probe(scroll_key.clone()))
+                .drawn_rect_into(&chat.inbox.view.0)
                 // Room for the bar's track, so nothing at the right edge sits under it.
                 .pr(ScrollBarStyle::from_kit(k).strip())
                 .scroll_bar(k),
@@ -1293,7 +1321,7 @@ fn group_el_body(
                     .min_w(0.0)
                     .gap(4.0)
                     .child(name_row.take().unwrap_or_else(row))
-                    .child(message_el(room, m, plan, p, k)),
+                    .child(message_el(chat, room, m, plan, p, k)),
             )
         } else {
             (
@@ -1306,7 +1334,7 @@ fn group_el_body(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(message_el(room, m, plan, p, k)),
+                    .child(message_el(chat, room, m, plan, p, k)),
             )
         };
         let flashing = chat.flashing() == Some(m.key.as_str());
@@ -1561,8 +1589,26 @@ pub(super) fn text_button(
         .child(label(name, st::SMALL_STRONG, color))
 }
 
-fn message_el(room: &Room, m: &Message, plan: &HistoryPlan, p: &Palette, k: &Kit) -> El {
+fn message_el(
+    chat: &Chat,
+    room: &Room,
+    m: &Message,
+    plan: &HistoryPlan,
+    p: &Palette,
+    k: &Kit,
+) -> El {
     let mut c = col().key(format!("msg-{}", m.key)).w_full().gap(5.0);
+    if m.author != room.me && room.is_for_me(m) {
+        // A mention counts as read once it was in view (`Chat::read_mentions_on_screen`), which
+        // looks where this was drawn. Not `on_visible`: that goes by the window, and a message
+        // scrolled behind the composer or the header is still inside the window.
+        c = c
+            .drawn_rect_into(&chat.inbox.rect_of(&m.key))
+            .on_drawn_layout_tx(|_: &mut RiverApp, _, tx| {
+                tx.live_only();
+                tx.wake_after(super::mentions::LOOK_AGAIN);
+            });
+    }
     // As the web UI: a quote of a message that is in the room jumps to it; a reply whose
     // target is not (pruned, deleted, moderated) says so and is not pressable. The web UI
     // shows no author or preview then either.

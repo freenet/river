@@ -444,6 +444,15 @@ pub enum Proof {
     WaitingForConnection,
 }
 
+/// A room's read position, as the node keeps it for every device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadTo {
+    /// The key of the last message read, which the room may no longer show.
+    pub key: String,
+    /// How many of `Room::messages`, from the first, are up to it.
+    pub shown: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Stable across renames; River uses the owner's verifying key.
@@ -462,6 +471,11 @@ pub struct Room {
     pub me_full_id: i64,
     /// Messages that arrived since this device last read the room.
     pub unread: usize,
+    /// How far the node has the room as read. `None` when it was never read: `unread` is then 0
+    /// without meaning "all read".
+    pub read_to: Option<ReadTo>,
+    /// The messages (by key) their authors deleted, as far as the room still knows.
+    pub deleted: std::collections::BTreeSet<String>,
     /// Why you can't send here, if you can't: the composer says it instead of taking text.
     pub send_block: Option<String>,
     /// For a newcomer an open room pruned: what their next message does, and the proof of work
@@ -734,9 +748,14 @@ impl Room {
     /// reply to a message that is no longer in the room is not counted, as in the web UI. A
     /// message you can't read has no mention to find.
     pub fn is_for_me(&self, m: &Message) -> bool {
+        self.mentions_me(m) || m.reply_to.as_ref().is_some_and(|r| r.author == self.me)
+    }
+
+    /// Whether `m` mentions you by name.
+    pub fn mentions_me(&self, m: &Message) -> bool {
         static SELF_TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         let tag = SELF_TAG.get_or_init(|| format!("{}:self", mention_scheme()));
-        m.md.contains(tag.as_str()) || m.reply_to.as_ref().is_some_and(|r| r.author == self.me)
+        m.md.contains(tag.as_str())
     }
 
     /// How many of the newest `unread` messages from others mention you or reply to yours:
@@ -1066,6 +1085,8 @@ mod tests {
             me: 1,
             me_full_id: 1,
             unread: 0,
+            read_to: None,
+            deleted: Default::default(),
             send_block: None,
             rejoin: None,
             not_member: false,

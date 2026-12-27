@@ -53,6 +53,12 @@ pub const COMPOSER: &str = "Writing a message";
 pub const SHORTCUTS: &[Shortcut] = &[
     s(GENERAL, "Mod+K", "Jump to a room or member", &['k']),
     s(GENERAL, "Mod+F", "Search the messages in this room", &['f']),
+    s(
+        GENERAL,
+        "Mod+I",
+        "Open the inbox: unread messages and mentions",
+        &['i'],
+    ),
     s(GENERAL, "Mod+,", "Open the settings", &[',']),
     s(GENERAL, "Mod+/", "Show this list of shortcuts", &['/']),
     s(
@@ -204,6 +210,10 @@ impl Chat {
         }
         if super::settings::is_chord(ev) {
             self.open_settings();
+            return true;
+        }
+        if super::overview::is_chord(ev) {
+            self.open_overview();
             return true;
         }
         false

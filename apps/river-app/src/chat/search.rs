@@ -518,6 +518,15 @@ impl Chat {
         });
     }
 
+    /// Mark the message `key` of `room` for a moment, for a jump to it from outside the room.
+    pub(super) fn flash_message(&mut self, room: &str, key: &str, now: Instant) {
+        self.flash = Some(Flash {
+            room: room.to_owned(),
+            message: key.to_owned(),
+            until: now + REPLY_FLASH_FOR,
+        });
+    }
+
     /// Jump to the message a reply quotes (a press on the reply's strip), as the web UI does:
     /// centre it in the open room's history and mark it for a moment. The room holds its whole
     /// history, so there is nothing to load; a message that is not in the room does nothing

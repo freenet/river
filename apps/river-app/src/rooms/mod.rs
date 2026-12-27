@@ -72,6 +72,7 @@ mod dm_tests;
 pub mod generation;
 pub mod grant;
 pub mod identity;
+pub mod inbox_store;
 pub mod keys;
 pub mod leave;
 pub mod link_pending;
