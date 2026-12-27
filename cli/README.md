@@ -4,10 +4,20 @@ Command-line interface for [River](https://github.com/freenet/river), a decentra
 
 ## Prerequisites
 
-* [Rust toolchain](https://rustup.rs/) (`cargo install riverctl` builds it from source, so a Rust toolchain is required)
-* A running [Freenet peer](https://freenet.org/quickstart/)
+A running [Freenet peer](https://freenet.org/quickstart/).
 
 ## Install
+
+`riverctl` is a separate download. The River desktop app does not include it.
+
+**Prebuilt binary:** download the archive for your system from the
+[latest release](https://github.com/freenet/river/releases/latest), unpack it, and put `riverctl`
+somewhere on your `PATH`. There are builds for Windows and Linux on x86_64, and for Macs
+(`aarch64` is Apple silicon, `x86_64` is Intel). The Linux build needs glibc 2.34 or newer, such as
+Ubuntu 22.04 or Debian 12. If macOS blocks the downloaded file, run
+`xattr -d com.apple.quarantine riverctl` in its folder.
+
+**From source:** on any other or older system, or if you have the [Rust toolchain](https://rustup.rs/):
 
 ```bash
 cargo install riverctl
@@ -633,7 +643,8 @@ sent during the restart are not shown.
 
 If River has re-keyed to a version newer than your riverctl, the restarted
 process still streams the room once it has been moved to the new address, and
-prints a warning telling you to upgrade (`cargo install riverctl`). An
+prints a warning telling you to upgrade (`cargo install riverctl`, or download
+the [latest release](https://github.com/freenet/river/releases/latest)). An
 up-to-date River client moves the room when someone opens it. Until then,
 `--subscribe` keeps failing and being restarted, while polling mode stays
 running and keeps retrying.

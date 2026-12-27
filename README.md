@@ -208,7 +208,9 @@ key until you have seen all your rooms in River on your computer.
 ## Command-line client (optional)
 
 `riverctl` drives River rooms from a terminal or a script, for automation, bots and AI agents. It
-needs the [Rust toolchain](https://rustup.rs/). Install it with `cargo install riverctl`, then see
+is a separate download: the desktop app does not include it. Get a prebuilt binary from the
+[latest riverctl release](https://github.com/freenet/river/releases/latest), or build it with
+`cargo install riverctl` if you have [Rust](https://rustup.rs/). See
 [cli/README.md](cli/README.md) for its commands and JSON output.
 
 ## Building from source
