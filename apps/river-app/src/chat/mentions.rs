@@ -16,8 +16,10 @@
 //! up. A message the app meets for the first time counts as read when the room's read position
 //! (which the node keeps) is already past it. Read items stay listed.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
+use rune::Live;
 use serde::{Deserialize, Serialize};
 
 use super::Chat;
@@ -30,16 +32,16 @@ pub const MAX_ITEMS: usize = 200;
 /// The most characters of a message kept.
 const SNIPPET_CHARS: usize = 280;
 
-/// How long, in seconds, a room's history must have been in view with nothing over it before what
-/// it shows counts as seen: a room is drawn at its end before it is scrolled to where it was left,
-/// or to the message asked for.
-const STEADY_SECS: f64 = 0.5;
+/// How long, in seconds, a mention must have been in view before it counts as seen: a room is
+/// drawn at its end before it is scrolled to where it was left, or to the message asked for.
+const SEEN_SECS: f64 = 0.5;
 
-/// How long, and for how many looks (there can be two in a frame), the rooms must have been the
-/// same: what a frame drew is only heard in the one after it, and new messages can push a mention
-/// out of view.
-const DRAWN_SECS: f64 = 0.1;
-const DRAWN_LOOKS: u8 = 5;
+/// And for how many looks (there can be two in a frame): where a mention is drawn is only known
+/// after the frame, so one slow frame must not make up the whole time.
+const SEEN_LOOKS: u8 = 5;
+
+/// How soon to look again while a mention is in view and unread, or has moved.
+pub(crate) const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// One message that mentions you or replies to you.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,14 +68,23 @@ pub struct MentionItem {
     pub read: bool,
 }
 
-/// Since when the open room's history has been in view as it is now.
-struct Steady {
-    room: String,
-    since: f64,
-    /// The version of the rooms, since when, and how many looks ago it changed.
-    rev: u64,
-    rev_since: f64,
-    looks: u8,
+/// The rect (`[x, y, w, h]`) an element was last drawn at, written by Rune on every frame.
+pub struct Drawn(pub Live<[f32; 4]>);
+
+impl Default for Drawn {
+    fn default() -> Self {
+        Drawn(Live::new([0.0; 4]))
+    }
+}
+
+impl Drawn {
+    /// Whether half of this is inside `view`, or half of what `view` could show of it. Only the
+    /// height counts: the history does not scroll sideways.
+    fn is_in(&self, view: &Drawn) -> bool {
+        let ([_, y, _, h], [_, top, _, height]) = (self.0.get(), view.0.get());
+        let shown = (y + h).min(top + height) - y.max(top);
+        shown > 0.0 && shown >= 0.5 * h.min(height)
+    }
 }
 
 /// The log, and what of the open room is on screen.
@@ -85,13 +96,15 @@ pub struct InboxLog {
     dirty: bool,
     /// Rooms being left: nothing of theirs is recorded while the list still shows them.
     leaving: HashSet<String>,
-    /// The mentions of the open room (by `Message::key`) that its history last said it shows. A
-    /// row the history drops from a long room says nothing, so `rows` is checked too.
-    on_screen: HashSet<String>,
+    /// Where the last frame that drew the open room's history drew it, in window points.
+    pub view: Drawn,
+    /// The same for each mention drawn, by `Message::key`. A row a long history drops keeps its
+    /// last value, so `rows` is checked too.
+    rects: RefCell<HashMap<String, Drawn>>,
     /// The rows of a long room's history that are in view.
     rows: Option<std::ops::Range<usize>>,
-    /// `None` while the history is not in view.
-    steady: Option<Steady>,
+    /// The unread mentions in view now, by `Message::key`: since when, and for how many looks.
+    seen: HashMap<String, (f64, u8)>,
 }
 
 impl InboxLog {
@@ -140,6 +153,16 @@ impl InboxLog {
     /// Record the mentions and replies in `new`, the rooms about to replace `old`, and drop those
     /// whose author deleted them. `now` is in message time's minutes.
     pub fn scan(&mut self, old: &[Room], new: &[Room], now: u32) {
+        // Only for messages that are gone: a drawn one keeps writing to the value it was given.
+        if self.rects.borrow().len() > MAX_ITEMS {
+            let held: HashSet<&str> = new
+                .iter()
+                .flat_map(|r| r.messages.iter().map(|m| m.key.as_str()))
+                .collect();
+            self.rects
+                .get_mut()
+                .retain(|k, _| held.contains(k.as_str()));
+        }
         let mut items = self.items.clone();
         for room in new {
             if room.me_full_id == 0 || self.leaving.contains(&room.key) {
@@ -209,24 +232,15 @@ impl InboxLog {
         }
     }
 
-    /// The open room's history now shows the mention `message`, or no longer does.
-    pub fn set_on_screen(&mut self, message: &str, on: bool) {
-        if on {
-            self.on_screen.insert(message.to_owned());
-        } else {
-            self.on_screen.remove(message);
-        }
+    /// Where the mention `message` is drawn, for the history to keep.
+    pub fn rect_of(&self, message: &str) -> Live<[f32; 4]> {
+        let mut rects = self.rects.borrow_mut();
+        rects.entry(message.to_owned()).or_default().0.clone()
     }
 
     /// The rows of the open room's history now in view, by index.
     pub fn set_rows(&mut self, rows: std::ops::Range<usize>) {
         self.rows = Some(rows);
-    }
-
-    /// The open room's history left the screen.
-    pub fn clear_on_screen(&mut self) {
-        self.on_screen.clear();
-        self.rows = None;
     }
 }
 
@@ -246,79 +260,62 @@ impl Chat {
             .count()
     }
 
-    /// Mark read every mention that counts as unread: not those in muted rooms.
-    pub(super) fn mark_counted_mentions_read(&mut self) {
-        let counted: HashSet<String> = self
+    /// Mark read the mentions of the rooms in the list, those of muted rooms only if `muted`.
+    pub(super) fn mark_mentions_read(&mut self, muted: bool) {
+        let rooms: HashSet<String> = self
             .rooms()
             .iter()
-            .filter(|r| self.mode_of(&r.key) != NotificationMode::Muted)
+            .filter(|r| muted || self.mode_of(&r.key) != NotificationMode::Muted)
             .map(|r| r.key.clone())
             .collect();
-        self.inbox.mark_read(|i| counted.contains(&i.room));
+        self.inbox.mark_read(|i| rooms.contains(&i.room));
     }
 
-    /// Mark read the mentions the open room's history shows, when the person can see them: the
-    /// window is in front, nothing covers the history, it is not about to be scrolled, and it has
-    /// been so for a moment ([`STEADY_SECS`]). Called at the start of every frame with its time in
-    /// seconds. Returns whether that changed anything, and whether to look again soon.
+    /// Mark read the mentions the person has had in view in the open room's history for a moment
+    /// ([`SEEN_SECS`]). `in_front`: the window is in front and shows the rooms. Nothing is in
+    /// view while something covers the history or it is about to be scrolled. Called at the start
+    /// of every frame with its time in seconds. Returns whether that changed anything, and
+    /// whether to look again soon.
     pub fn read_mentions_on_screen(&mut self, in_front: bool, now: f64) -> (bool, bool) {
-        if !in_front
+        let covered = !in_front
             || self.dm.is_open()
             || self.modal_dialog_open()
+            || self.invite_picker_open()
             || self.switcher.is_some()
             || (self.narrow && self.members_overlay)
             || self.reveal.is_some()
-            || self.scroll_memory.has_pending_restore()
-        {
-            self.inbox.steady = None;
-            return (false, false);
-        }
-        let rev = self.rooms_rev;
-        let steady = match self.inbox.steady.take() {
-            Some(s) if s.room == self.selected && s.rev == rev => Steady {
-                looks: s.looks.saturating_add(1),
-                ..s
-            },
-            Some(s) if s.room == self.selected => Steady {
-                rev,
-                rev_since: now,
-                looks: 0,
-                ..s
-            },
-            _ => Steady {
-                room: self.selected.clone(),
-                since: now,
-                rev,
-                rev_since: now,
-                looks: 0,
-            },
-        };
-        let ready = now - steady.since >= STEADY_SECS
-            && now - steady.rev_since >= DRAWN_SECS
-            && steady.looks >= DRAWN_LOOKS;
-        self.inbox.steady = Some(steady);
-        if self.inbox.on_screen.is_empty() {
-            return (false, false);
-        }
-        let Some(room) = self.room() else {
+            || self.scroll_memory.has_pending_restore();
+        let mut before = std::mem::take(&mut self.inbox.seen);
+        let Some(room) = self.room().filter(|_| !covered) else {
             return (false, false);
         };
-        let shown: HashSet<String> = self
-            .inbox
+        let log = &self.inbox;
+        let rects = log.rects.borrow();
+        let seen: HashMap<String, (f64, u8)> = log
             .items()
             .iter()
-            .filter(|i| !i.read && i.room == room.key && self.inbox.on_screen.contains(&i.message))
-            .filter(|i| self.history_row_in(room, &i.message, self.inbox.rows.as_ref()))
-            .map(|i| i.message.clone())
+            .filter(|i| !i.read && i.room == room.key)
+            .filter(|i| rects.get(&i.message).is_some_and(|r| r.is_in(&log.view)))
+            .filter(|i| self.history_row_in(room, &i.message, log.rows.as_ref()))
+            .map(|i| {
+                let looked = match before.remove(&i.message) {
+                    Some((since, looks)) => (since, looks.saturating_add(1)),
+                    None => (now, 1),
+                };
+                (i.message.clone(), looked)
+            })
             .collect();
-        if shown.is_empty() || !ready {
-            return (false, !shown.is_empty());
-        }
+        drop(rects);
         let room = room.key.clone();
-        let changed = self
-            .inbox
-            .mark_read(|i| i.room == room && shown.contains(&i.message));
-        (changed, false)
+        let changed = self.inbox.mark_read(|i| {
+            i.room == room
+                && seen
+                    .get(&i.message)
+                    .is_some_and(|(since, looks)| now - since >= SEEN_SECS && *looks >= SEEN_LOOKS)
+        });
+        let again = !changed && !seen.is_empty() || seen.len() > 1;
+        self.inbox.seen = seen;
+        (changed, again)
     }
 }
 

@@ -275,6 +275,49 @@ fn a_notifications_mark_as_read_reads_the_mention_and_tells_the_node() {
     assert_eq!(s.chat.reported.len(), 1);
 }
 
+/// The open room counts as read here as soon as a message lands, whatever the window shows.
+#[test]
+fn a_notifications_mark_as_read_for_the_open_room_tells_the_node() {
+    let mut s = tests::node_chat();
+    s.focus_changed(true);
+    show(&mut s.chat, with(OPEN, &[("a", 1, false)]));
+    s.focus_changed(false);
+    show(
+        &mut s.chat,
+        with(OPEN, &[("a", 1, false), ("b", 2, true), ("c", 3, true)]),
+    );
+    s.chat.reported.clear();
+    // The notification was about "b", and "c" came after it.
+    s.mark_read_through(OPEN, "b");
+    assert_eq!(log(&s.chat), [("c", false), ("b", true)]);
+    let told: Vec<_> = s.chat.reported.iter().map(|c| &c.action).collect();
+    assert!(
+        matches!(told[..], [crate::rooms::Action::MarkRead { up_to }] if up_to == "b"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn mark_all_read_on_the_mentions_tab_reads_what_it_lists() {
+    let mut rt = app(rooms(OPEN, |_| {}));
+    rt.update(|s, _| {
+        let mut all = with(OTHER, &[("a", 1, true)]);
+        let design = all.iter_mut().find(|r| r.key == "design-crew").unwrap();
+        let m = message(design, "m", NOW - 1, true);
+        design.messages.push(m);
+        show(&mut s.chat, all.clone());
+        s.chat.set_mode("design-crew", NotificationMode::Muted);
+        // Reconnecting: one of the rooms is not back yet.
+        all.retain(|r| r.key != OTHER);
+        s.chat
+            .show_node_rooms(all, None, LinkStatus::Reconnecting, NOW);
+    });
+    chord(&mut rt, 'i');
+    press(&mut rt, "inbox-tab-mentions");
+    press(&mut rt, "inbox-mentions-mark-all");
+    assert_eq!(log(&rt.state.chat), [("m", true), ("a", false)]);
+}
+
 #[test]
 fn mark_all_read_leaves_muted_rooms_alone() {
     let mut s = tests::node_chat();
@@ -414,6 +457,64 @@ fn a_mention_pushed_out_as_soon_as_it_came_stays_unread() {
         settle(&mut rt);
         assert_eq!(log(&rt.state.chat), [("a", false)], "{fillers}");
     }
+}
+
+/// A message just past the history's end is still inside the window, behind the composer.
+#[test]
+fn a_mention_behind_the_composer_is_not_seen() {
+    let mut behind = 0;
+    for up in (0..160).step_by(20) {
+        let mut rt = app(buried(&[], 30));
+        let scroll = format!("history-scroll-{OPEN}");
+        let end = rt.state.chat.history_pos.borrow().offset_for_test();
+        let to = scroll.clone();
+        rt.update(move |_, tx| tx.scroll_to_y(to, end - 5.0 - up as f32));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            let mut all = buried(&[], 30);
+            let r = all.iter_mut().find(|r| r.key == OPEN).unwrap();
+            r.messages.push(message(r, "end", NOW - 10, true));
+            show(&mut s.chat, all);
+        });
+        settle(&mut rt);
+        settle(&mut rt);
+        let (m, _) = rt.presented("msg-end").expect("drawn");
+        let (view, _) = rt.presented(&scroll).expect("drawn");
+        let bottom = view[1] + view[3];
+        if m[1] >= bottom {
+            behind += u32::from(m[1] + m[3] <= WINDOW_SIZE.1);
+            assert_eq!(
+                log(&rt.state.chat),
+                [("end", false)],
+                "{up}: {m:?} {view:?}"
+            );
+        }
+        rt.update(move |_, tx| tx.scroll_to_bottom(scroll));
+        settle(&mut rt);
+        settle(&mut rt);
+        assert_eq!(log(&rt.state.chat), [("end", true)], "{up}: scrolled to it");
+    }
+    assert!(
+        behind > 0,
+        "no try put it between the history and the window's edge"
+    );
+}
+
+/// The mention was drawn while the window was away, and another screen took the chat's place.
+#[test]
+fn a_mention_behind_a_setup_screen_is_not_seen() {
+    let mut rt = app(rooms(OPEN, |_| {}));
+    rt.update(|s, _| s.focus_changed(false));
+    rt.update(|s, _| show(&mut s.chat, with(OPEN, &[("a", 1, true)])));
+    settle(&mut rt);
+    rt.update(|s, _| s.access = crate::Access::Connecting);
+    settle(&mut rt);
+    rt.update(|s, _| s.focus_changed(true));
+    settle(&mut rt);
+    assert_eq!(log(&rt.state.chat), [("a", false)]);
+    rt.update(|s, _| s.access = crate::Access::Ready);
+    settle(&mut rt);
+    assert_eq!(log(&rt.state.chat), [("a", true)]);
 }
 
 /// Open `OPEN` scrolled to its top, with an unread mention at its end that was never in view.
@@ -643,6 +744,12 @@ fn the_app_saves_the_inbox_and_takes_it_up_again_per_node() {
         crate::address::NodeAddress::parse(&here).unwrap(),
     ));
     assert!(log(&s.chat).is_empty());
+    // What is read there is reported as it was here.
+    s.focus_changed(true);
+    s.apply_node(crate::address::NodeChoice::local());
+    s.chat.sink = None;
+    show(&mut s.chat, with(OPEN, &[("b", 1, false)]));
+    assert!(!s.chat.reported.is_empty());
     drop(s);
     assert_eq!(log(&start().chat), [("a", false)]);
     let _ = std::fs::remove_dir_all(&dir);

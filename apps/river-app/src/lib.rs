@@ -1318,6 +1318,14 @@ impl RiverApp {
             && matches!(self.access, Access::Example | Access::Ready)
     }
 
+    /// Whether the person has the chat screen in front of them, not a setup or access screen.
+    fn reading_rooms(&self) -> bool {
+        self.window_in_front()
+            && self.rooms_shown()
+            && self.self_install.is_none()
+            && self.chat.node.problem.is_none()
+    }
+
     /// Open the form that picks the node to use.
     pub fn node_open(&mut self) {
         self.chat.node.open();
@@ -1399,6 +1407,8 @@ impl RiverApp {
             chat.set_view_hook(Box::new(move |room| shown.viewing(room)));
         }
         self.chat = chat;
+        // The window did not change: what is read on the new node is reported from the start.
+        self.chat.set_window_front(self.focused);
         self.load_inbox();
         self.access = Access::Connecting;
         self.setup = Setup::Checking;
@@ -3218,7 +3228,7 @@ pub const SCENES: &[Scene] = &[
             |c| c.close_member(),
         )
     }),
-    // The unread and mentions overview, opened from the room list: rooms with unread messages,
+    // The inbox, opened from the room list: rooms with unread messages,
     // the one with a mention first, a muted room left out; and when everything is read.
     ("chat-overview", |s| overview_scene(s, false)),
     ("chat-overview-empty", |s| overview_scene(s, true)),
@@ -3859,9 +3869,9 @@ pub fn spec() -> AppSpec<RiverApp> {
         min_size: Some((640.0, 480.0)),
         setup: Some(load_logo),
         poll: Some(|s, now, tx| {
-            let (read, again) = s.chat.read_mentions_on_screen(s.window_in_front(), now);
+            let (read, again) = s.chat.read_mentions_on_screen(s.reading_rooms(), now);
             if again {
-                tx.wake_after(std::time::Duration::from_millis(100));
+                tx.wake_after(chat::mentions::LOOK_AGAIN);
             }
             let popup_changed = s.sync_unread(tx);
             // A send nobody answered says so, on the clock's time and not on a frame count.

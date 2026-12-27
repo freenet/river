@@ -115,8 +115,10 @@ a VPN, and point River at the local end of the tunnel.
    You can also create a room with the plus button.
 
 River saves a few small files in your per-user config directory (on Linux, `~/.config/river`, or `river` under `$XDG_CONFIG_HOME`): the
-node address you chose, the permission your node granted, and the background settings. Rooms,
-messages and identity are not stored there.
+node address you chose, the permission your node granted, the background settings, and the inbox.
+The inbox (`inbox.json`) holds the text of the newest 200 messages that mention you or reply to you,
+private rooms' included, readable by anyone who can read your files. Your rooms, their other
+messages and your identity are not stored there.
 
 **Settings** is the gear in the room list header, or Ctrl+, (Cmd+, on a Mac). Press Ctrl+/ (Cmd+/)
 to see every keyboard shortcut.
@@ -153,6 +155,7 @@ Everything here exists on `main`. Chords use Cmd instead of Ctrl on a Mac.
 - Type `@` to mention a member and `:smile` for an emoji.
 - Open a member's dialog and press **Message** to send a direct message. Try archiving a thread.
 - Jump to a room or member with Ctrl+K. Search the open room with Ctrl+F.
+- Open the inbox with Ctrl+I: unread rooms and direct messages, and the messages that mention you.
 - Turn on Do not disturb (the row in the room list, or Settings > Notifications) and check that
   notifications stop and return.
 - Close the window with the tray running, reopen it from the tray, and quit with Ctrl+Q.

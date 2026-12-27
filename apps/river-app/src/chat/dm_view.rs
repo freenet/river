@@ -965,7 +965,6 @@ impl Chat {
             return false;
         }
         self.remember_scroll();
-        self.inbox.clear_on_screen();
         // A thread left for another gets what a notification reply left for it.
         if let Some(prev) = self.dm.open.clone()
             && (prev.0 != room || prev.1 != uid)

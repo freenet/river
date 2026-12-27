@@ -1260,8 +1260,7 @@ impl Chat {
     /// message time (local minutes since 1970-01-01), which also sets today.
     ///
     /// A room's unread count comes from the node until the room is opened here; after that it
-    /// counts from where it was read on this device, since this app does not write the read
-    /// position back yet.
+    /// counts from where it was read on this device, which the node may not have heard yet.
     pub fn show_node_rooms(
         &mut self,
         mut rooms: Vec<Room>,
@@ -1451,7 +1450,6 @@ impl Chat {
     fn select_room(&mut self, key: &str) {
         if key != self.selected {
             self.remember_scroll();
-            self.inbox.clear_on_screen();
         }
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return;

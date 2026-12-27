@@ -343,7 +343,7 @@ impl RiverApp {
     pub(crate) fn mark_everything_read(&mut self) {
         self.chat.mark_all_read();
         self.chat.mark_all_dms_seen();
-        self.chat.mark_counted_mentions_read();
+        self.chat.mark_mentions_read(false);
         // The open room has nothing unread of its own (it is being read), but what the window
         // missed while away is on the badge: it is read now, here and on the node.
         if self.missed.1 > 0 {
@@ -684,9 +684,8 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             let mark = Button::new("Mark all read")
                 .variant(ButtonVariant::Ghost)
                 .disabled(!any_unread)
-                .on_press(|s: &mut RiverApp| {
-                    s.chat.inbox.mark_read(|_| true);
-                })
+                // Those it lists: during a reconnect some rooms can be missing.
+                .on_press(|s: &mut RiverApp| s.chat.mark_mentions_read(true))
                 .build(k)
                 .key("inbox-mentions-mark-all");
             let summary = match (any, unread_mentions) {
