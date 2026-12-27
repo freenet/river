@@ -2505,7 +2505,7 @@ pub(crate) async fn top_up_from_with<C: RiverDelegateChannel, S: RiverImportSeam
     let known = seam.known_rooms().await;
     let mut reader = RiverPredecessorIo::new(channel);
     let mut merged = 0u32;
-    for k in listed {
+    for k in &listed {
         let b = k.as_bytes();
         let wanted = match parse_room_storage_key(b) {
             Some(vk) => !known.contains(&vk.to_bytes()),
@@ -2545,6 +2545,12 @@ pub(crate) async fn top_up_from_with<C: RiverDelegateChannel, S: RiverImportSeam
     if merged > 0 {
         seam.flush().await?;
     }
+    // Last, so that a failure costs only this: a record the walk could not
+    // carry. Merged once, whatever the number of runs.
+    if let Some(record) = read_archived_record(&mut reader, &key, &listed).await? {
+        seam.carry_archived_record(predecessor.delegate_key, record)
+            .await?;
+    }
     Ok(merged)
 }
 
@@ -2576,7 +2582,8 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
     reader.prewarm(lineage).await;
     let mut seam = seam;
     // Before anything is imported, so a tab closed during the walk keeps it. A
-    // failure costs a repeated question; later walks try again.
+    // failure must not hold up the rooms: the next walk tries again, or, once
+    // this predecessor is resolved, the top-up ([`top_up_from_with`]).
     if let Some((from, record)) = newest_archived_record(&mut reader, lineage).await {
         if let Err(e) = seam.carry_archived_record(from, record).await {
             warn!("archived generations: the earlier record was not carried over ({e})");
@@ -2608,35 +2615,48 @@ async fn newest_archived_record<C: RiverDelegateChannel>(
     reader: &mut RiverPredecessorIo<'_, C>,
     lineage: &[DelegateLineageEntry],
 ) -> Option<([u8; 32], super::archived_recovery::Record)> {
+    let mut newest_first: Vec<&DelegateLineageEntry> = lineage.iter().collect();
+    newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
+    for entry in newest_first {
+        let listed = match reader.prewarmed.get(&entry.delegate_key[..]) {
+            Some(Prewarmed::Listed(keys)) => keys.clone(),
+            _ => continue,
+        };
+        let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
+        match read_archived_record(reader, &key, &listed).await {
+            Ok(None) => {}
+            Ok(Some(record)) => return Some((entry.delegate_key, record)),
+            Err(e) => {
+                warn!("archived generations: an earlier record could not be read ({e})");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// The archived-generation record of `predecessor`, whose key index is `listed`:
+/// `None` when it never asked. `Err` only when it could not be read.
+async fn read_archived_record<C: RiverDelegateChannel>(
+    reader: &mut RiverPredecessorIo<'_, C>,
+    predecessor: &DelegateKey,
+    listed: &[ChatDelegateKey],
+) -> Result<Option<super::archived_recovery::Record>, String> {
     use super::archived_recovery::{
         decode_predecessor_record, predecessor_record_kind, PredecessorRecord, Record,
         ARCHIVED_RECORD_KEY,
     };
-    let mut newest_first: Vec<&DelegateLineageEntry> = lineage.iter().collect();
-    newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
-    for entry in newest_first {
-        let kind = match reader.prewarmed.get(&entry.delegate_key[..]) {
-            Some(Prewarmed::Listed(keys)) => predecessor_record_kind(keys),
-            _ => None,
-        };
-        let record = match kind {
-            None => continue,
-            Some(PredecessorRecord::DesktopOnly) => Record::default(),
-            Some(PredecessorRecord::Stored) => {
-                let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
-                match reader.get_key(&key, ARCHIVED_RECORD_KEY).await {
-                    Ok(Some(bytes)) => decode_predecessor_record(&bytes),
-                    Ok(None) => Record::default(),
-                    Err(e) => {
-                        warn!("archived generations: an earlier record could not be read ({e})");
-                        return None;
-                    }
-                }
-            }
-        };
-        return Some((entry.delegate_key, record));
-    }
-    None
+    Ok(match predecessor_record_kind(listed) {
+        None => None,
+        Some(PredecessorRecord::DesktopOnly) => Some(Record::default()),
+        Some(PredecessorRecord::Stored) => Some(
+            reader
+                .get_key(predecessor, ARCHIVED_RECORD_KEY)
+                .await?
+                .map(|bytes| decode_predecessor_record(&bytes))
+                .unwrap_or_default(),
+        ),
+    })
 }
 
 /// Carry `record`, the earliest seed a walk found ([`walk_with`]'s third
@@ -3411,6 +3431,7 @@ mod tests {
         err_after_apply_for: Option<VerifyingKey>,
         mentions: Vec<crate::mentions_log::MentionsLog>,
         archived_records: Vec<([u8; 32], super::super::archived_recovery::Record)>,
+        fail_record: bool,
     }
 
     impl MemorySeam {
@@ -3432,6 +3453,7 @@ mod tests {
                 err_after_apply_for: None,
                 mentions: Vec::new(),
                 archived_records: Vec::new(),
+                fail_record: false,
             }
         }
     }
@@ -3447,6 +3469,9 @@ mod tests {
             record: super::super::archived_recovery::Record,
         ) -> Result<(), String> {
             self.events.push("record");
+            if self.fail_record {
+                return Err("refused".to_string());
+            }
             self.archived_records.push((from, record));
             Ok(())
         }
@@ -4682,6 +4707,43 @@ mod tests {
                 "merged by the seam, never copied as an item"
             );
         }
+    }
+
+    /// A record that cannot be carried does not hold up the rooms, and is not
+    /// lost once the walk resolved its predecessor: the top-up carries it, and
+    /// fails (so its run is not counted) for as long as that fails.
+    #[test]
+    fn a_record_the_walk_could_not_carry_is_carried_by_the_top_up() {
+        use super::super::archived_recovery::{Record, ARCHIVED_RECORD_KEY};
+        let record = Record {
+            review: true,
+            ..Default::default()
+        };
+        let slot = cbor(&RoomSlot::Present(Box::new(room_with_identity(vk(4), 6))));
+        let mut gen2 = DelegateSim::default();
+        gen2.store
+            .insert(chat_delegate::room_storage_key(&vk(4)), slot);
+        gen2.store
+            .insert(ARCHIVED_RECORD_KEY.to_vec(), cbor(&record));
+        let channel = MockChannel::default()
+            .with_delegate(&pred_key(0), DelegateSim::default())
+            .with_delegate(&pred_key(1), DelegateSim::default())
+            .with_delegate(&pred_key(2), gen2)
+            .with_delegate(&successor_key(), DelegateSim::default());
+        let mut seam = MemorySeam::new();
+        seam.fail_record = true;
+        let (journaled, mut seam) = walk_j(&channel, seam);
+        assert!(seam.rooms.map.contains_key(&vk(4)), "the rooms still come");
+        assert!(
+            journaled.status.is_some_and(|s| s.is_complete()),
+            "no later walk would try again"
+        );
+        let newest = &lineage3()[2];
+        assert!(block_on(top_up_from_with(&channel, &mut seam, newest)).is_err());
+        assert!(seam.archived_records.is_empty());
+        seam.fail_record = false;
+        block_on(top_up_from_with(&channel, &mut seam, newest)).unwrap();
+        assert_eq!(seam.archived_records, [(newest.delegate_key, record)]);
     }
 
     fn seed(created_at_ms: u64, fill: u8) -> crate::avatar_salt::AvatarSeedRecord {

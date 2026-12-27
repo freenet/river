@@ -288,6 +288,10 @@ struct State {
     /// The current delegate holds messages set aside by a switch, so a switch
     /// may have been cut short.
     listed_kept: bool,
+    /// Archived generations a predecessor's record made active on this page load
+    /// ([`carry_record`]). Not asked until the generations are read again: the
+    /// sweep and the journal under way were sized without them.
+    carried_now: Vec<[u8; 32]>,
     /// Identities replaced earlier, as stored under [`KEPT_IDENTITY_PREFIX`].
     kept: Vec<(VerifyingKey, RoomData)>,
 }
@@ -306,12 +310,15 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
 }
 
 fn active_generations() -> Vec<[u8; 32]> {
-    with_state(|s| {
-        s.record
-            .as_ref()
-            .map(|r| r.active.clone())
-            .unwrap_or_default()
-    })
+    with_state(|s| active_now(s.record.as_ref(), &s.carried_now))
+}
+
+/// The active generations asked on this page load (see [`State::carried_now`]).
+/// Pure.
+fn active_now(record: Option<&Record>, carried_now: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let mut active = record.map(|r| r.active.clone()).unwrap_or_default();
+    active.retain(|key| !carried_now.contains(key));
+    active
 }
 
 /// Read the record once per page load. Must succeed before the journal's
@@ -434,6 +441,9 @@ fn record_carried(live: Option<Record>, old: Record, from: [u8; 32]) -> Record {
         done: true,
         ..Default::default()
     });
+    if record.done && !old.done {
+        record.open_loads = 0;
+    }
     record.done &= old.done;
     record.checked_at_ms = record.checked_at_ms.max(old.checked_at_ms);
     record.review |= old.review;
@@ -454,22 +464,40 @@ fn record_carried(live: Option<Record>, old: Record, from: [u8; 32]) -> Record {
 }
 
 /// Merge the record of predecessor `from` into the current delegate's, durably.
-/// The walk calls it BEFORE it imports anything. The generations it makes active
-/// are read on the next load: this load's lineage is already fixed.
+/// The walk calls it BEFORE it imports anything, and the post-resolve top-up
+/// again, for a walk that could not. The generations it makes active are read
+/// from the next load on ([`State::carried_now`]).
 pub(crate) async fn carry_record(from: [u8; 32], old: Record) -> Result<(), String> {
     ensure_loaded().await?;
-    if !with_state(|s| carry_wanted(s.record.as_ref(), &from)) {
-        return Ok(());
+    let new = carry_with(&LiveIo, from, old).await?;
+    with_state(|s| s.carried_now.extend(new));
+    Ok(())
+}
+
+/// [`carry_record`] over `io`. The generations it made active, or `Err` with
+/// nothing changed when the record could not be stored.
+async fn carry_with<IO: ArchiveIo>(
+    io: &IO,
+    from: [u8; 32],
+    old: Record,
+) -> Result<Vec<[u8; 32]>, String> {
+    if !carry_wanted(io.record().as_ref(), &from) {
+        return Ok(Vec::new());
     }
-    LiveIo
-        .update(|live| {
-            if carry_wanted(live.as_ref(), &from) {
-                record_carried(live, old, from)
-            } else {
-                live.unwrap_or_default()
-            }
-        })
-        .await
+    let mut new = Vec::new();
+    io.update(|live| {
+        let known = live.as_ref().map(|r| r.active.clone()).unwrap_or_default();
+        // Asked again: another write may have finished while this one waited.
+        let record = if carry_wanted(live.as_ref(), &from) {
+            record_carried(live, old, from)
+        } else {
+            live.unwrap_or_default()
+        };
+        new.extend(record.active.iter().filter(|key| !known.contains(key)));
+        record
+    })
+    .await?;
+    Ok(new)
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +953,10 @@ fn reload_after(outcome: Outcome, forced: bool) -> bool {
 
 /// Load again, sweeping the asked generations even over rooms already loaded.
 fn read_active_again() {
-    with_state(|s| s.sweep_wanted = true);
+    with_state(|s| {
+        s.sweep_wanted = true;
+        s.carried_now.clear();
+    });
     super::migration_journal::rearm_for_new_lineage();
     chat_delegate::retry_rooms_load();
 }

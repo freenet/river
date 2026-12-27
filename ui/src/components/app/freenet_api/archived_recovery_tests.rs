@@ -508,6 +508,7 @@ fn an_unfinished_question_survives_a_rekey() {
     // The new store has no record, or one made meanwhile that asks nothing.
     let quiet = Record {
         done: true,
+        open_loads: MAX_OPEN_LOADS,
         checked_at_ms: 7,
         ..Default::default()
     };
@@ -580,6 +581,50 @@ fn each_earlier_record_is_merged_once() {
     assert!(!carry_wanted(Some(&from(newer)), &newer));
     assert!(!carry_wanted(Some(&from(newer)), &older));
     assert!(carry_wanted(Some(&from(older)), &newer));
+}
+
+/// The live carry: stored once, and a store that is refused leaves the record
+/// to be carried by a later attempt.
+#[test]
+fn a_record_is_carried_durably_and_once() {
+    let from = legacy_delegate_pairs().last().unwrap().0;
+    let found = askable()[5];
+    let old = Record {
+        active: vec![found],
+        declined: vec![[9; 32]],
+        ..Default::default()
+    };
+    let refused = FakeIo {
+        store_fails_from: Some(0),
+        ..Default::default()
+    };
+    assert!(block_on(carry_with(&refused, from, old.clone())).is_err());
+    assert!(carry_wanted(refused.record().as_ref(), &from));
+
+    let io = FakeIo::default();
+    assert_eq!(
+        block_on(carry_with(&io, from, old.clone())),
+        Ok(vec![found])
+    );
+    assert_eq!(io.record().unwrap().declined, [[9; 32]]);
+    // The user looks again, which clears what they had turned down.
+    io.record.borrow_mut().as_mut().unwrap().declined.clear();
+    assert_eq!(block_on(carry_with(&io, from, old)), Ok(vec![]));
+    assert!(io.record().unwrap().declined.is_empty());
+    assert_eq!(io.stored.borrow().len(), 1);
+}
+
+/// The sweep under way counts its answers against the generations it asked, so
+/// one found in an earlier record waits for the next read.
+#[test]
+fn a_generation_from_an_earlier_record_is_asked_from_the_next_load_on() {
+    let record = Record {
+        active: vec![[1; 32], [2; 32]],
+        ..Default::default()
+    };
+    assert_eq!(active_now(Some(&record), &[[2; 32]]), [[1; 32]]);
+    assert_eq!(active_now(Some(&record), &[]), [[1; 32], [2; 32]]);
+    assert!(active_now(None, &[]).is_empty());
 }
 
 /// "Keep the current one" in a store that has no record yet.
@@ -921,6 +966,39 @@ fn the_hooks_are_in_place() {
             "sweep",
             body(own, "fn read_active_again() {", "\n}\n"),
             "s.sweep_wanted = true",
+        ),
+        (
+            "carried generations",
+            body(
+                own,
+                "fn read_active_again() {",
+                "
+}
+",
+            ),
+            "s.carried_now.clear();",
+        ),
+        (
+            "held back",
+            body(
+                own,
+                "pub(crate) async fn carry_record(",
+                "
+}
+",
+            ),
+            "s.carried_now.extend(new)",
+        ),
+        (
+            "kept decision",
+            body(
+                own,
+                "fn set_record(",
+                "
+}
+",
+            ),
+            "s.record = new;",
         ),
         (
             "rearm",
