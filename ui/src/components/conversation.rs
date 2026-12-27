@@ -41,6 +41,7 @@ mod history_scroll;
 mod history_window;
 mod markdown;
 mod mention;
+mod mention_jump;
 mod message_input;
 mod newcomer_limit;
 mod owner_notice;
@@ -77,7 +78,7 @@ mod reaction_picker;
 mod reply_highlight;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use self::reaction_picker::is_open as reaction_picker_is_open;
-pub(crate) use self::reply_highlight::jump_to_newcomer_message;
+pub(crate) use self::reply_highlight::{jump_to_newcomer_message, PENDING_MESSAGE_JUMP};
 mod seal;
 use self::failed_send_notice::FailedSendNotice;
 #[cfg(target_arch = "wasm32")]
@@ -1963,8 +1964,16 @@ pub fn Conversation() -> Element {
             // The new room opens at its newest message; this also cancels a
             // request made in the old room, and drops the captures taken from
             // the OLD room's geometry, which must not restore into the new
-            // room (#505).
-            reader_position.request_end(room);
+            // room (#505). Unless it opens for a jump to a message, which must
+            // not pass through the end: that would read everything below it.
+            let for_jump = reply_highlight::PENDING_MESSAGE_JUMP
+                .try_peek()
+                .is_ok_and(|jump| jump.as_ref().is_some_and(|(to, _)| Some(*to) == room));
+            if for_jump {
+                reader_position.open_for_jump();
+            } else {
+                reader_position.request_end(room);
+            }
             reader_position.extend_newer.set(false);
             reader_position
                 .room_epoch
@@ -1984,6 +1993,14 @@ pub fn Conversation() -> Element {
         changed
     };
 
+    // The Latest observer, once the effect that installs it has run.
+    #[cfg(target_arch = "wasm32")]
+    let latest_observer = use_hook(|| {
+        Rc::new(std::cell::RefCell::new(
+            None::<crate::components::scroll_to_latest::SentinelObserver>,
+        ))
+    });
+
     // Re-window when the reader opens a DIFFERENT room. The window means "how
     // far back have I looked in THIS room", so carrying it across rooms would
     // render a freshly-opened room to the depth of the last one.
@@ -1994,6 +2011,8 @@ pub fn Conversation() -> Element {
     // window the reader had scrolled back through — dropping them to the newest
     // 60 items mid-read.
     {
+        #[cfg(target_arch = "wasm32")]
+        let latest_observer = latest_observer.clone();
         let prev_windowed_room =
             use_hook(|| Rc::new(std::cell::Cell::new(None::<ed25519_dalek::VerifyingKey>)));
         use_effect(move || {
@@ -2007,8 +2026,14 @@ pub fn Conversation() -> Element {
                 // Re-gate the backfill sentinel; see `opening_snap_done`.
                 opening_snap_done.set(false);
                 // Hide the scroll-to-latest button until the observer reports
-                // on the new room.
+                // on the new room, and have it report: otherwise it speaks only
+                // on a change, and an end that was out of view and still is
+                // would leave the button hidden.
                 newest_in_view.set(true);
+                #[cfg(target_arch = "wasm32")]
+                if let Some(observer) = latest_observer.borrow().as_ref() {
+                    observer.report_again();
+                }
             }
         });
     }
@@ -2452,10 +2477,9 @@ pub fn Conversation() -> Element {
                 note_newest_seen(&reader_position);
             }
         });
-        // Leaked, so it never disconnects: the Conversation component is
-        // mounted once and never unmounted (hidden/shown via CSS), so this
-        // leak is bounded, and `use_effect` has no cleanup hook.
-        std::mem::forget(observer);
+        // Kept for the room-change effect above, and disconnected with this
+        // component, which a viewed public room replaces.
+        *latest_observer.borrow_mut() = observer;
     });
 
     // The settle listener and the resize observer. Installed once each, in
@@ -2496,7 +2520,7 @@ pub fn Conversation() -> Element {
                 false
             };
             let _ = window_items();
-            // Hook order places the `PENDING_NEWCOMER_JUMP` effect after this one, so
+            // Hook order places the `PENDING_MESSAGE_JUMP` effect after this one, so
             // its `window_items.with_mut` schedules a render + DOM patch before this
             // effect re-runs; any reveal resize afterward sees an expanded DOM.
             reader_position.set_row_needs_render(false);
@@ -2512,6 +2536,7 @@ pub fn Conversation() -> Element {
                 reader_position.clear_request();
             }
             note_newest_seen(&reader_position);
+            mention_jump::note_mentions_on_screen(&reader_position);
         });
     }
 
@@ -2540,8 +2565,10 @@ pub fn Conversation() -> Element {
                 return;
             }
             note_newest_seen(&reader_position);
+            mention_jump::note_mentions_on_screen(&reader_position);
         });
     }
+    mention_jump::use_mention_tracking(reader_position.clone(), reaction_surfaces);
 
     // Handler for toggling a reaction on a message (add or remove)
     let handle_toggle_reaction = {
@@ -2692,7 +2719,7 @@ pub fn Conversation() -> Element {
         let reader_position = reader_position.clone();
         use_effect(move || {
             crate::util::signal_guard::anchor();
-            let target = match reply_highlight::PENDING_NEWCOMER_JUMP.try_read() {
+            let target = match reply_highlight::PENDING_MESSAGE_JUMP.try_read() {
                 Ok(guard) => guard.clone(),
                 Err(_) => {
                     crate::util::signal_guard::schedule_nudge();
@@ -2703,7 +2730,7 @@ pub fn Conversation() -> Element {
                 return;
             };
             if CURRENT_ROOM.peek().owner_key != Some(room) {
-                if let Ok(mut pending) = reply_highlight::PENDING_NEWCOMER_JUMP.signal().try_write()
+                if let Ok(mut pending) = reply_highlight::PENDING_MESSAGE_JUMP.signal().try_write()
                 {
                     *pending = None;
                 } else {
@@ -2716,20 +2743,32 @@ pub fn Conversation() -> Element {
                 return;
             };
             let Some((groups, ..)) = groups_guard.as_deref() else {
-                // Keep PENDING_NEWCOMER_JUMP until message_groups loads.
+                // Keep PENDING_MESSAGE_JUMP until message_groups loads.
                 return;
             };
             let idx = groups
                 .iter()
                 .position(|item| history_scroll::item_holds_anchor_key(item, &anchor_key));
-            let mut pending_sig = reply_highlight::PENDING_NEWCOMER_JUMP.signal();
+            let mut pending_sig = reply_highlight::PENDING_MESSAGE_JUMP.signal();
             let Ok(mut pending) = pending_sig.try_write() else {
                 crate::util::signal_guard::schedule_nudge();
                 return;
             };
             *pending = None;
             drop(pending);
+            let opening = reader_position.take_opening_jump();
             let Some(idx) = idx else {
+                drop(groups_guard);
+                if opening {
+                    reader_position.request_end(Some(room));
+                    complete_scroll_request(&reader_position, opening_snap_done);
+                }
+                crate::util::defer(|| {
+                    crate::components::toast::show_toast(
+                        "Could not find that message in the room.",
+                        None,
+                    )
+                });
                 return;
             };
             let needed = groups.len().saturating_sub(idx);
@@ -2742,7 +2781,9 @@ pub fn Conversation() -> Element {
             let landed = !reader_position.hidden()
                 && !reader_position.has_newer.get()
                 && complete_scroll_request(&reader_position, opening_snap_done);
-            if !landed {
+            if landed {
+                mention_jump::note_mentions_on_screen(&reader_position);
+            } else {
                 // `with_mut` intentionally marks `window_items` dirty even when `*n >= needed`
                 // so the render drops any held range and schedules the post-render
                 // completion effect above.
@@ -2941,6 +2982,10 @@ pub fn Conversation() -> Element {
                                     // (and DMs) are invisible on mobile while a room fills
                                     // the screen — surface them on the room-list button.
                                     CountBadge { count: panel_unread().count, quiet: !panel_unread().alerts, position: "top-0 right-0", testid: "hamburger-unread-badge" }
+                                }
+                                crate::components::mentions_inbox::MentionsInboxButton {
+                                    testid: "header-mentions-button",
+                                    class: "md:hidden",
                                 }
                                 // Description is a sibling of the title button, not a child:
                                 // `<a>` is interactive content and cannot be nested inside
@@ -3637,6 +3682,7 @@ pub fn Conversation() -> Element {
                         mobile_sheet: wait_covered_by_sheet,
                     }
                 }
+                mention_jump::MentionJumpBar {}
                 // Latest (#402): shown while the newest message's bottom is off
                 // screen, or a held range withholds newer items.
                 if !newest_in_view() || reader_position.has_newer.get() {
@@ -3941,7 +3987,7 @@ pub fn Conversation() -> Element {
                     },
                     None => rsx! {
                         // Mobile: show hamburger to access room list even with no room selected
-                        div { class: "md:hidden flex-shrink-0 px-3 py-3 border-b border-border bg-panel",
+                        div { class: "md:hidden flex-shrink-0 flex items-center justify-between px-3 py-3 border-b border-border bg-panel",
                             button {
                                 // `relative` anchors the unread badge overlay.
                                 class: "relative p-2 rounded-lg text-text-muted hover:text-accent hover:bg-surface transition-colors",
@@ -3959,6 +4005,10 @@ pub fn Conversation() -> Element {
                                 // hamburger; with no room selected every room's
                                 // unread (plus DMs) counts.
                                 CountBadge { count: panel_unread().count, quiet: !panel_unread().alerts, position: "top-0 right-0", testid: "hamburger-unread-badge" }
+                            }
+                            crate::components::mentions_inbox::MentionsInboxButton {
+                                testid: "header-mentions-button",
+                                class: "",
                             }
                         }
                         // freenet/river#509: this panel is the ONLY thing a

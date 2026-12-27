@@ -127,7 +127,8 @@ fn covering_now(delete_confirmation: bool, mobile_sheet: bool) -> Option<bool> {
             .ok()?
             .is_some()
         || CREATE_ROOM_MODAL.try_read().ok()?.show
-        || INVITE_VIA_DM_PICKER.try_read().ok()?.is_some();
+        || INVITE_VIA_DM_PICKER.try_read().ok()?.is_some()
+        || *crate::mentions_log::MENTIONS_OPEN.try_read().ok()?;
     if app_modal || delete_confirmation || mobile_sheet {
         return Some(true);
     }

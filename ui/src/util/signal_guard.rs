@@ -192,6 +192,10 @@ mod tests {
             include_str!("../components/conversation.rs"),
         ),
         (
+            "mention_jump.rs",
+            include_str!("../components/conversation/mention_jump.rs"),
+        ),
+        (
             "toast.rs banner clearance",
             include_str!("../components/toast.rs"),
         ),
@@ -334,7 +338,8 @@ mod tests {
 
     #[test]
     fn every_fallible_effect_anchors_before_its_first_try_read_and_nudges() {
-        // 17 effects across seven files; app.rs has 5, dm_thread_modal.rs 2 (the
+        // 18 effects across eight files; mention_jump.rs has 1
+        // (the log subscription), app.rs has 5, dm_thread_modal.rs 2 (the
         // DM_DRAFT merge and the DM read rule), members.rs 2 (ExportIdentityModal,
         // and ImportIdentityModal's stall clock, freenet/river#1219), conversation.rs 5
         // (the room read rule's foreground re-check, the two description
@@ -347,7 +352,7 @@ mod tests {
             GUARDED_EFFECT_SITES,
             "use_effect(",
             "freenet/river#559",
-            17,
+            18,
         );
     }
 

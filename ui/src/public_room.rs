@@ -2269,14 +2269,19 @@ mod tests {
         // listed: response_handler.rs, which restores the saved selection at
         // startup and leaves a room opened by link on screen; public_join.rs,
         // whose `submit` closes the viewer; and this file's own redirect.
-        // Only get_response.rs calls `close_now()` directly because its
-        // callers are already inside `defer()`; event handlers must use
-        // `close()`.
+        // Only get_response.rs and mentions_inbox.rs call `close_now()`
+        // directly, because they are already inside `defer()`; event handlers
+        // must use `close()`.
         for (rel, selections, close_call) in [
             ("components/room_list.rs", 1, "public_room::close()"),
             ("components/app/notifications.rs", 2, "public_room::close()"),
             (
                 "components/app/freenet_api/response_handler/get_response.rs",
+                1,
+                "public_room::close_now()",
+            ),
+            (
+                "components/mentions_inbox.rs",
                 1,
                 "public_room::close_now()",
             ),

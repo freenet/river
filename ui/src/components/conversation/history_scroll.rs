@@ -114,10 +114,18 @@ pub(super) struct ReaderPosition {
     /// The pending explicit scroll, if any. While newer items are held back
     /// the render first selects the latest range for it.
     request: std::cell::RefCell<Option<ScrollRequest>>,
-    /// Set when `PENDING_NEWCOMER_JUMP` dirties `window_items` for a `Row` request,
+    /// The room opened with a jump to one of its messages pending
+    /// (`PENDING_MESSAGE_JUMP`), so it does not open at its end: the jump's
+    /// effect asks for the row, or for the end if the message is gone.
+    opening_jump: std::cell::Cell<bool>,
+    /// Set when `PENDING_MESSAGE_JUMP` dirties `window_items` for a `Row` request,
     /// cleared by the post-render history effect so a premature reveal resize does
     /// not drop the request before the expanded window has rendered.
     row_needs_render: std::cell::Cell<bool>,
+    /// The mobile message sheet is open over the history, so a mention there is
+    /// not on screen (`mention_jump.rs`).
+    #[cfg(target_arch = "wasm32")]
+    pub(super) under_sheet: std::cell::Cell<bool>,
     /// The next render extends a held range by one page of newer items.
     pub(super) extend_newer: std::cell::Cell<bool>,
     /// Bumped on every room change, so a deferred trim can detect one.
@@ -175,8 +183,23 @@ impl ReaderPosition {
             room,
             target: ScrollTarget::End,
         });
+        self.opening_jump.set(false);
         self.row_needs_render.set(false);
         self.drop_pending_corrections();
+    }
+
+    /// The room is opening for a pending jump: move nowhere, and count nothing
+    /// as seen, until the jump's effect says where to.
+    pub(super) fn open_for_jump(&self) {
+        self.clear_request();
+        self.opening_jump.set(true);
+        self.drop_pending_corrections();
+    }
+
+    /// Whether the room was opening for a jump, which is now being decided.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn take_opening_jump(&self) -> bool {
+        self.opening_jump.replace(false)
     }
 
     /// Ask for one move to `anchor_key` (`msg-{anchor_key}`) in `room`'s history.
@@ -186,6 +209,7 @@ impl ReaderPosition {
             room: Some(room),
             target: ScrollTarget::Row { anchor_key },
         });
+        self.opening_jump.set(false);
         // Keep `end_hold` until `complete_scroll_request` actually moves the view
         // to the row: an aborted Row request (vanished target, room switch) leaves
         // a reader at the end still held there.
@@ -194,7 +218,7 @@ impl ReaderPosition {
     }
 
     pub(super) fn has_request(&self) -> bool {
-        self.request.borrow().is_some()
+        self.request.borrow().is_some() || self.opening_jump.get()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -210,7 +234,6 @@ impl ReaderPosition {
         self.row_needs_render.set(pending);
     }
 
-    #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn clear_request(&self) {
         *self.request.borrow_mut() = None;
         self.row_needs_render.set(false);
@@ -998,6 +1021,10 @@ pub(super) fn note_newest_seen(reader: &ReaderPosition) {
     if reader.seen_noted.borrow().as_ref() == Some(&newest) {
         return;
     }
+    // On the way to a message: the view is not where the reader will be.
+    if reader.opening_jump.get() || reader.has_row_request() {
+        return;
+    }
     if reader.hidden() || !ROOM_HISTORY.end_seen() {
         return;
     }
@@ -1118,6 +1145,7 @@ pub(super) fn install_scroll_settle_listener(
                 remember_reading_position(&reader);
                 note_newest_seen(&reader);
             }
+            super::mention_jump::note_mentions_on_screen(&reader);
         }) as Box<dyn FnMut()>)
     };
     let settle_fn: js_sys::Function = settle.as_ref().unchecked_ref::<js_sys::Function>().clone();
@@ -1300,6 +1328,8 @@ pub(super) fn observe_history_resize(
     let callback_reader = reader.clone();
     let cb = Closure::wrap(Box::new(move |_: js_sys::Array| {
         on_history_resize(&callback_reader, opening_snap_done);
+        // A reveal can put a mention on screen with no scroll and no render.
+        super::mention_jump::note_mentions_on_screen(&callback_reader);
     }) as Box<dyn FnMut(js_sys::Array)>);
     let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) else {
         return false;
@@ -1338,6 +1368,23 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// Opening for a jump owns the view like a request, until the jump's effect
+    /// asks for the row, or for the end when the message is gone.
+    #[test]
+    fn opening_for_a_jump_holds_the_view_until_a_move_is_asked_for() {
+        let room = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key();
+        let reader = ReaderPosition::default();
+        reader.request_end(None);
+        reader.open_for_jump();
+        assert!(reader.has_request());
+        assert!(reader.request.borrow().is_none(), "no move to the end");
+        reader.request_end(Some(room));
+        assert!(!reader.take_opening_jump(), "another move replaces it");
+        reader.open_for_jump();
+        assert!(reader.take_opening_jump());
+        assert!(!reader.has_request());
     }
 
     #[test]

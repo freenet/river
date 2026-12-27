@@ -236,7 +236,7 @@ Known limitations:
   history, and a quoted message that is not rendered is left alone (no
   paging). The highlight is a two-second Web Animations API animation on the
   whole row; it changes no height.
-- A waiting-list Jump to message (`PENDING_NEWCOMER_JUMP` /
+- A waiting-list Jump to message, and a jump to a mention (`PENDING_MESSAGE_JUMP` /
   `ScrollTarget::Row`) IS a `ReaderPosition` request: it closes Discover,
   switches from the mobile Members view to Chat if needed, tries
   `complete_scroll_request` against already-mounted rows first when the
@@ -262,7 +262,9 @@ Known limitations:
   the message's edge, never the spacer. It carries no row or anchor key.
 - Latest appears when the newest message's bottom is more than 4px below
   the visible area, or a held range withholds newer messages. The margin is
-  measured against the message, not the padding below it.
+  measured against the message, not the padding below it. Its observer reports
+  changes only, so whatever sets `newest_in_view` by hand (a room change) must
+  also call `SentinelObserver::report_again`.
 - A room's read marker advances when the history is in the foreground (not
   required for following), has completed its reveal restore, the rendered
   range reaches the room's latest message, and that message's bottom is on
@@ -271,6 +273,29 @@ Known limitations:
   without scrolling. Scrolling
   through a partial range does not advance it. Every mark-read path is
   bounded by the message published in `NEWEST_SEEN`.
+
+## Mentions
+
+A message that @mentions the reader or replies to them is read on its own rule,
+not the room's marker (`mentions_log.rs`, `conversation/mention_jump.rs`): once
+at least half its row has been on screen in the foreground, or it was
+dismissed or marked read. Unlike the room's marker, it stays unread under any
+dialog (`modal_a11y::any_dialog_open`, the inbox included) and the mobile
+message sheet, and is checked again when they close; the small popovers (the
+reaction picker, a reactor list) do not count. The room's marker only supplies
+a guess (`ReadMark::BehindMarker`) for messages found on the first look at a
+room in a session, or that came together with the marker. One that lands behind the marker later, or that an edit
+turns into a mention, is unread. So opening a room at its end leaves a
+mention further up unread, and the jump bar at the top of the history offers
+it. The check runs after renders, settles, resizes, log changes and the
+foreground re-check, never while a request is pending or a reveal is not restored, and
+scrolls nothing.
+
+The bar's jump and the inbox's are the waiting-list Jump's row request (above),
+through the same `PENDING_MESSAGE_JUMP`. The inbox sets it with the room
+switch, and the room then opens at the message without passing through its end
+(`ReaderPosition::open_for_jump`), so the messages below it stay unread. A target the room no longer
+holds shows a toast.
 
 The app root's width is the viewport's (`.app-root { width: 100vw }` in
 `tailwind.css`), not just `position: fixed; inset: 0`. Narrowing the window,

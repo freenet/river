@@ -22,6 +22,7 @@ use crate::components::icons::{
 };
 use crate::components::loading_dots::{SmallDots, WaveDots};
 use crate::components::members::{ConnectionStatusIndicator, ImportIdentityModal};
+use crate::components::mentions_inbox::MentionsInboxButton;
 use crate::components::room_list::dm_rail_section::DmRailSection;
 use crate::components::room_list::join_with_code_modal::JoinWithCodeModal;
 use crate::components::tooltip::WithTooltip;
@@ -305,6 +306,13 @@ pub fn RoomList() -> Element {
             crate::util::signal_guard::schedule_nudge();
             return Vec::new();
         };
+        let mentions = match crate::mentions_log::MENTIONS_LOG.try_read() {
+            Ok(log) => Some(log),
+            Err(_) => {
+                crate::util::signal_guard::schedule_nudge();
+                None
+            }
+        };
 
         rooms
             .ordered_room_keys()
@@ -373,6 +381,18 @@ pub fn RoomList() -> Element {
                     room_badge(room_data, mode)
                 };
                 let unread = badge.count;
+                // Unread mentions, marked beside an All room's count of every
+                // unread message. A Mentions room's badge is loud for one
+                // already, except for one the room was opened below: the read
+                // marker is past it. A Muted room shows nothing.
+                let marks_mentions = mode != crate::room_data::NotificationMode::Muted
+                    && badge.mentions.unwrap_or(0) == 0;
+                let mention_unread = match &mentions {
+                    Some(log) if marks_mentions && (chat_hidden || !is_current) => {
+                        log.unread_in(room_data)
+                    }
+                    _ => 0,
+                };
                 Some((
                     room_key,
                     room_name,
@@ -381,6 +401,7 @@ pub fn RoomList() -> Element {
                     is_private,
                     unread,
                     badge,
+                    mention_unread,
                     sync_error,
                 ))
             })
@@ -438,6 +459,7 @@ pub fn RoomList() -> Element {
                     }
                     span { class: "text-[18px] font-bold tracking-[-0.01em] text-text", "River" }
                 }
+                MentionsInboxButton { testid: "rail-mentions-button-mobile", class: "ml-auto" }
             }
             // Brand row (desktop): the dolphin and the wordmark.
             div {
@@ -449,6 +471,7 @@ pub fn RoomList() -> Element {
                     alt: ""
                 }
                 span { class: "text-[18px] font-bold tracking-[-0.01em] text-text", "River" }
+                MentionsInboxButton { testid: "rail-mentions-button", class: "ml-auto" }
             }
 
             // Rooms header with create button
@@ -624,7 +647,7 @@ pub fn RoomList() -> Element {
                 // The room opened from a link: a row that is never saved.
                 crate::components::viewed_room::ViewedRailRow {}
 
-                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, badge, sync_error))| {
+                {room_items.read().iter().enumerate().map(|(idx, (room_key, room_name, is_current, awaiting_sync, is_private, unread, badge, mention_unread, sync_error))| {
                     let room_key = *room_key;
                     let room_name = room_name.clone();
                     let is_current = *is_current;
@@ -632,6 +655,11 @@ pub fn RoomList() -> Element {
                     let is_private = *is_private;
                     let unread = *unread;
                     let badge = *badge;
+                    let mention_unread = *mention_unread;
+                    let mention_title = match mention_unread {
+                        1 => "1 unread mention or reply".to_string(),
+                        n => format!("{n} unread mentions or replies"),
+                    };
                     let sync_error = sync_error.clone();
                     // Badge tooltip/accessible name: the unread messages, and
                     // in a mentions-mode room how many of them mention or
@@ -776,6 +804,20 @@ pub fn RoomList() -> Element {
                                     // Styling mirrors the DM rail badge, plus
                                     // `flex-shrink-0` so a long truncated room
                                     // name can't squash it.
+                                    if mention_unread > 0 {
+                                        span {
+                                            role: "img",
+                                            class: if is_current {
+                                                "flex-shrink-0 inline-flex md:hidden items-center justify-center w-[18px] h-[18px] rounded-full text-[11.5px] font-bold leading-none bg-[var(--color-link)] text-[var(--color-panel)]"
+                                            } else {
+                                                "flex-shrink-0 inline-flex items-center justify-center w-[18px] h-[18px] rounded-full text-[11.5px] font-bold leading-none bg-[var(--color-link)] text-[var(--color-panel)]"
+                                            },
+                                            "data-testid": "room-mention-badge",
+                                            title: "{mention_title}",
+                                            "aria-label": "{mention_title}",
+                                            "@"
+                                        }
+                                    }
                                     if unread > 0 {
                                         span {
                                             role: "img",

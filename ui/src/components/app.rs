@@ -798,6 +798,7 @@ pub fn App() -> Element {
         }
         EditRoomModal {}
         NotificationModal {}
+        crate::components::mentions_inbox::MentionsInbox {}
         MemberInfoModal {}
         // Mounted here, not in the conversation: the Ban button of the members panel
         // opens it too, and on a phone the conversation is not on screen then.
@@ -811,10 +812,18 @@ pub fn App() -> Element {
         DamagedInvitationModal { code: damaged_invitation }
         DocumentTitleUpdater {}
         crate::components::user_wait_dots::UserWaitStatus {}
+        MentionsRecorder {}
         update_banner::UpdateBanner {}
         // Last, so it paints above the ordinary modals and the banner.
         crate::components::toast::ToastHost {}
     }
+}
+
+/// Records mentions and replies whenever the rooms change.
+#[component]
+fn MentionsRecorder() -> Element {
+    use_effect(crate::mentions_log::record_from_rooms);
+    rsx! {}
 }
 
 #[cfg(not(feature = "example-data"))]

@@ -1070,6 +1070,9 @@ pub(crate) enum RecoveredItem {
     /// An identity the user replaced with an older one, or the messages sent
     /// under it (`archived_recovery::is_kept_key`): carried unchanged.
     KeptIdentity,
+    /// The Mentions & Replies log (`crate::mentions_log`), merged into this
+    /// device's.
+    MentionsLog(crate::mentions_log::MentionsLog),
     /// Migration bookkeeping (this module's markers, the crate's journal, the
     /// cadence counter: a future predecessor's store carries them) — never
     /// imported, never a failure. `fetch_secrets` already withholds them.
@@ -1127,6 +1130,14 @@ pub(crate) fn classify_recovered(key: &[u8], value: &[u8]) -> RecoveredItem {
         // rejection would block the identity-import gate over a palette.
         return match crate::avatar_salt::AvatarSeedRecord::decode(value) {
             Some(record) => RecoveredItem::AvatarSeed(record),
+            None => RecoveredItem::Unrecognized,
+        };
+    }
+    if key == crate::mentions_log::MENTIONS_LOG_STORAGE_KEY {
+        // Skipped like a seed when it does not decode: it must not block the
+        // identity-import gate.
+        return match crate::mentions_log::MentionsLog::decode(value) {
+            Some(log) => RecoveredItem::MentionsLog(log),
             None => RecoveredItem::Unrecognized,
         };
     }
@@ -1233,6 +1244,10 @@ pub(crate) trait RiverImportSeam {
         std::future::ready(entries)
     }
 
+    /// Merge a recovered Mentions & Replies log, which saves itself. No
+    /// default: a seam that forgot it would drop the log without a word.
+    fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog);
+
     /// Persist everything merged so far; `Ok` only when the save REALLY
     /// landed. This is the durability boundary the crate's flush contract
     /// exists for — a failure here re-counts this predecessor's optimistic
@@ -1304,6 +1319,10 @@ impl LiveImportSeam {
 }
 
 impl RiverImportSeam for LiveImportSeam {
+    fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog) {
+        crate::mentions_log::merge_recovered(log);
+    }
+
     async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
         self.ensure_room_set_complete()?;
         self.rooms_dirty = true;
@@ -2020,6 +2039,12 @@ impl<C: RiverDelegateChannel, S: RiverImportSeam> SuccessorSecretsIo
                     Err(e) => ItemWrite::retryable(e),
                 }
             }
+            // Best-effort, like the seed: the log saves itself, and what the
+            // rooms still hold is found again by scanning them.
+            RecoveredItem::MentionsLog(log) => {
+                self.seam.merge_mentions(log);
+                ItemWrite::AlreadyAuthoritative
+            }
             // Never imported, never a failure: the successor's state stands.
             RecoveredItem::MigrationMarker | RecoveredItem::Unrecognized => {
                 ItemWrite::AlreadyAuthoritative
@@ -2132,6 +2157,8 @@ impl<C: RiverDelegateChannel, S: RiverImportSeam> JournaledSuccessorIo
 pub(crate) struct NoImports;
 
 impl RiverImportSeam for NoImports {
+    fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
     async fn merge_rooms(&mut self, _rooms: Rooms, _source_rank: u32) -> Result<(), String> {
         Err("a journal-only operation tried to import rooms".to_string())
     }
@@ -3311,6 +3338,7 @@ mod tests {
         /// A merge carrying this room applies in full, then reports an error,
         /// like `merge_from_source` after a per-room failure (#591).
         err_after_apply_for: Option<VerifyingKey>,
+        mentions: Vec<crate::mentions_log::MentionsLog>,
     }
 
     impl MemorySeam {
@@ -3330,11 +3358,16 @@ mod tests {
                 order_only_merges: 0,
                 raw_orders_seen: Vec::new(),
                 err_after_apply_for: None,
+                mentions: Vec::new(),
             }
         }
     }
 
     impl RiverImportSeam for MemorySeam {
+        fn merge_mentions(&mut self, log: crate::mentions_log::MentionsLog) {
+            self.mentions.push(log);
+        }
+
         async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
             if let Some(e) = &self.fail_merge {
                 return Err(e.clone());
@@ -3598,6 +3631,16 @@ mod tests {
         ));
         assert!(matches!(
             classify_recovered(crate::avatar_salt::AVATAR_SEED_STORAGE_KEY, b"not cbor"),
+            RecoveredItem::Unrecognized
+        ));
+        let log = crate::mentions_log::MentionsLog::default();
+        let log_key = crate::mentions_log::MENTIONS_LOG_STORAGE_KEY;
+        assert!(matches!(
+            classify_recovered(log_key, &log.encode().unwrap()),
+            RecoveredItem::MentionsLog(l) if l == log
+        ));
+        assert!(matches!(
+            classify_recovered(log_key, b"not cbor"),
             RecoveredItem::Unrecognized
         ));
     }
@@ -4462,6 +4505,36 @@ mod tests {
             record.is_empty(),
             "a salvage that did not land must not be recorded"
         );
+    }
+
+    /// The Mentions & Replies log a predecessor holds reaches the session,
+    /// which merges and saves it; one that does not decode is skipped.
+    #[test]
+    fn a_predecessors_mentions_log_is_handed_to_the_session() {
+        let log = crate::mentions_log::MentionsLog::default();
+        for (bytes, expected) in [
+            (log.encode().unwrap(), vec![log]),
+            (vec![0xFF, 0x00, 0x13], vec![]),
+        ] {
+            let key = crate::mentions_log::MENTIONS_LOG_STORAGE_KEY.to_vec();
+            let mut gen2 = DelegateSim::default();
+            gen2.store.insert(key, bytes);
+            let channel = MockChannel::default()
+                .with_delegate(&pred_key(0), DelegateSim::default())
+                .with_delegate(&pred_key(1), DelegateSim::default())
+                .with_delegate(&pred_key(2), gen2)
+                .with_delegate(&successor_key(), DelegateSim::default());
+            let (report, seam) = walk(&channel, MemorySeam::new());
+            assert_eq!(seam.mentions, expected);
+            assert!(
+                report
+                    .predecessors
+                    .iter()
+                    .any(|p| matches!(p, PredecessorMigration::Imported { generation: 2, .. })),
+                "{:?}",
+                report.predecessors
+            );
+        }
     }
 
     fn seed(created_at_ms: u64, fill: u8) -> crate::avatar_salt::AvatarSeedRecord {
@@ -7140,6 +7213,8 @@ mod tests {
         });
         struct HoldsAll(MemorySeam);
         impl RiverImportSeam for HoldsAll {
+            fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await
             }
@@ -7528,6 +7603,8 @@ mod tests {
         });
         struct Blind(MemorySeam);
         impl RiverImportSeam for Blind {
+            fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
             async fn merge_rooms(&mut self, r: Rooms, rank: u32) -> Result<(), String> {
                 self.0.merge_rooms(r, rank).await
             }
