@@ -328,3 +328,15 @@ fn a_state_from_the_shared_window_normalizes_with_its_chat() {
     assert_stored_form(&old);
     assert_eq!(held(&old), ((0..6).collect(), (104..114).collect()));
 }
+
+/// One delta may carry both full windows, so a peer that holds nothing can be
+/// sent a full room. Small rooms keep the fixed floor.
+#[test]
+fn the_work_bound_covers_both_full_windows() {
+    use river_core::room_state::message::{max_recent_events, messages_work_bound};
+    assert_eq!(messages_work_bound(10), 1000);
+    assert_eq!(messages_work_bound(1000), 1500);
+    for cap in [667, 1000, 1001, 5000] {
+        assert!(messages_work_bound(cap) >= cap + max_recent_events(cap));
+    }
+}
