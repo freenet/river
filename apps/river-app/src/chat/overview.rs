@@ -690,6 +690,7 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 .key("inbox-mentions-mark-all");
             let summary = match (any, unread_mentions) {
                 (false, _) => "No mentions or replies yet.".to_owned(),
+                (true, 0) if any_unread => "Unread only in muted rooms.".to_owned(),
                 (true, 0) => "No unread mentions.".to_owned(),
                 (true, 1) => "1 unread mention or reply".to_owned(),
                 (true, n) => format!("{n} unread mentions and replies"),

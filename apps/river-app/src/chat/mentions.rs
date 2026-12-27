@@ -36,9 +36,9 @@ const SNIPPET_CHARS: usize = 280;
 /// drawn at its end before it is scrolled to where it was left, or to the message asked for.
 const SEEN_SECS: f64 = 0.5;
 
-/// And for how many looks (there can be two in a frame): where a mention is drawn is only known
-/// after the frame, so one slow frame must not make up the whole time.
-const SEEN_LOOKS: u8 = 5;
+/// And in how many frames: where a mention is drawn is only known after the frame, so one slow
+/// frame must not make up the whole time.
+const SEEN_FRAMES: u8 = 4;
 
 /// How soon to look again while a mention is in view and unread, or has moved.
 pub(crate) const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
@@ -103,8 +103,40 @@ pub struct InboxLog {
     rects: RefCell<HashMap<String, Drawn>>,
     /// The rows of a long room's history that are in view.
     rows: Option<std::ops::Range<usize>>,
-    /// The unread mentions in view now, by `Message::key`: since when, and for how many looks.
-    seen: HashMap<String, (f64, u8)>,
+    /// The unread mentions in view now, by `Message::key`.
+    seen: HashMap<String, InView>,
+}
+
+/// For how long an unread mention has been in view.
+#[derive(Clone, Copy)]
+struct InView {
+    since: f64,
+    /// The time of the last frame that found it in view. A frame can look more than once.
+    last: f64,
+    frames: u8,
+}
+
+impl InView {
+    /// In view at `now` too, after `before`.
+    fn at(now: f64, before: Option<InView>) -> InView {
+        match before {
+            Some(b) if b.last < now => InView {
+                last: now,
+                frames: b.frames.saturating_add(1),
+                ..b
+            },
+            Some(b) => b,
+            None => InView {
+                since: now,
+                last: now,
+                frames: 1,
+            },
+        }
+    }
+
+    fn long_enough(&self) -> bool {
+        self.last - self.since >= SEEN_SECS && self.frames >= SEEN_FRAMES
+    }
 }
 
 impl InboxLog {
@@ -291,28 +323,22 @@ impl Chat {
         };
         let log = &self.inbox;
         let rects = log.rects.borrow();
-        let seen: HashMap<String, (f64, u8)> = log
+        let seen: HashMap<String, InView> = log
             .items()
             .iter()
             .filter(|i| !i.read && i.room == room.key)
             .filter(|i| rects.get(&i.message).is_some_and(|r| r.is_in(&log.view)))
             .filter(|i| self.history_row_in(room, &i.message, log.rows.as_ref()))
             .map(|i| {
-                let looked = match before.remove(&i.message) {
-                    Some((since, looks)) => (since, looks.saturating_add(1)),
-                    None => (now, 1),
-                };
-                (i.message.clone(), looked)
+                let before = before.remove(&i.message);
+                (i.message.clone(), InView::at(now, before))
             })
             .collect();
         drop(rects);
         let room = room.key.clone();
-        let changed = self.inbox.mark_read(|i| {
-            i.room == room
-                && seen
-                    .get(&i.message)
-                    .is_some_and(|(since, looks)| now - since >= SEEN_SECS && *looks >= SEEN_LOOKS)
-        });
+        let changed = self
+            .inbox
+            .mark_read(|i| i.room == room && seen.get(&i.message).is_some_and(InView::long_enough));
         let again = !changed && !seen.is_empty() || seen.len() > 1;
         self.inbox.seen = seen;
         (changed, again)

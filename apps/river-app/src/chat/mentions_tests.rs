@@ -314,6 +314,12 @@ fn mark_all_read_on_the_mentions_tab_reads_what_it_lists() {
     });
     chord(&mut rt, 'i');
     press(&mut rt, "inbox-tab-mentions");
+    // The only one listed is in a muted room, which the count leaves out.
+    assert!(
+        tests::texts(&rt)
+            .iter()
+            .any(|t| t == "Unread only in muted rooms.")
+    );
     press(&mut rt, "inbox-mentions-mark-all");
     assert_eq!(log(&rt.state.chat), [("m", true), ("a", false)]);
 }
@@ -498,6 +504,24 @@ fn a_mention_behind_the_composer_is_not_seen() {
         behind > 0,
         "no try put it between the history and the window's edge"
     );
+}
+
+/// Where a message is drawn is known only after the frame, so a frame or two that took long do not
+/// make up the time it has to be in view.
+#[test]
+fn slow_frames_alone_do_not_read_a_mention() {
+    let mut rt = app(rooms(OPEN, |_| {}));
+    rt.update(|s, _| s.focus_changed(false));
+    rt.update(|s, _| show(&mut s.chat, with(OPEN, &[("a", 1, true)])));
+    settle(&mut rt);
+    // Asked directly: `Runtime::frame` cuts a long frame at the wakes the app asked for.
+    let chat = &mut rt.state.chat;
+    for now in [100.0, 101.0, 101.0, 101.0, 102.0] {
+        assert_eq!(chat.read_mentions_on_screen(true, now), (false, true));
+    }
+    assert_eq!(log(chat), [("a", false)]);
+    assert!(chat.read_mentions_on_screen(true, 103.0).0);
+    assert_eq!(log(chat), [("a", true)]);
 }
 
 /// The mention was drawn while the window was away, and another screen took the chat's place.
