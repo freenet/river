@@ -40,6 +40,17 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0db
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
 river-app = { path = "river-app" }
 
+# Optimize dependencies in debug and test builds. The view tests draw real screens, and with
+# the font and drawing crates unoptimized a full test run took about an hour of CPU. "*"
+# covers every crate outside this workspace (river-core too), so river-app and river-desktop
+# still compile quickly. Overflow checks and debug assertions stay on. Debug info is cut to
+# what backtraces need (file and line): in full it grows with optimization, and took the debug
+# build that scripts/update-ci.sh packs past the updater's 256 MiB artifact limit.
+# After changing this, rename the rust-cache shared keys (see apps.yml's `desktop` job).
+[profile.dev.package."*"]
+opt-level = 1
+debug = "line-tables-only"
+
 # The signature and hash crates are slow unoptimized, and the room tests verify
 # signatures. Debug and test builds only, as in the root workspace.
 [profile.dev.package.curve25519-dalek]

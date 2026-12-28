@@ -149,7 +149,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
-          shared-key: apps-other-platforms
+          shared-key: apps-other-platforms-o1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
@@ -189,9 +189,12 @@ jobs:
   # Format, clippy and unit tests. The screen renders, self-update checks, and
   # fresh-node e2e are separate jobs below so they run in parallel. All four
   # Linux jobs here (plus `test-release` in `release-desktop.yml`) restore one
-  # `apps-desktop` rust-cache key; only this job saves it (on `main` only),
+  # `apps-desktop-o1` rust-cache key; only this job saves it (on `main` only),
   # because it builds the most (dev-dependencies, clippy, tests) and PR saves
   # would evict `main`'s cache in the shared 10 GB repo quota.
+  # rust-cache does not hash apps/Cargo.toml: rename the shared keys here and in
+  # release-desktop.yml when a dependency profile there changes, or every run
+  # restores the old build and compiles all dependencies again.
   desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -217,7 +220,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
-          shared-key: apps-desktop
+          shared-key: apps-desktop-o1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
@@ -255,7 +258,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
-          shared-key: apps-desktop
+          shared-key: apps-desktop-o1
           # Restore only: the desktop job saves this key (see the comment above it).
           save-if: false
 
@@ -339,7 +342,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
-          shared-key: apps-desktop
+          shared-key: apps-desktop-o1
           # Restore only: the desktop job saves this key (see the comment above it).
           save-if: false
 
@@ -408,7 +411,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps
-          shared-key: apps-desktop
+          shared-key: apps-desktop-o1
           # Restore only from desktop's main cache (avoids duplicate ~2 GB e2e caches).
           save-if: false
 
