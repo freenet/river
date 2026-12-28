@@ -7608,7 +7608,9 @@ mod tests {
 
     fn assert_actions_show(room: &RoomData, kept: &MessageId, deleted: &MessageId) {
         let messages = &room.room_state.recent_messages;
-        assert!(messages.is_edited(kept), "the edit is lost");
+        let edited = messages.messages.iter().find(|m| m.id() == *kept).unwrap();
+        let text = messages.effective_text(edited);
+        assert_eq!(text.as_deref(), Some("edited"), "the edit is lost");
         assert!(
             messages
                 .reactions(kept)
@@ -7682,6 +7684,10 @@ mod tests {
                 let key = crate::util::owner_vk_to_contract_key(&room.owner_vk);
                 if imported {
                     room.room_state = ChatRoomStateV1::default();
+                } else {
+                    // The actions are news to this device.
+                    room.room_state.recent_messages.messages.truncate(2);
+                    room.rebuild_actions_state();
                 }
                 let room = after_step(room, async |sync| {
                     handle_get_response(sync, key, vec![], state).await.unwrap()
@@ -9050,9 +9056,21 @@ mod tests {
             ),
             (
                 "ui/src/components/app/freenet_api/delegate_migration.rs",
+                "repopulate_secrets_from_state(",
+                1, // merge_rooms
+                include_str!("components/app/freenet_api/delegate_migration.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/delegate_migration.rs",
                 "rebuild_actions_state(",
                 1, // merge_rooms
                 include_str!("components/app/freenet_api/delegate_migration.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/response_handler/get_response.rs",
+                "rebuild_actions_state(",
+                1, // pending-invite branch
+                include_str!("components/app/freenet_api/response_handler/get_response.rs"),
             ),
             (
                 "ui/src/components/app/freenet_api/response_handler/get_response.rs",
