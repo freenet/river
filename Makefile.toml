@@ -885,7 +885,7 @@ exec scripts/publish-pointer-records.sh --node-port "$POINTER_NODE_PORT" --point
 ''']
 
 [tasks.add-migration]
-description = "Add migration entry for currently committed delegate WASM"
+description = "Add migration entry for the published delegate WASM"
 script = '''
 #!/bin/bash
 set -e
@@ -904,7 +904,7 @@ description = "Check if room-contract WASM changed and a registry entry is neede
 script = ["scripts/check-room-contract-migration.sh"]
 
 [tasks.add-room-contract-migration]
-description = "Add registry entry for currently committed room-contract WASM (#292)"
+description = "Add registry entry for the published room-contract WASM (#292)"
 script = '''
 #!/bin/bash
 set -e
@@ -938,17 +938,13 @@ echo "Configuring git hooks path → .githooks/"
 git config core.hooksPath .githooks
 
 echo ""
-echo "✓ Git hooks enabled. The pre-commit hook will now block commits that"
-echo "  stage WASM files (ui/public/contracts/, cli/contracts/) without a"
-echo "  corresponding migration entry in legacy_delegates.toml."
+echo "✓ Git hooks enabled. The pre-commit hook will now:"
+echo "  - block commits that stage chat_delegate.wasm without legacy_delegates.toml"
+echo "  - print a reminder when room_contract.wasm is staged without"
+echo "    common/legacy_room_contracts.toml (CI fails the PR if the row is missing)"
 echo ""
-echo "  This prevents accidental delegate key changes that break room data."
-echo "  See .claude/rules/wasm-safety.md for details."
-echo ""
-echo "  To intentionally update WASMs:"
-echo "    1. cargo make add-migration"
-echo "    2. cargo make sync-wasm"
-echo "    3. Stage legacy_delegates.toml alongside the WASMs"
+echo "  This prevents accidental key changes that break room data."
+echo "  To update WASMs intentionally, follow .claude/rules/delegate-migration.md."
 '''
 
 [tasks.clippy]

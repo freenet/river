@@ -8,6 +8,9 @@
 # table is printed so a reviewer can read old against new. Cases where the two
 # differ are deliberate and marked: a stacked PR is not asked to register
 # generations that were never published, and is asked for the published one.
+#
+# It also checks that the add scripts, and the gates' local mode, use the
+# published WASM even when the branch has already committed a rebuild.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 command -v b3sum >/dev/null || { echo "b3sum not found"; exit 2; }
@@ -70,6 +73,36 @@ run_gate() { # script wasm toml
   cd "$HERE"
 }
 
+run_local() { # add_script check_script wasm toml
+  local add="$1" check="$2" wasm="$3" toml="$4" got
+  local T; T="$(mktemp -d)"; trap 'rm -rf "$T"' RETURN
+  cd "$T" || exit 3; git init -q -b main .; git config user.email t@t; git config user.name t
+  mkdir -p scripts "$(dirname "$wasm")" "$(dirname "$toml")"
+  cp "$HERE/$add" "$HERE/$check" scripts/
+  printf 'gen0' > "$wasm"; printf '# registry\n' > "$toml"
+  git add -A; git commit -qm main0
+  local M; M=$(git rev-parse HEAD)
+  expect() { # name expected actual
+    local ok=ok; [ "$2" = "$3" ] || { ok="WRONG (expected $2)"; FAILS=$((FAILS+1)); }
+    printf '%-32s %-36s %s %s\n' "$add" "$1" "$3" "$ok"; }
+  verdict() { "$@" >/dev/null 2>&1 && echo PASS || echo FAIL; }
+
+  expect "no origin/main: refuses" FAIL "$(verdict "scripts/$add" V1 test)"
+  printf genM > "$wasm"; git commit -qam "main re-keys after topic branched"
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b topic "$M"; printf gen1 > "$wasm"; git commit -qam "rebuild, no row"
+  expect "committed rebuild, local check" FAIL "$(verdict "scripts/$check")"
+  printf gen2 > "$wasm"   # rebuilt again, not committed
+  expect "adds the row" PASS "$(verdict "scripts/$add" V1 test)"
+  expect "second run is a no-op" PASS "$(verdict "scripts/$add" V2 again)"
+  got="$(grep '^code_hash' "$toml" | cut -d'"' -f2 | tr '\n' ' ')"
+  expect "records the published hash, once" "$(printf gen0 | b3sum --no-names) " "$got"
+  expect "registered, local check" PASS "$(verdict "scripts/$check")"
+  cd "$HERE"
+}
+
+run_local add-migration.sh check-migration.sh ui/public/contracts/chat_delegate.wasm legacy_delegates.toml
+run_local add-room-contract-migration.sh check-room-contract-migration.sh ui/public/contracts/room_contract.wasm common/legacy_room_contracts.toml
 run_gate check-migration.sh ui/public/contracts/chat_delegate.wasm legacy_delegates.toml
 run_gate check-room-contract-migration.sh ui/public/contracts/room_contract.wasm common/legacy_room_contracts.toml
 [ "$FAILS" -eq 0 ] && echo "ci-published-base-test: all cases as expected" || { echo "ci-published-base-test: $FAILS case(s) WRONG"; exit 1; }

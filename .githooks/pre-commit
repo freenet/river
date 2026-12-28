@@ -17,28 +17,36 @@ if [ -z "$WASM_FILES" ]; then
     exit 0
 fi
 
-# Migration entries in `legacy_delegates.toml` only cover the
-# chat-delegate WASM (the file format that breaks user data without
-# migration). Room contract WASM uses permissionless on-the-fly
-# migration via `OptionalUpgradeV1` / `regenerate_contract_key()` and
-# does NOT need an entry in `legacy_delegates.toml`. So split the
-# check:
-#   - chat_delegate.wasm staged -> require legacy_delegates.toml staged
-#   - only room_contract.wasm staged -> allow without migration entry
+# Each WASM has its own registry of old hashes:
+#   - chat_delegate.wasm -> legacy_delegates.toml. Required here: without the
+#     entry users lose their room data.
+#   - room_contract.wasm -> common/legacy_room_contracts.toml. Only a reminder
+#     here; CI's check-room-contract-migration fails a PR without the row.
+# A branch needs each row once, so a registry changed by this commit or by an
+# earlier one on the branch counts.
+BASE=$(git merge-base origin/main HEAD 2>/dev/null || true)
+branch_changes() { git diff --cached --name-only ${BASE:+"$BASE"} -- "$1" 2>/dev/null || true; }
 DELEGATE_STAGED=$(echo "$WASM_FILES" | grep "chat_delegate.wasm" || true)
-ROOM_ONLY=$(echo "$WASM_FILES" | grep -v "chat_delegate.wasm" || true)
+ROOM_STAGED=$(echo "$WASM_FILES" | grep "room_contract.wasm" || true)
+ROOM_ROW=$(branch_changes common/legacy_room_contracts.toml)
 
-if [ -z "$DELEGATE_STAGED" ] && [ -n "$ROOM_ONLY" ]; then
-    echo "⚠️  room_contract.wasm staged without chat_delegate change — allowing commit (permissionless room-contract migration)."
+if [ -n "$ROOM_STAGED" ] && [ -z "$ROOM_ROW" ]; then
+    echo "⚠️  room_contract.wasm is staged, but this branch has not changed"
+    echo "   common/legacy_room_contracts.toml. Run 'cargo make add-room-contract-migration'"
+    echo "   and commit that file too, or CI fails the PR."
+fi
+
+if [ -z "$DELEGATE_STAGED" ]; then
+    echo "⚠️  WASM files staged without a chat_delegate change - allowing commit."
     exit 0
 fi
 
 # Allow if commit message contains migration/sync-wasm keywords
 # (We cannot read the commit message in pre-commit, but we can check
-# if legacy_delegates.toml is also staged - a proxy for intentional changes)
-MIGRATION_STAGED=$(git diff --cached --name-only -- legacy_delegates.toml 2>/dev/null || true)
+# if the branch changes legacy_delegates.toml - a proxy for intentional changes)
+MIGRATION=$(branch_changes legacy_delegates.toml)
 
-if [ -n "$MIGRATION_STAGED" ]; then
+if [ -n "$MIGRATION" ]; then
     echo "⚠️  WASM files staged with migration entry - allowing commit."
     exit 0
 fi

@@ -47,7 +47,7 @@ Rule files in `.claude/rules/` load automatically only when you open a matching 
 
 A change under `delegates/`, `contracts/` or `common/`, and most changes to the root `Cargo.toml`/`Cargo.lock`, change the delegate or contract WASM and so its key. **Without a migration entry, users lose all room data.** A comment-only edit can re-key the room contract.
 
-Run `cargo make add-migration` before the WASM changes, and `cargo make sign-pointer-records` with it. CI's `check-pointer-freshness` fails a PR that changes a pointed-at WASM without a new record. A migration entry carries our users' data forward; a pointer record says where the artifact moved (addressing only). Do not blur the two. Full workflow: `delegate-migration.md`.
+Run `cargo make add-migration` if the chat delegate WASM changes and `cargo make add-room-contract-migration` if the room contract WASM changes. After the rebuild, run `cargo make sign-pointer-records`. CI's `check-pointer-freshness` fails a PR that changes a pointed-at WASM without a new record. A migration entry carries our users' data forward; a pointer record says where the artifact moved (addressing only). Do not blur the two. Full workflow: `delegate-migration.md`.
 
 `apps/Cargo.toml` and `apps/Cargo.lock` cannot change a key: the WASM builds from the root workspace and lockfile.
 

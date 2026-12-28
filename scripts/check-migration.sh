@@ -7,7 +7,7 @@
 # a migration entry is added to `legacy_delegates.toml`.
 #
 # Usage:
-#   scripts/check-migration.sh                         # compare HEAD vs working tree
+#   scripts/check-migration.sh                         # compare published vs working tree
 #   scripts/check-migration.sh --ci BASE_SHA HEAD_SHA  # CI mode: compare two commits
 set -euo pipefail
 
@@ -82,33 +82,36 @@ if [ "${1:-}" = "--ci" ]; then
     echo ""
     echo "To fix:"
     echo "  1. Revert the WASM change, OR"
-    echo "  2. Run: cargo make add-migration  (before committing the new WASM)"
+    echo "  2. Run: cargo make add-migration"
     exit 1
 else
-    # Local mode: compare HEAD's committed WASM to the working-tree file
+    # Local mode: compare the working-tree file with the published WASM, i.e. the
+    # one at the merge-base with origin/main (see scripts/ci-published-base.sh).
     [ -f "$WASM_PATH" ] || die "Committed WASM not found: $WASM_PATH"
 
     WORKING_HASH=$(wasm_hash_file "$WASM_PATH")
-    HEAD_HASH=$(wasm_hash_at_ref "HEAD")
+    git rev-parse -q --verify origin/main >/dev/null || die "origin/main not found. Run: git fetch origin main"
+    BASE=$(git merge-base origin/main HEAD) || die "no merge-base with origin/main"
+    BASE_HASH=$(wasm_hash_at_ref "$BASE")
 
-    if [ -z "$HEAD_HASH" ]; then
-        echo "Committed WASM not tracked at HEAD — no migration needed (new file)."
+    if [ -z "$BASE_HASH" ]; then
+        echo "Committed WASM not present at $BASE — no migration needed (new file)."
         exit 0
     fi
 
-    echo "Committed WASM hash at HEAD:    $HEAD_HASH"
-    echo "Committed WASM hash in working: $WORKING_HASH"
+    echo "Committed WASM hash published ($BASE): $BASE_HASH"
+    echo "Committed WASM hash in working tree: $WORKING_HASH"
 
-    if [ "$HEAD_HASH" = "$WORKING_HASH" ]; then
-        echo "Committed WASM matches HEAD — no migration needed."
+    if [ "$BASE_HASH" = "$WORKING_HASH" ]; then
+        echo "Committed WASM matches the published one — no migration needed."
         exit 0
     fi
 
     echo ""
-    echo "Committed WASM was modified in working tree: $HEAD_HASH -> $WORKING_HASH"
+    echo "Committed WASM differs from the published one: $BASE_HASH -> $WORKING_HASH"
     echo ""
 
-    if grep -qF "$HEAD_HASH" <<<"$(grep '^code_hash' "$TOML_PATH" || true)"; then
+    if grep -qF "$BASE_HASH" <<<"$(grep '^code_hash' "$TOML_PATH" || true)"; then
         echo "Old hash found in legacy_delegates.toml — migration entry exists."
         exit 0
     fi
@@ -116,7 +119,7 @@ else
     echo "Old hash NOT in legacy_delegates.toml!"
     echo ""
     echo "To fix:"
-    echo "  1. Revert the WASM change: git checkout HEAD -- $WASM_PATH"
-    echo "  2. OR run: cargo make add-migration  (before committing the new WASM)"
+    echo "  1. Revert the WASM change: git checkout $BASE -- $WASM_PATH"
+    echo "  2. OR run: cargo make add-migration"
     exit 1
 fi

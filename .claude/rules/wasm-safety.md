@@ -24,7 +24,7 @@ git add -u
 
 If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/contracts/`,
 **do not commit them** unless you have:
-1. Recorded the old key of each WASM that changes, before rebuilding:
+1. Recorded the old key of each WASM that changes:
    `cargo make add-migration` for `chat_delegate.wasm`,
    `cargo make add-room-contract-migration` for `room_contract.wasm`
 2. Run `cargo make sync-wasm` to intentionally rebuild WASMs
@@ -35,6 +35,7 @@ If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/c
    if you skip it.
 4. Run `cargo test -p river-core --test migration_test` and
    `cargo test -p river-core --test room_contract_migration_test` to validate
+5. Updated the other files that name a generation (`river-publish.md`, Step 3c)
 
 If you see modified WASMs and did NOT intentionally change them (e.g., `cargo make build`
 rebuilt them as a side effect), restore them:
