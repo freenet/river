@@ -120,8 +120,14 @@ ORIGIN_SHA="$(git rev-parse origin/main)"
 say "HEAD == origin/main == $HEAD_SHA"
 
 command -v gh >/dev/null 2>&1 || die "gh not found — cannot verify CI on $HEAD_SHA"
-RUNS="$(gh run list --repo freenet/river --commit "$HEAD_SHA" --json conclusion,status,name 2>/dev/null || echo "")"
+RUNS="$(gh run list --repo freenet/river --commit "$HEAD_SHA" --json conclusion,status,name,workflowName,event 2>/dev/null || echo "")"
 [ -n "$RUNS" ] || die "could not read CI status for $HEAD_SHA. Refusing to publish on an unknown signal."
+
+# GitHub attaches Dependabot's own update jobs to main's newest commit. They try
+# to open dependency PRs and fail when an update cannot be resolved, so they are
+# not CI for this commit, passing or failing. Every other run counts.
+RUNS="$(printf '%s' "$RUNS" | jq '[.[] | select((.event == "dynamic" and .workflowName == "Dependabot Updates") | not)]')" \
+    || die "could not parse CI status for $HEAD_SHA. Refusing to publish on an unknown signal."
 
 # COUNT THE RUNS, not only the bad ones. An empty list yields zero failures,
 # so a `length == 0` test on its own reports "green" for a commit CI never ran
