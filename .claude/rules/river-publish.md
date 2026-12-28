@@ -555,7 +555,11 @@ changes. The top-up is its own driver request: it never forces a walk.
 Only DM entries the cache does not already hold are merged, so an unchanged
 predecessor costs no merge and no save. Only the NEWEST predecessor is topped
 up: a room a tab on an older build (V32) creates after the journal resolved V32
-stays in V32, not destroyed, and is not picked up.
+stays in V32, not destroyed, and is not picked up. One exception: the record of
+the archived generations (`archived_recovery`), which the walk carries over once.
+The top-up retries that too, and the first `OLDER_RECORD_RUNS` runs of a window
+also look for it in the older predecessors when the newest has none. A record
+that could not be carried fails the top-up, so the run is not counted.
 
 **Archive entries across generations** (freenet/river#776). Un-archiving a DM
 thread deletes its `hidden_threads` entry with no tombstone, so merging an

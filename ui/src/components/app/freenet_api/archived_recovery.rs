@@ -321,6 +321,12 @@ fn active_now(record: Option<&Record>, carried_now: &[[u8; 32]]) -> Vec<[u8; 32]
     active
 }
 
+/// Whether this node is known to hold older data. Counts the generations held
+/// back by [`State::carried_now`]: a run the user asked for reads them. Pure.
+fn holds_older_data(state: &State) -> bool {
+    state.record.as_ref().is_some_and(|r| !r.active.is_empty()) || !state.kept.is_empty()
+}
+
 /// Read the record once per page load. Must succeed before the journal's
 /// `begin`: without it an interrupted import from an archived generation would
 /// be invisible. `Err` (silence, a fault) is retried by the next caller. A
@@ -909,8 +915,7 @@ async fn run() {
             }
         }
         if forced {
-            let any = !active_generations().is_empty() || with_state(|s| !s.kept.is_empty());
-            set_look_status(look_result(outcome, any));
+            set_look_status(look_result(outcome, with_state(|s| holds_older_data(s))));
         }
         if reload_after(outcome, forced) {
             // Read the asked generations with the ordinary load: over an empty
@@ -1072,7 +1077,15 @@ pub(crate) fn refresh_offers() {
 fn refresh_after_decision() {
     refresh_offers();
     let undecided = !OFFERS.peek().is_empty();
-    set_record(|r| r.review = undecided);
+    let unread = with_state(|s| !s.carried_now.is_empty());
+    set_record(|r| r.review = review_after(r.review, undecided, unread));
+}
+
+/// Whether the offers are still to be reviewed. While a generation is held back
+/// (`unread`, see [`State::carried_now`]) its offers have not been seen, so none
+/// on show does not mean none left. Pure.
+fn review_after(review: bool, undecided: bool, unread: bool) -> bool {
+    undecided || (review && unread)
 }
 
 /// The name the user goes by in `room`, for display, if this copy still knows it.
@@ -1407,6 +1420,18 @@ pub(crate) async fn switch_identity(
     result
 }
 
+/// Recompute the offers after a switch, then, if `read_again`, read the active
+/// generations again. In that order, in one deferred step: the read lets go of
+/// [`State::carried_now`], which [`refresh_after_decision`] looks at.
+fn close_offer_after_switch(read_again: bool) {
+    crate::util::defer(move || {
+        refresh_after_decision();
+        if read_again {
+            read_active_again();
+        }
+    });
+}
+
 async fn switch_live(owner: VerifyingKey, identity: VerifyingKey) -> Result<(), String> {
     let old = candidates()
         .into_iter()
@@ -1419,9 +1444,8 @@ async fn switch_live(owner: VerifyingKey, identity: VerifyingKey) -> Result<(), 
             .any(|(o, room)| *o == owner && room.self_verifying_key() == Some(identity))
     });
     let Some(replaced) = switch_with(&LiveSwitch(owner), owner, old).await? else {
-        crate::util::defer(refresh_after_decision);
-        // The first press may have failed before this.
-        read_active_again();
+        // The first press may have failed before it read them again.
+        close_offer_after_switch(true);
         return Ok(());
     };
     let replaced_identity = replaced.self_verifying_key();
@@ -1434,12 +1458,9 @@ async fn switch_live(owner: VerifyingKey, identity: VerifyingKey) -> Result<(), 
     if let Some(identity) = replaced_identity {
         set_record(|r| add_declined(r, &identity));
     }
-    crate::util::defer(refresh_after_decision);
-    if !was_kept {
-        // The messages sent under it were refused while the other identity was
-        // in use. They are still in the generation it came from.
-        read_active_again();
-    }
+    // If it was not kept, the messages sent under it were refused while the other
+    // identity was in use. They are still in the generation it came from.
+    close_offer_after_switch(!was_kept);
     Ok(())
 }
 

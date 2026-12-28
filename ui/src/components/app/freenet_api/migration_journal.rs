@@ -1054,15 +1054,24 @@ pub(crate) async fn run_work_with<C: RiverDelegateChannel, S: RiverImportSeam>(
     let slots = super::response_handler::LEGACY_SLOT_FETCH.lock().await;
     if work.topup {
         if let Some(newest) = lineage.iter().max_by_key(|e| e.generation) {
-            match top_up_in_window_with(channel, &mut seam(), &successor, newest, now_ms()).await {
+            let older: Vec<DelegateLineageEntry> = lineage
+                .iter()
+                .filter(|e| e.generation < newest.generation)
+                .cloned()
+                .collect();
+            let topped_up =
+                top_up_in_window_with(channel, &mut seam(), &successor, newest, &older, now_ms())
+                    .await;
+            match topped_up {
                 Ok(TopUpOutcome::Ran { merged, window }) => info!(
                     "migration journal: top-up merged {merged} item(s) from the newest \
                      predecessor (run {} of the window)",
                     window.runs
                 ),
                 Ok(TopUpOutcome::Ended) => {}
+                // Not "did not run": it may have merged rooms before it failed.
                 Err(e) => {
-                    warn!("migration journal: top-up did not run ({e}); the next load retries")
+                    warn!("migration journal: top-up did not finish ({e}); the next load retries")
                 }
             }
         }
@@ -2329,6 +2338,51 @@ mod tests {
         assert!(
             session().status.is_some(),
             "the walk ran once the pass was done"
+        );
+    }
+
+    /// The driver gives the top-up the older predecessors, whose record of the
+    /// archived generations nothing else would read again.
+    #[test]
+    fn the_top_up_looks_for_a_record_in_the_older_predecessors() {
+        use super::super::archived_recovery::ARCHIVED_RECORD_KEY;
+        use super::super::delegate_migration::{
+            tests_support::{successor_key, DelegateSim, MockChannel},
+            NoImports,
+        };
+        let _g = fresh_load();
+        let table = [([10u8; 32], [110u8; 32]), ([11u8; 32], [111u8; 32])];
+        let key = |i: usize| {
+            DelegateKey::new(
+                table[i].0,
+                freenet_stdlib::prelude::CodeHash::new(table[i].1),
+            )
+        };
+        let mut older = DelegateSim::default();
+        older.store.insert(ARCHIVED_RECORD_KEY.to_vec(), vec![0xA0]);
+        let mock = MockChannel::default()
+            .with_delegate(&key(0), older)
+            .with_delegate(&key(1), DelegateSim::default())
+            .with_delegate(&successor_key(), DelegateSim::default());
+        futures::executor::block_on(run_work_with(
+            &mock,
+            || NoImports,
+            successor_key(),
+            &river_delegate_lineage(&table),
+            DriverWork {
+                walk: false,
+                topup: true,
+            },
+            |_| {},
+        ));
+        let get = format!("get:{}", String::from_utf8_lossy(ARCHIVED_RECORD_KEY));
+        assert!(
+            mock.log
+                .borrow()
+                .iter()
+                .any(|(target, what)| target.as_slice() == [10u8; 32] && *what == get),
+            "{:?}",
+            mock.log.borrow()
         );
     }
 

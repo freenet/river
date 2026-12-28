@@ -627,6 +627,26 @@ fn a_generation_from_an_earlier_record_is_asked_from_the_next_load_on() {
     assert!(active_now(None, &[]).is_empty());
 }
 
+/// On the page load that carried an earlier record, its generations are held
+/// back from the sweep. The button must not call that "no older storage", and
+/// an offer they may hold is still to be reviewed.
+#[test]
+fn a_generation_held_back_still_counts_as_older_data_and_keeps_the_review_open() {
+    let mut state = State::default();
+    assert!(!holds_older_data(&state));
+    state.record = Some(Record::default());
+    assert!(!holds_older_data(&state), "a record that found nothing");
+    state.record.as_mut().unwrap().active = vec![[1; 32]];
+    state.carried_now = vec![[1; 32]];
+    assert!(active_now(state.record.as_ref(), &state.carried_now).is_empty());
+    assert!(holds_older_data(&state));
+
+    assert!(review_after(true, false, true), "its offers were not seen");
+    assert!(!review_after(false, false, true), "nothing to review");
+    assert!(!review_after(true, false, false), "read, and none is left");
+    assert!(review_after(false, true, false));
+}
+
 /// "Keep the current one" in a store that has no record yet.
 #[test]
 fn a_decision_is_kept_without_a_record() {
@@ -953,6 +973,14 @@ fn the_hooks_are_in_place() {
             < start.find("LOAD_ARMED").unwrap(),
         "a run that failed must be tried again on a reconnect"
     );
+    // `defer` runs at once in a native test but later in a browser, so only the
+    // source shows this order.
+    let switch = body(own, "async fn switch_live(", "\n}\n");
+    assert_eq!(switch.matches("close_offer_after_switch(").count(), 2);
+    assert!(
+        !switch.contains("read_active_again()"),
+        "it lets go of `carried_now` before the deferred decision looks at it"
+    );
     for (what, src, needle) in [
         ("asked", own, "archive_boundary(), &active_generations()"),
         ("settled", own, "chat_delegate::room_set_complete("),
@@ -988,6 +1016,21 @@ fn the_hooks_are_in_place() {
 ",
             ),
             "s.carried_now.extend(new)",
+        ),
+        (
+            "older data",
+            body(own, "async fn run() {", "\n}\n"),
+            "look_result(outcome, with_state(|s| holds_older_data(s)))",
+        ),
+        (
+            "unread offers",
+            body(own, "fn refresh_after_decision() {", "\n}\n"),
+            "review_after(r.review, undecided, unread)",
+        ),
+        (
+            "decided before the read",
+            body(own, "fn close_offer_after_switch(", "\n}\n"),
+            "defer(move || { refresh_after_decision(); if read_again { read_active_again(); } });",
         ),
         (
             "kept decision",
