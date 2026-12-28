@@ -2422,7 +2422,8 @@ pub(crate) async fn predecessor_index_digest<C: RiverDelegateChannel>(
 
 /// How many top-ups look for the archived-generation record in predecessors
 /// older than the newest one. A failure is not a run, so it does not use one up;
-/// more than one, because a predecessor that stays silent is passed over.
+/// more than one, because a predecessor that stays silent is passed over. Counted
+/// per window, so a change to the newest predecessor's index allows them again.
 pub(crate) const OLDER_RECORD_RUNS: u32 = 3;
 
 /// What one load's top-up did.
@@ -2647,7 +2648,7 @@ async fn carry_newest_record<C: RiverDelegateChannel, S: RiverImportSeam>(
 
 /// The archived-generation record of the newest predecessor that has one, with
 /// that predecessor's key (freenet/river#1276). Asks only a predecessor whose
-/// pre-warm listing names one, so it costs other users nothing. `Err` when that
+/// pre-warm listing names one, so without one it sends nothing. `Err` when that
 /// record could not be read; an older one must not stand in for it.
 async fn newest_archived_record<C: RiverDelegateChannel>(
     reader: &mut RiverPredecessorIo<'_, C>,

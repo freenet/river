@@ -973,6 +973,14 @@ fn the_hooks_are_in_place() {
             < start.find("LOAD_ARMED").unwrap(),
         "a run that failed must be tried again on a reconnect"
     );
+    // `defer` runs at once in a native test but later in a browser, so only the
+    // source shows this order.
+    let switch = body(own, "async fn switch_live(", "\n}\n");
+    assert_eq!(switch.matches("close_offer_after_switch(").count(), 2);
+    assert!(
+        !switch.contains("read_active_again()"),
+        "it lets go of `carried_now` before the deferred decision looks at it"
+    );
     for (what, src, needle) in [
         ("asked", own, "archive_boundary(), &active_generations()"),
         ("settled", own, "chat_delegate::room_set_complete("),
@@ -1018,6 +1026,11 @@ fn the_hooks_are_in_place() {
             "unread offers",
             body(own, "fn refresh_after_decision() {", "\n}\n"),
             "review_after(r.review, undecided, unread)",
+        ),
+        (
+            "decided before the read",
+            body(own, "fn close_offer_after_switch(", "\n}\n"),
+            "defer(move || { refresh_after_decision(); if read_again { read_active_again(); } });",
         ),
         (
             "kept decision",
