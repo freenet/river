@@ -2943,7 +2943,9 @@ mod tests {
             .flat_map(|l| l.chars())
             .filter(|c| !c.is_whitespace())
             .collect();
-        assert_eq!(src.matches("room_data.heal_own_purges()").count(), 5);
+        // The join; the others heal inside `RoomData::after_fetched_state`.
+        assert_eq!(src.matches("room_data.heal_own_purges()").count(), 1);
+        assert_eq!(src.matches("room_data.after_fetched_state()").count(), 4);
         assert_eq!(
             src.matches("ifpurges_healed{crate::components::app::mark_needs_sync(owner_vk);}")
                 .count(),
