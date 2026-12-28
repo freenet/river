@@ -394,25 +394,21 @@ pub async fn handle_get_response(
             // with the reason (freenet/river#703). A name another current
             // member uses is refused the same way. The prompt could not say
             // it: the members are unknown until this GET.
-            if let Some(reason) = river_core::room_state::member_info::nickname_refusal(
-                preferred_nickname.len(),
-                &retrieved_state.configuration.configuration,
-            )
-            .or_else(|| {
-                crate::util::name_collision::join_refusal(
+            let readable_secrets = river_core::pq_secrets::held_secrets(
+                &self_sk,
+                &owner_vk,
+                &retrieved_state.secrets,
+                &invitation_secrets,
+            );
+            if let Some(reason) =
+                crate::components::room_list::receive_invitation_modal::join_nickname_refusal(
                     &retrieved_state,
                     &owner_vk,
-                    &river_core::pq_secrets::held_secrets(
-                        &self_sk,
-                        &owner_vk,
-                        &retrieved_state.secrets,
-                        &invitation_secrets,
-                    ),
+                    &readable_secrets,
                     &preferred_nickname,
                     member_id,
                 )
-                .map(str::to_owned)
-            }) {
+            {
                 warn!(
                     "Invitation not completed for room {:?}: {reason}",
                     MemberId::from(owner_vk)
@@ -503,7 +499,7 @@ pub async fn handle_get_response(
             if let Some(notice) = crate::util::name_collision::join_notice(
                 &retrieved_state,
                 &owner_vk,
-                &invitation_secrets,
+                &readable_secrets,
                 &preferred_nickname,
                 member_id,
             ) {

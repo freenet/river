@@ -2657,6 +2657,55 @@ fn a_generated_nickname_is_cut_to_the_rooms_limit_and_the_cut_is_what_is_joined_
     );
 }
 
+/// A name typed after the one made for a join from a message was taken is used as typed: too
+/// long, it is refused, not cut. (With room for one byte no number can be added.)
+#[test]
+fn a_name_typed_for_a_join_from_a_message_is_not_changed() {
+    use river_core::room_state::configuration::AuthorizedConfigurationV1;
+    let owner_sk = SigningKey::from_bytes(&[60; 32]);
+    let owner = owner_sk.verifying_key();
+    let plan = crate::rooms::create::new_room(owner_sk.clone(), "Open", "O", false).unwrap();
+    let (inv, _) = invitation(&LiveRoom::new(stored(&plan.room)), "http://x/").unwrap();
+    let mut room = plan.room.room_state.clone();
+    let mut config = room.configuration.configuration.clone();
+    config.max_nickname_size = 1;
+    room.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+    let read = |w: &mut Work| {
+        next(w);
+        get_answer(w, crate::rooms::create::contract_key(&owner), &room);
+    };
+    let mut w = Work::default();
+    w.join_invitation(inv, "O", true, &|_| false).unwrap();
+    read(&mut w);
+    assert!(matches!(state(&w), WorkState::NameTaken { .. }));
+    let id = w.views()[0].id;
+    assert!(w.join_as(id, "Xavier"));
+    read(&mut w);
+    assert!(
+        matches!(state(&w), WorkState::Failed { why, .. } if why.contains("at most 1")),
+        "not joined as X"
+    );
+}
+
+/// A private room's names are read with the secrets the invitation carries.
+#[test]
+fn joining_a_private_room_under_a_name_in_use_is_refused() {
+    use river_core::room_state::member::MemberId;
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    let (f, mut state, inv) = private_join();
+    let owner = MemberId::from(&f.owner.verifying_key());
+    let mut info = MemberInfo::new_public(owner, 9, String::new());
+    info.preferred_nickname =
+        river_core::ecies::seal_bytes(b"scottd", &crate::rooms::room_tests::SECRET, 0);
+    state.member_info.member_info = vec![AuthorizedMemberInfo::new_with_member_key(info, &f.owner)];
+    let key = crate::rooms::create::contract_key(&inv.room);
+    let join = |inv: &Invitation, name: &str| {
+        crate::rooms::create::join(inv, name, &state, key, SystemTime::now()).map(|_| ())
+    };
+    assert!(join(&inv, "Scott D").is_err_and(|r| r.name_taken));
+    assert!(join(&inv, "Scott E").is_ok());
+}
+
 /// A join from a room's link: a refused read is tried again by reading the room again; a store
 /// that landed with its answer lost is read back and goes on; and the nickname generated for it
 /// is cut to the room's limit, as for a join from a message.

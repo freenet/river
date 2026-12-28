@@ -1786,7 +1786,7 @@ mod tests {
             (
                 "get_response.rs",
                 &[
-                    ("crate::util::name_collision::join_refusal(", 1),
+                    ("receive_invitation_modal::join_nickname_refusal(", 1),
                     ("crate::util::name_collision::join_notice(", 1),
                     ("show_toast(notice,None)", 1),
                 ],

@@ -254,6 +254,9 @@ enum Kind {
         /// room already. For an invitation from a message, which could hand over the key of a
         /// member of that room (an identity to adopt).
         only_new: bool,
+        /// `nickname` was made for the user, so it may be cut to what the room allows and given
+        /// a number; one the user typed is not changed.
+        generated: bool,
         /// Built when the room is read, so its join event carries that time. Kept across
         /// connections, so a resend is the same bytes; built again on Try again, so a join
         /// retried much later is not stamped with a time the room has trimmed.
@@ -1282,6 +1285,8 @@ impl Work {
                 invitation: Box::new(invitation),
                 nickname: nickname.trim().to_owned(),
                 only_new,
+                // The one join that must be new is from a message, which asks for no nickname.
+                generated: only_new,
                 plan: None,
             },
             Step::Get,
@@ -1772,7 +1777,14 @@ impl Work {
         }
         let typed = nickname.trim().to_owned();
         match &mut t.kind {
-            Kind::Join { nickname, .. } => *nickname = typed,
+            Kind::Join {
+                nickname,
+                generated,
+                ..
+            } => {
+                *nickname = typed;
+                *generated = false;
+            }
             Kind::LinkJoin { nickname, .. } => *nickname = Some(typed),
             _ => return false,
         }
@@ -2797,12 +2809,13 @@ fn take_state(t: &mut Task, state: &ChatRoomStateV1) -> bool {
             invitation,
             nickname,
             only_new,
+            generated,
             plan,
         } => {
             let key = create::contract_key(&invitation.room);
             // A nickname made for the user (a join from a message) is cut to what this room
             // allows; one the user typed is not changed.
-            let nick = if *only_new {
+            let nick = if *generated {
                 let read = create::read_before_join(
                     invitation.room,
                     &invitation.invitee_signing_key,

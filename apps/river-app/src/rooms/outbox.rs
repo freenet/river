@@ -47,8 +47,8 @@
 //!   waiting), with your deputy grants carried over (#410). It rides the same queue, in order
 //!   with messages. A newer change replaces one never sent. A member the room removed for
 //!   inactivity is told to send a message first: the room drops them again in the same apply,
-//!   along with a record sent with their re-adding. The web UI does not compare the name with
-//!   other members' (it warns readers), and neither does this.
+//!   along with a record sent with their re-adding. A name another current
+//!   member uses is refused, as in the web UI ([`LiveRoom::nickname_refused`]).
 //!
 //! - **The room's details.** A new signed `configuration` (`Action::SetRoomDetails`), as the web
 //!   UI's room details dialog builds it (`edit_room_modal::submit_config_edit`): the held configuration
@@ -1240,6 +1240,12 @@ pub fn nickname_refusal_in(nickname: &str, max_nickname_size: usize) -> Option<S
     river_core::room_state::member_info::nickname_refusal(nickname.len(), &config)
 }
 
+/// Why `nickname` can't be yours in `room`, when another current member uses it.
+fn taken(room: &LiveRoom, nickname: &str) -> Option<String> {
+    room.nickname_refused(nickname)
+        .then(|| crate::chat::name_tags::NAME_TAKEN_REFUSAL.to_owned())
+}
+
 /// What you changed in your own `member_info` record: only the fields that changed. The record
 /// holds a nickname and your deputy grants, and republishing replaces all of it, so a change to
 /// one carries the other over from what the room holds (or, while an earlier change is on its
@@ -1469,7 +1475,10 @@ fn record_parts(
                 .configuration
                 .configuration
                 .max_nickname_size;
-            if let Some(why) = nickname_refusal_in(nickname, max) {
+            // The name is checked again each time the record is made, so also when another
+            // member took it while this waited or before it is tried again.
+            if let Some(why) = nickname_refusal_in(nickname, max).or_else(|| taken(room, nickname))
+            {
                 return Err(why);
             }
             if room.is_private() {
@@ -3681,7 +3690,7 @@ impl Outbox {
                 .configuration
                 .configuration
                 .max_nickname_size;
-            return match nickname_refusal_in(&nickname, max) {
+            return match nickname_refusal_in(&nickname, max).or_else(|| taken(room, &nickname)) {
                 Some(why) => Err((NICKNAME_LABEL, why)),
                 None => Ok(Intent::Record(RecordEdit::nickname(nickname))),
             };
@@ -3849,14 +3858,6 @@ impl Outbox {
         };
         if !entry.retryable() {
             return false;
-        }
-        // Another member took the name since it was typed.
-        if let Some(Intent::Record(edit)) = &entry.intent
-            && let Some(nickname) = &edit.nickname
-            && room.nickname_refused(nickname)
-        {
-            entry.status = Status::Failed(crate::chat::name_tags::NAME_TAKEN_REFUSAL.to_owned());
-            return true;
         }
         // Tried again: an owed take-back of its record is no longer owed, and one the node took
         // (shown as not kept) may be taken already, so a refusal of this try proves nothing.
