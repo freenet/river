@@ -1125,3 +1125,61 @@ fn a_new_open_room_can_be_listed_in_discover_only_when_public_and_open() {
             .is_none()
     );
 }
+
+/// A name another current member uses is refused before anything is signed, however it is
+/// written; not once its holder left, and not for someone the room already has.
+#[test]
+fn joining_under_a_name_in_use_is_refused() {
+    let owner = SigningKey::from_bytes(&[60; 32]);
+    let (mut state, inv) = public_room_and_invitation(&owner);
+    let key = contract_key(&inv.room);
+    let me = MemberId::from(&owner.verifying_key());
+    let info = MemberInfo::new_public(me, 9, "scottd".into());
+    state.member_info.member_info = vec![AuthorizedMemberInfo::new_with_member_key(info, &owner)];
+    for taken in ["scottd", "ScottD", "Scott D", "scott_d"] {
+        let refusal = join(&inv, taken, &state, key, now()).err().expect(taken);
+        assert!(refusal.name_taken && refusal.retry, "{taken}");
+    }
+    assert!(join(&inv, "Scott E", &state, key, now()).is_ok());
+
+    let mut joined = state.clone();
+    joined.members.members.push(inv.invitee.clone());
+    assert!(join(&inv, "scottd", &joined, key, now()).is_ok());
+
+    state.member_info.member_info.clear();
+    assert!(join(&inv, "scottd", &state, key, now()).is_ok());
+}
+
+/// The same for a room link.
+#[test]
+fn joining_by_link_under_a_name_in_use_is_refused() {
+    let owner = SigningKey::from_bytes(&[62; 32]);
+    let plan = new_room_with_options(owner.clone(), "Open", "scottd", false, true, false).unwrap();
+    let state = &plan.room.room_state;
+    let vk = owner.verifying_key();
+    let join = |name: &str| {
+        let sk = SigningKey::from_bytes(&[63; 32]);
+        link_join(vk, sk, name, state, contract_key(&vk), now())
+    };
+    assert!(join("Scott D").is_err_and(|r| r.name_taken));
+    assert!(join("Scott E").is_ok());
+}
+
+/// A nickname made for the user gets a number when it is taken, within the room's limit.
+#[test]
+fn a_generated_nickname_in_use_gets_a_number() {
+    let cfg = |max_nickname_size| Configuration {
+        max_nickname_size,
+        ..Default::default()
+    };
+    let free = |limit, taken: &[&str]| {
+        free_nickname("Cipher Daylight", &cfg(limit), &|n| taken.contains(&n)).unwrap()
+    };
+    assert_eq!(free(50, &[]), "Cipher Daylight");
+    assert_eq!(free(50, &["Cipher Daylight"]), "Cipher Daylight 2");
+    assert_eq!(
+        free(50, &["Cipher Daylight", "Cipher Daylight 2"]),
+        "Cipher Daylight 3"
+    );
+    assert_eq!(free(15, &["Cipher Daylight"]), "Cipher Daylig 2");
+}

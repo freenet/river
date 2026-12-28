@@ -229,6 +229,9 @@ pub struct Form {
     pub from_discover: Option<String>,
     /// In-app resolution state for a pasted 16-byte short room handle (`?room=<handle>`).
     pub short_resolve: Option<(crate::short_handle::ShortHandle, ShortLinkState)>,
+    /// The join dialog asks only for another nickname, for this join ([`WorkView::id`]): the
+    /// room was read, and a member of it uses the one given ([`WorkState::NameTaken`]).
+    pub rejoin: Option<u64>,
 }
 
 /// In-app lookup status for a 16-byte short room handle in the join dialog.
@@ -299,6 +302,7 @@ impl Default for Form {
             decoded_room: None,
             from_discover: None,
             short_resolve: None,
+            rejoin: None,
         }
     }
 }
@@ -2373,14 +2377,16 @@ impl Chat {
     }
 
     /// Why the nickname typed can't be saved, as the field is typed in: too long for the room,
-    /// or characters that don't show. Nothing typed is not a problem yet, only on Save.
+    /// characters that don't show, or a name another current member uses. Nothing typed is not a
+    /// problem yet, only on Save.
     pub fn nickname_problem(&self) -> Option<String> {
         let typed = self.nickname.text.trim();
-        let limit = self.room()?.nickname_limit;
+        let room = self.room()?;
         if typed.is_empty() {
             return None;
         }
-        crate::rooms::outbox::nickname_refusal_in(typed, limit)
+        crate::rooms::outbox::nickname_refusal_in(typed, room.nickname_limit)
+            .or_else(|| name_tags::rename_refusal(typed, room))
     }
 
     /// Save the nickname typed as yours. What can't be used is said in the dialog, which stays
@@ -2406,7 +2412,8 @@ impl Chat {
             return;
         }
         let typed = self.nickname.text.trim().to_owned();
-        let refusal = crate::rooms::outbox::nickname_refusal_in(&typed, room.nickname_limit);
+        let refusal = crate::rooms::outbox::nickname_refusal_in(&typed, room.nickname_limit)
+            .or_else(|| name_tags::rename_refusal(&typed, room));
         let key = room.key.clone();
         let me = room.me;
         // The name is compared as it is shown (the web UI's sanitiser, which also collapses
@@ -2839,6 +2846,16 @@ impl Chat {
     /// Join the room the pasted invite code or link invites to; or, for a room the user is in
     /// already, open it.
     pub fn submit_join(&mut self) {
+        if let Some(id) = self.form.rejoin {
+            let nickname = self.form.nickname.text.trim().to_owned();
+            if let Some(why) = crate::rooms::create::join_refusal(&nickname) {
+                self.form.error = Some(why);
+                return;
+            }
+            self.close_dialog();
+            self.emit(String::new(), Action::JoinAs { id, nickname });
+            return;
+        }
         let invitation = match crate::rooms::create::decode_invitation(&self.form.code.text) {
             Ok(i) => i,
             Err(why) => {
@@ -2939,8 +2956,43 @@ impl Chat {
                 }
             }
         }
+        // A join whose name is taken goes back to the name prompt, once each time it is refused
+        // and not over a dialog that is open; its row offers the prompt as well.
+        let refused = |w: &WorkView| matches!(w.state, WorkState::NameTaken { .. });
+        let newly = work
+            .iter()
+            .find(|w| refused(w) && !self.work.iter().any(|old| old.id == w.id && refused(old)))
+            .map(|w| w.id);
         self.work = work;
+        if let Some(id) = self.form.rejoin
+            && !self.work.iter().any(|w| w.id == id && refused(w))
+        {
+            self.close_dialog();
+        }
+        if let Some(id) = newly
+            && self.form.open.is_none()
+        {
+            self.ask_join_name(id);
+        }
         self.check_join_names();
+    }
+
+    /// Ask for another nickname for the join `id`, whose nickname a member of the room uses.
+    pub fn ask_join_name(&mut self, id: u64) {
+        let Some(nickname) = self.work.iter().find_map(|w| match &w.state {
+            WorkState::NameTaken { nickname, .. } if w.id == id => Some(nickname.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.open_dialog(DialogKind::Join);
+        if self.form.open != Some(DialogKind::Join) {
+            return;
+        }
+        self.form.rejoin = Some(id);
+        self.form.code.focused = false;
+        self.form.nickname.replace_text(&nickname);
+        self.form.nickname.focused = true;
     }
 
     pub fn retry_work(&mut self, id: u64) {

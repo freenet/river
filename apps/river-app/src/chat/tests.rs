@@ -11117,32 +11117,103 @@ fn the_mention_popup_shows_the_tag_of_a_colliding_name() {
     assert!(popup.candidates.iter().all(|c| c.tag.is_some()));
 }
 
-/// freenet/river#1213: typing a name another current member uses shows an informational notice
-/// (not a warning colour, not a block); your own current name does not.
+/// Renaming yourself to a name another current member uses is refused with the reason, however
+/// it is written; keeping your own name, or taking a free one, is not.
 #[test]
-fn renaming_to_a_name_in_use_shows_a_notice_and_still_saves() {
+fn renaming_to_a_name_in_use_is_refused() {
     let mut rt = own_dialog(|_| {});
     assert!(
-        rt.find("member-nickname-taken").is_none(),
+        rt.find("member-nickname-error").is_none(),
         "your own current name"
     );
-    type_nickname(&mut rt, "jonas");
-    assert!(rt.find("member-nickname-taken").is_some());
-    assert!(shows(&rt, super::name_tags::NAME_TAKEN_WARNING));
-    type_nickname(&mut rt, "Sam the Second");
-    assert!(rt.find("member-nickname-taken").is_none());
-    type_nickname(&mut rt, "J0nas");
-    assert!(
-        rt.find("member-nickname-taken").is_some(),
-        "a look-alike too"
-    );
+    for taken in ["Jonas", "jonas", "J0nas", "Jo nas", "jo_nas"] {
+        type_nickname(&mut rt, taken);
+        assert!(shows(&rt, super::name_tags::NAME_TAKEN_REFUSAL), "{taken}");
+        press(&mut rt, "nickname-save");
+        assert_eq!(sent(&mut rt), [], "{taken}");
+        assert!(rt.find("nickname-save").is_some(), "the dialog stays open");
+    }
+    type_nickname(&mut rt, "Jonas 2");
+    assert!(rt.find("member-nickname-error").is_none());
     press(&mut rt, "nickname-save");
     assert_eq!(
         sent(&mut rt),
         [Action::SetNickname {
-            nickname: "J0nas".into()
+            nickname: "Jonas 2".into()
         }]
     );
+}
+
+/// A name is free again once its holder left, and one you share already may be written anew.
+#[test]
+fn a_freed_name_and_a_shared_one_may_be_saved() {
+    let mut rt = own_dialog(|rooms| rooms[0].members.retain(|m| m.nickname != "Jonas"));
+    type_nickname(&mut rt, "jonas");
+    press(&mut rt, "nickname-save");
+    assert_eq!(sent(&mut rt).len(), 1);
+
+    let mut rt = own_dialog(|rooms| own_name(&mut rooms[0], "Jonas"));
+    type_nickname(&mut rt, "JONAS");
+    press(&mut rt, "nickname-save");
+    assert_eq!(sent(&mut rt).len(), 1);
+}
+
+/// A join whose nickname is taken goes back to the nickname prompt, once; the join goes on under
+/// the one typed there, and its row offers the prompt again when it was closed.
+#[test]
+fn a_join_under_a_taken_name_asks_for_another() {
+    let mut rt = node_rooms(|_| {});
+    let work = |state| {
+        let mut w = join_done(7, "some room");
+        w.state = state;
+        vec![w]
+    };
+    let taken = || super::WorkState::NameTaken {
+        why: super::name_tags::NAME_TAKEN_REFUSAL.into(),
+        nickname: "scottd".into(),
+    };
+    let show = |rt: &mut Runtime<RiverApp>, state| {
+        rt.state.chat.show_work(work(state));
+        rt.invalidate();
+        settle(rt);
+    };
+    show(&mut rt, super::WorkState::Working);
+    assert!(rt.find("join-nickname").is_none());
+    show(&mut rt, taken());
+    assert!(rt.find("join-nickname").is_some());
+    assert!(rt.find("invite-code").is_none(), "only the nickname");
+    assert_eq!(rt.state.chat.form.nickname.text, "scottd");
+    assert!(shows(&rt, super::name_tags::NAME_TAKEN_REFUSAL));
+
+    // Closed: the same news does not open it again, the row's button does.
+    rt.state.chat.close_dialog();
+    show(&mut rt, taken());
+    assert!(rt.find("join-nickname").is_none());
+    press(&mut rt, "work-rename-7");
+    settle(&mut rt);
+    rt.state.chat.form.nickname.replace_text("  ");
+    press(&mut rt, "form-submit");
+    assert_eq!(sent(&mut rt), [], "a nickname is needed");
+    rt.state.chat.form.nickname.replace_text(" Scott E ");
+    press(&mut rt, "form-submit");
+    assert_eq!(
+        sent(&mut rt),
+        [Action::JoinAs {
+            id: 7,
+            nickname: "Scott E".into()
+        }]
+    );
+    assert!(rt.state.chat.form.open.is_none());
+
+    // Taken too: asked again. Not over a dialog that is open; and gone with its join.
+    show(&mut rt, super::WorkState::Working);
+    show(&mut rt, taken());
+    assert_eq!(rt.state.chat.form.rejoin, Some(7));
+    show(&mut rt, super::WorkState::Working);
+    assert!(rt.state.chat.form.open.is_none());
+    rt.state.chat.open_dialog(super::DialogKind::Create);
+    show(&mut rt, taken());
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Create));
 }
 
 // The notice on join: the name joined with is already in use (freenet/river#1213) -----------------
@@ -11604,14 +11675,14 @@ fn a_search_result_draws_the_authors_tag() {
     }
 }
 
-/// The rename notice counts a newcomer who has not written, as the tags do.
+/// A newcomer who has not written holds their name too, as for the tags.
 #[test]
-fn renaming_to_a_silent_newcomers_name_shows_the_notice() {
+fn renaming_to_a_silent_newcomers_name_is_refused() {
     let mut rt = own_dialog(|rooms| rooms[0].silent_names.push((777, "Quill".into())));
     type_nickname(&mut rt, "quill");
-    assert!(rt.find("member-nickname-taken").is_some());
+    assert!(rt.find("member-nickname-error").is_some());
     type_nickname(&mut rt, "Sam the Second");
-    assert!(rt.find("member-nickname-taken").is_none());
+    assert!(rt.find("member-nickname-error").is_none());
 }
 
 /// The screenshot scene for the join notice shows it.

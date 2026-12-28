@@ -64,6 +64,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
         display_nickname(&member_info.member_info.preferred_nickname, &room_secrets);
     let initial_nickname_for_revert = initial_nickname.clone();
     let mut temp_nickname = use_signal(|| initial_nickname);
+    // The last name refused because another member uses it. The field goes back
+    // to the saved name, so the reason is kept here until something is typed.
+    let mut refused_name = use_signal(|| None::<String>);
     let mut input_element = use_signal(|| None as Option<Rc<MountedData>>);
 
     let save_changes = {
@@ -150,6 +153,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     /// on-network value so the UI doesn't lie about what
                     /// was saved (freenet/river#299).
                     DeferredNoSecret,
+                    /// Another current member uses the name: nothing is
+                    /// signed, and the field goes back to the saved name.
+                    NameTaken,
                     NotApplied,
                 }
 
@@ -158,6 +164,23 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                         warn!("Room state not found for current room");
                         return SaveOutcome::NotApplied;
                     };
+
+                    // Checked against the members as they are now, not as
+                    // they were when the name was typed.
+                    let names = crate::util::name_collision::room_names(
+                        &room_data.room_state,
+                        &owner_key,
+                        &room_data.secrets,
+                    );
+                    if crate::util::name_collision::nickname_refusal(
+                        &names,
+                        &new_value,
+                        Some(member_id),
+                    )
+                    .is_some()
+                    {
+                        return SaveOutcome::NameTaken;
+                    }
 
                     // Read privacy mode + sealing secret from the SAME
                     // `room_data` we are about to mutate. `get_secret`
@@ -283,6 +306,10 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                 match outcome {
                     SaveOutcome::Applied => crate::components::app::mark_needs_sync(owner_key),
                     SaveOutcome::DeferredNoSecret => temp_nickname.set(initial_nickname_for_revert),
+                    SaveOutcome::NameTaken => {
+                        temp_nickname.set(initial_nickname_for_revert);
+                        refused_name.set(Some(new_value));
+                    }
                     SaveOutcome::NotApplied => {}
                 }
             });
@@ -291,6 +318,7 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
 
     let on_input = move |evt: dioxus_core::Event<FormData>| {
         temp_nickname.set(evt.value().clone());
+        refused_name.set(None);
     };
 
     let on_blur = {
@@ -323,14 +351,20 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     // Live validity of what is currently typed, for the inline hints below.
     let has_emoji = contains_hidden_chars(&temp_nickname());
     let too_long = length_refusal(&room_config, &temp_nickname());
-    let invalid = has_emoji || too_long.is_some();
-
-    // freenet/river#1213: this member's member-ID tag when their name collides
-    // with another current member's, and, while editing one's own name,
-    // whether the name typed folds to one another current member already uses.
-    // Information, never a block or an accusation. A contended read shows
-    // neither for this render and asks for another.
-    let (id_tag, notice) = name_collision_hints(member_id, is_self, &temp_nickname());
+    // This member's member-ID tag when their name collides with another current
+    // member's (freenet/river#1213), and, while editing one's own name, why the
+    // name typed cannot be used when another current member has it. A contended
+    // read shows neither for this render and asks for another; saving checks
+    // again.
+    let (id_tag, taken) = name_collision_hints(member_id, is_self, &temp_nickname());
+    let invalid = has_emoji || too_long.is_some() || taken.is_some();
+    let taken = taken.map(str::to_owned).or_else(|| {
+        let name = refused_name()?;
+        Some(format!(
+            "\u{201C}{name}\u{201D} was not saved. {}",
+            crate::util::name_collision::NAME_TAKEN_REFUSAL
+        ))
+    });
 
     rsx! {
         div {
@@ -380,12 +414,12 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     "{reason}"
                 }
             }
-            if let Some(notice) = notice {
+            if let Some(taken) = taken {
                 p {
-                    "data-testid": "nickname-taken-notice",
-                    class: "mt-1 text-xs text-text-muted",
-                    role: "status",
-                    "{notice}"
+                    "data-testid": "nickname-taken-error",
+                    class: "mt-1 text-xs text-danger",
+                    role: "alert",
+                    "{taken}"
                 }
             }
             if let Some(tag) = id_tag {
@@ -402,9 +436,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
     }
 }
 
-/// The member-ID tag `member_id` shows in the open room, and the notice under
-/// the field when `typed` (only checked when `is_self`) folds to a name another
-/// current member uses (freenet/river#1213). `(None, None)` when the room
+/// The member-ID tag `member_id` shows in the open room (freenet/river#1213),
+/// and why `typed` (only checked when `is_self`) cannot be used when another
+/// current member has that name. `(None, None)` when the room
 /// cannot be read for this render; a busy read asks for another render, since
 /// a failed `try_read` does not subscribe.
 fn name_collision_hints(
@@ -412,7 +446,7 @@ fn name_collision_hints(
     is_self: bool,
     typed: &str,
 ) -> (Option<String>, Option<&'static str>) {
-    use crate::util::name_collision::{nickname_notice, render_again_after_busy_read, room_names};
+    use crate::util::name_collision::{nickname_refusal, render_again_after_busy_read, room_names};
     let (Ok(current), Ok(rooms)) = (CURRENT_ROOM.try_read(), ROOMS.try_read()) else {
         render_again_after_busy_read();
         return (None, None);
@@ -424,12 +458,12 @@ fn name_collision_hints(
         return (None, None);
     };
     let names = room_names(&room.room_state, &owner, &room.secrets);
-    let notice = if is_self {
-        nickname_notice(&names, typed, Some(member_id))
+    let taken = if is_self {
+        nickname_refusal(&names, typed, Some(member_id))
     } else {
         None
     };
-    (names.tags().get(member_id).map(str::to_owned), notice)
+    (names.tags().get(member_id).map(str::to_owned), taken)
 }
 
 /// Why `nickname` must not be signed in a room with `config`, if it must

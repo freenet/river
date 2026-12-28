@@ -3795,6 +3795,7 @@ impl Rooms {
                     .carry(super::carry::Carry::new(preds, current, self.list.is_empty()).asked());
                 true
             }
+            Action::JoinAs { id, nickname } => self.outbox.work.join_as(id, &nickname),
             Action::RetryWork { id } => {
                 let retried = self.outbox.work.retry(id);
                 if retried {

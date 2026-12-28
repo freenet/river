@@ -258,22 +258,6 @@ fn nickname_editor(room: &Room, m: &Member, chat: &Chat, p: &Palette, k: &Kit) -
                 .key("member-nickname-error"),
         );
     }
-    // Information, never a block or an accusation (one person may hold two identities): the
-    // typed name looks like another current member's (freenet/river#1213). Not for your own
-    // current name.
-    let typed = chat.nickname.text.trim();
-    if !typed.is_empty() && super::name_tags::name_taken(typed, Some(m.full_id), room) {
-        editor = editor.child(
-            label(
-                super::name_tags::NAME_TAKEN_WARNING,
-                st::SMALL,
-                p.text_muted,
-            )
-            .wrap()
-            .w_full()
-            .key("member-nickname-taken"),
-        );
-    }
     let block = room.send_block.as_ref().or(room.nickname_block.as_ref());
     if let Some(block) = block {
         editor = editor.child(

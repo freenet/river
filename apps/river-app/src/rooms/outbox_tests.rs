@@ -1593,6 +1593,89 @@ fn contract_takes(room: &LiveRoom, delta: ChatRoomStateV1Delta) -> ChatRoomState
     state
 }
 
+/// `room` with its owner called `name`.
+fn with_owner_called(f: &Fixture, room: &LiveRoom, name: &str) -> LiveRoom {
+    let mut room = room.clone();
+    let owner = MemberId::from(&f.owner.verifying_key());
+    let info = &mut room.stored.room_state.member_info.member_info;
+    info.retain(|i| i.member_info.member_id != owner);
+    info.push(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo::new_public(owner, 9, name.into()),
+        &f.owner,
+    ));
+    room
+}
+
+/// A nickname another member uses is never signed: not when it is chosen, nor when it was taken
+/// while the change waited to be sent.
+#[test]
+fn a_nickname_in_use_is_not_sent() {
+    let f = Fixture::new();
+    let room = public_room(&f);
+    let taken = with_owner_called(&f, &room, "mia_two");
+    let refused = |outbox: &mut Outbox| {
+        assert!(next(outbox, &taken, Instant::now()).is_none());
+        assert!(
+            outbox.entries.iter().all(|e| e.info.is_none()),
+            "not signed"
+        );
+        let own = outbox.view(&taken, &minutes).own_nickname;
+        let failed = own.and_then(|o| o.failed);
+        let said =
+            failed
+                .into_iter()
+                .chain(outbox.entries.iter().filter_map(|e| match &e.status {
+                    Status::Failed(why) => Some(why.clone()),
+                    _ => None,
+                }));
+        assert!(
+            said.into_iter()
+                .any(|why| why.contains(crate::chat::name_tags::NAME_TAKEN_REFUSAL))
+        );
+    };
+    let mut chosen = outbox();
+    chosen.command(&taken, nick("Mia Two"));
+    refused(&mut chosen);
+
+    let mut waiting = outbox();
+    assert!(waiting.command(&room, nick("Mia Two")));
+    assert!(
+        waiting.entries[0].info.is_some(),
+        "signed while it was free"
+    );
+    refused(&mut waiting);
+
+    // One already sent went out as it was: it is not taken back.
+    let mut sent = outbox();
+    assert!(sent.command(&room, nick("Mia Two")));
+    next_info(&mut sent, &room);
+    assert!(next(&mut sent, &taken, Instant::now()).is_none());
+    assert!(matches!(sent.entries[0].status, Status::InFlight { .. }));
+}
+
+/// A nickname change that failed is not sent again once another member took the name.
+#[test]
+fn a_nickname_taken_since_is_not_tried_again() {
+    let f = Fixture::new();
+    let room = public_room(&f);
+    let taken = with_owner_called(&f, &room, "mia_two");
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, nick("Mia Two")));
+    outbox.entries[0].status = Status::Failed("the node said no".into());
+    let entry = outbox.entries[0].id;
+    assert!(outbox.command(&taken, Action::Retry { entry }));
+    assert!(next(&mut outbox, &taken, Instant::now()).is_none());
+    let own = outbox.view(&taken, &minutes).own_nickname.unwrap();
+    let why = own.failed.unwrap();
+    assert!(
+        why.contains(crate::chat::name_tags::NAME_TAKEN_REFUSAL),
+        "{why}"
+    );
+    // Its holder left: it goes out.
+    assert!(outbox.command(&room, Action::Retry { entry }));
+    assert!(next(&mut outbox, &room, Instant::now()).is_some());
+}
+
 fn shown_name(outbox: &Outbox, room: &LiveRoom) -> String {
     let view = outbox.view(room, &minutes);
     view.member(view.me).unwrap().nickname.clone()
@@ -1778,13 +1861,14 @@ fn a_nickname_the_room_would_not_take_is_refused_here_and_nothing_goes_out() {
 }
 
 #[test]
-fn a_name_that_imitates_nobody_in_particular_is_the_users_to_choose() {
-    // The web UI's nickname field does not compare against other members (it warns readers
-    // instead), so neither does this: taking another member's name is allowed.
+fn a_name_in_use_in_a_private_room_is_refused_and_one_like_it_is_the_users_to_choose() {
     let f = Fixture::new();
     let room = private_room(&f);
+    let mut refused = outbox();
+    refused.command(&room, nick("Olive"));
+    assert!(next(&mut refused, &room, Instant::now()).is_none());
     let mut outbox = outbox();
-    outbox.command(&room, nick("Olive"));
+    outbox.command(&room, nick("Olive 2"));
     let (delta, _) = next_info(&mut outbox, &room);
     contract_takes(&room, delta);
 }

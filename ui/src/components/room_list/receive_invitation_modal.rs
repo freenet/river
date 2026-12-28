@@ -110,6 +110,34 @@ pub(crate) fn invitation_accept_disabled(
         || nickname_was_refused(refusal, nickname)
 }
 
+/// Why the invitee may not join the room `state` as `name`, in full, as the
+/// nickname prompt shows it: over the room's nickname limit, or a name another
+/// current member uses (read with `secrets` in a private room).
+pub(crate) fn join_nickname_refusal(
+    state: &river_core::room_state::ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    secrets: &std::collections::HashMap<u32, [u8; 32]>,
+    name: &str,
+    member_id: MemberId,
+) -> Option<String> {
+    river_core::room_state::member_info::nickname_refusal(
+        name.len(),
+        &state.configuration.configuration,
+    )
+    .map(|why| format!("{why} Choose a shorter name and accept again."))
+    .or_else(|| {
+        crate::util::name_collision::join_refusal(state, owner_vk, secrets, name, member_id)
+            .map(str::to_owned)
+    })
+}
+
+/// Whether the refusal's reason still helps with `nickname` typed: the room's
+/// limit does while a shorter name is typed, a taken name's only for that name.
+fn refusal_still_applies(refusal: &NicknameRefusal, nickname: &str) -> bool {
+    refusal.nickname == nickname
+        || refusal.reason != crate::util::name_collision::NAME_TAKEN_REFUSAL
+}
+
 /// Whether `nickname` is the one the room refused (Accept stays disabled
 /// for it; any other nickname may be tried).
 pub(crate) fn nickname_was_refused(refusal: Option<&NicknameRefusal>, nickname: &str) -> bool {
@@ -1269,6 +1297,9 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
         .ok()
         .and_then(|r| r.get(&inv.room).cloned());
     let accept_disabled = invitation_accept_disabled(&nickname.read(), refusal.as_ref());
+    let nickname_invalid = nickname_has_emoji
+        || nickname_too_long
+        || nickname_was_refused(refusal.as_ref(), &nickname.read());
 
     rsx! {
         {
@@ -1389,12 +1420,12 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
             input {
                 id: "receive-invitation-nickname-input",
                 "data-testid": "receive-invitation-nickname-input",
-                class: if nickname_has_emoji {
+                class: if nickname_invalid {
                     "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"
                 } else {
                     "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted"
                 },
-                "aria-invalid": if nickname_has_emoji { "true" } else { "false" },
+                "aria-invalid": if nickname_invalid { "true" } else { "false" },
                 r#type: "text",
                 value: "{nickname}",
                 onmounted: move |cx| {
@@ -1428,12 +1459,12 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                     "A display name can be at most {ceiling} bytes."
                 }
             }
-            if let Some(refusal) = refusal.as_ref() {
+            if let Some(refusal) = refusal.as_ref().filter(|r| refusal_still_applies(r, &nickname.read())) {
                 p {
                     "data-testid": "receive-invitation-nickname-refused",
                     class: "mt-1 text-xs text-danger",
                     role: "alert",
-                    "{refusal.reason} Choose a shorter name and accept again."
+                    "{refusal.reason}"
                 }
             }
         }
@@ -1874,7 +1905,10 @@ mod tests {
             .filter(|c| !c.is_whitespace())
             .collect();
         let refusal = src
-            .find("member_info::nickname_refusal(")
+            .find(&format!(
+                "{}{}",
+                "receive_invitation_modal::", "join_nickname_refusal("
+            ))
             .expect("the join checks the nickname");
         let after = &src[refusal..];
         let deferred = after.find("crate::util::defer(move||{").expect("deferred");
@@ -1888,6 +1922,49 @@ mod tests {
             .find("AuthorizedMemberInfo::new_with_member_key(")
             .expect("signing");
         assert!(deferred < handed && handed < signed);
+    }
+
+    /// Each refusal says in full what to do about it, and the length is
+    /// checked first. A taken name's reason goes once another is typed; the
+    /// room's limit stays while a shorter one is.
+    #[test]
+    fn a_nickname_refusal_says_what_to_do() {
+        use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+        let owner = SigningKey::from_bytes(&[42u8; 32]);
+        let vk = owner.verifying_key();
+        let mut state = river_core::room_state::ChatRoomStateV1::default();
+        state.configuration.configuration.owner_member_id = MemberId::from(vk);
+        state.configuration.configuration.max_nickname_size = 8;
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(MemberId::from(vk), 1, "scottd".into()),
+                &owner,
+            ));
+        let me = MemberId::from(SigningKey::from_bytes(&[43u8; 32]).verifying_key());
+        let why = |name: &str| join_nickname_refusal(&state, &vk, &Default::default(), name, me);
+        let refusal = |name: &str| NicknameRefusal {
+            reason: why(name).expect(name),
+            nickname: name.into(),
+        };
+        assert_eq!(why("Scott E"), None);
+
+        let taken = refusal("Scott D");
+        assert_eq!(
+            taken.reason,
+            crate::util::name_collision::NAME_TAKEN_REFUSAL
+        );
+        assert!(refusal_still_applies(&taken, "Scott D"));
+        assert!(!refusal_still_applies(&taken, "Scott E"));
+
+        let long = refusal("Scott Daniels");
+        assert_eq!(
+            long.reason,
+            "Nickname is 13 bytes; this room allows at most 8. \
+             Choose a shorter name and accept again."
+        );
+        assert!(refusal_still_applies(&long, "Scott Dan"));
     }
 
     /// A join the room refused for its nickname is no longer pending (so

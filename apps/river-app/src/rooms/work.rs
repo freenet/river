@@ -187,6 +187,12 @@ pub enum WorkState {
         why: String,
         retry: bool,
     },
+    /// A join stopped, with nothing signed or stored: a member of the room uses the nickname
+    /// given. It goes on when another is chosen ([`Work::join_as`]).
+    NameTaken {
+        why: String,
+        nickname: String,
+    },
     /// Done: the room (by key) is stored and on its way into the list.
     Done {
         room: String,
@@ -248,6 +254,9 @@ enum Kind {
         /// room already. For an invitation from a message, which could hand over the key of a
         /// member of that room (an identity to adopt).
         only_new: bool,
+        /// `nickname` was made for the user, so it may be cut to what the room allows and given
+        /// a number; one the user typed is not changed.
+        generated: bool,
         /// Built when the room is read, so its join event carries that time. Kept across
         /// connections, so a resend is the same bytes; built again on Try again, so a join
         /// retried much later is not stamped with a time the room has trimmed.
@@ -418,6 +427,9 @@ struct Task {
     /// Conflicts in the current write.
     conflicts: u32,
     failed: Option<(String, bool)>,
+    /// A join failed only because a member of the room uses its nickname: it keeps what it holds,
+    /// and goes on under another ([`Work::join_as`]).
+    name_taken: bool,
     /// Whether the stored rooms were asked to be read again for this task's finishing.
     reload_asked: bool,
     /// For a mode task: whether its end (stored, or failed) was handed to [`Work::settle_modes`].
@@ -539,6 +551,7 @@ impl Task {
             reconnects: 0,
             conflicts: 0,
             failed: None,
+            name_taken: false,
             reload_asked: false,
             settled: false,
             refused: false,
@@ -660,6 +673,14 @@ impl Task {
             Kind::Refused(what) => what.clone(),
         };
         let state = match (&self.failed, self.step, self.owner()) {
+            (Some((why, _)), _, _) if self.name_taken => WorkState::NameTaken {
+                why: why.clone(),
+                nickname: match &self.kind {
+                    Kind::Join { nickname, .. } => nickname.clone(),
+                    Kind::LinkJoin { nickname, .. } => nickname.clone().unwrap_or_default(),
+                    _ => String::new(),
+                },
+            },
             (Some((why, retry)), _, _) => WorkState::Failed {
                 why: if self.is_leave() {
                     format!("{why} Unsent messages for this room were discarded.")
@@ -703,6 +724,23 @@ impl Task {
             self.kind.wipe_credential();
         }
         self.failed = Some((why.into(), retry));
+    }
+
+    /// Fail a join as `refusal` says.
+    fn refuse_join(&mut self, refusal: create::JoinRefusal) {
+        self.fail(refusal.why, refusal.retry);
+        self.name_taken = refusal.name_taken;
+    }
+
+    /// Whether a join that failed is over, so another join of its room may replace it: nothing
+    /// to try again, or a nickname that is taken (the invitation may be pasted again with
+    /// another one).
+    fn join_over(&self) -> bool {
+        self.is_join()
+            && self
+                .failed
+                .as_ref()
+                .is_some_and(|(_, retry)| !retry || self.name_taken)
     }
 
     fn is_join(&self) -> bool {
@@ -1218,7 +1256,7 @@ impl Work {
                     Some("You have just joined this room.")
                 } else if t.running() {
                     Some("You're already joining this room.")
-                } else if matches!(t.failed, Some((_, true))) {
+                } else if matches!(t.failed, Some((_, true))) && !t.join_over() {
                     Some(
                         "You're already joining this room: use Try again on it, or dismiss it \
                          first.",
@@ -1238,7 +1276,7 @@ impl Work {
             let over = if t.is_leave() {
                 t.failed.is_some()
             } else {
-                t.is_join() && matches!(t.failed, Some((_, false)))
+                t.join_over()
             };
             !(over && t.owner() == Some(invitation.room))
         });
@@ -1247,6 +1285,8 @@ impl Work {
                 invitation: Box::new(invitation),
                 nickname: nickname.trim().to_owned(),
                 only_new,
+                // The one join that must be new is from a message, which asks for no nickname.
+                generated: only_new,
                 plan: None,
             },
             Step::Get,
@@ -1281,7 +1321,7 @@ impl Work {
                     Some("You have just joined this room.")
                 } else if t.running() {
                     Some("You're already joining this room.")
-                } else if matches!(t.failed, Some((_, true))) {
+                } else if matches!(t.failed, Some((_, true))) && !t.join_over() {
                     Some(
                         "You're already joining this room: use Try again on it, or dismiss it \
                          first.",
@@ -1297,7 +1337,7 @@ impl Work {
             let over = if t.is_leave() {
                 t.failed.is_some()
             } else {
-                t.is_join() && matches!(t.failed, Some((_, false)))
+                t.join_over()
             };
             !(over && t.owner() == Some(room))
         });
@@ -1725,6 +1765,32 @@ impl Work {
         out
     }
 
+    /// Go on with the join `id` as `nickname`, when it stopped because a member of the room uses
+    /// the one it had ([`WorkState::NameTaken`]): the room is read again and checked again.
+    pub fn join_as(&mut self, id: u64, nickname: &str) -> bool {
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == id && t.name_taken) else {
+            return false;
+        };
+        if let Some(why) = create::join_refusal(nickname) {
+            t.failed = Some((why, true));
+            return true;
+        }
+        let typed = nickname.trim().to_owned();
+        match &mut t.kind {
+            Kind::Join {
+                nickname,
+                generated,
+                ..
+            } => {
+                *nickname = typed;
+                *generated = false;
+            }
+            Kind::LinkJoin { nickname, .. } => *nickname = Some(typed),
+            _ => return false,
+        }
+        self.retry(id)
+    }
+
     /// Try a failed task again from the step it failed at.
     pub fn retry(&mut self, id: u64) -> bool {
         let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else {
@@ -1734,6 +1800,7 @@ impl Work {
             return false;
         }
         t.failed = None;
+        t.name_taken = false;
         t.settled = false;
         t.reload_asked = t.is_mode();
         t.reconnects = 0;
@@ -2701,10 +2768,20 @@ fn take_state(t: &mut Task, state: &ChatRoomStateV1) -> bool {
             // a message; one the user typed is not changed.
             let nick = match nickname {
                 Some(typed) => Some(typed.clone()),
-                None => create::fit_nickname(
-                    &crate::chat::visual_fold::generate_default_nickname(&key.verifying_key()),
-                    &state.configuration.configuration,
-                ),
+                None => {
+                    let read = create::read_before_join(
+                        *room,
+                        key,
+                        state,
+                        create::contract_key(room),
+                        Default::default(),
+                    );
+                    create::free_nickname(
+                        &crate::chat::visual_fold::generate_default_nickname(&key.verifying_key()),
+                        &state.configuration.configuration,
+                        &|name| read.nickname_refused(name),
+                    )
+                }
             };
             let Some(nick) = nick else {
                 t.fail(
@@ -2725,20 +2802,30 @@ fn take_state(t: &mut Task, state: &ChatRoomStateV1) -> bool {
                     *plan = Some(Box::new(p));
                     t.advance();
                 }
-                Err(refusal) => t.fail(refusal.why, refusal.retry),
+                Err(refusal) => t.refuse_join(refusal),
             }
         }
         Kind::Join {
             invitation,
             nickname,
             only_new,
+            generated,
             plan,
         } => {
             let key = create::contract_key(&invitation.room);
             // A nickname made for the user (a join from a message) is cut to what this room
             // allows; one the user typed is not changed.
-            let nick = if *only_new {
-                create::fit_nickname(nickname, &state.configuration.configuration)
+            let nick = if *generated {
+                let read = create::read_before_join(
+                    invitation.room,
+                    &invitation.invitee_signing_key,
+                    state,
+                    key,
+                    create::reached_secrets(invitation, state),
+                );
+                create::free_nickname(nickname, &state.configuration.configuration, &|name| {
+                    read.nickname_refused(name)
+                })
             } else {
                 Some(nickname.clone())
             };
@@ -2764,7 +2851,7 @@ fn take_state(t: &mut Task, state: &ChatRoomStateV1) -> bool {
                         t.advance();
                     }
                 }
-                Err(r) => t.fail(r.why, r.retry),
+                Err(r) => t.refuse_join(r),
             }
         }
         Kind::Import { export, plan, .. } => {

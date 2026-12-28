@@ -567,6 +567,18 @@ fn a_running_join_wins_over_an_older_one_that_failed() {
     assert!(matches!(state_of(&rt, &uid), CardState::Refused(w) if w.contains("full")));
     rt.frame(0.2);
     assert!(rt.find(&accept_key()).is_some());
+    // So does one whose nickname is taken: Accept makes another.
+    rt.update(|s, _| {
+        s.chat.show_work(vec![work_of(
+            1,
+            Some(INVITED),
+            WorkState::NameTaken {
+                why: "In use.".into(),
+                nickname: "Bea".into(),
+            },
+        )])
+    });
+    assert!(matches!(state_of(&rt, &uid), CardState::Refused(w) if w == "In use."));
 }
 
 #[test]
