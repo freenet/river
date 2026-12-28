@@ -46,6 +46,7 @@ river-app = { path = "river-app" }
 # still compile quickly. Overflow checks and debug assertions stay on. Debug info is cut to
 # what backtraces need (file and line): in full it grows with optimization, and took the debug
 # build that scripts/update-ci.sh packs past the updater's 256 MiB artifact limit.
+# After changing this, rename the rust-cache shared keys (see apps.yml's `desktop` job).
 [profile.dev.package."*"]
 opt-level = 1
 debug = "line-tables-only"
