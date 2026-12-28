@@ -189,7 +189,8 @@ const KNOWN_DEAD: [&str; 4] = [
 
 /// Marks in the current store (presence is the whole message) that the archived generations are
 /// being carried, stored before the first room of theirs, so a quit half way is picked up again
-/// although the store is no longer empty; and that they were read to the end.
+/// although the store is no longer empty; and that they were read to the end. A new chat delegate
+/// starts without them, so the walk looks for them in the earlier stores ([`Carry::read_marks`]).
 pub const ARCHIVE_PENDING_KEY: &[u8] = b"__river_app_archived_walk__:pending";
 pub const ARCHIVE_DONE_KEY: &[u8] = b"__river_app_archived_walk__:done";
 
@@ -198,14 +199,15 @@ pub const ARCHIVE_DONE_KEY: &[u8] = b"__river_app_archived_walk__:done";
 pub enum Archive {
     /// No: they were read before.
     Skip,
-    /// Only when neither the current store nor a newer generation holds a room.
+    /// Only when neither the current store nor a newer generation holds a room, or the marks of an
+    /// earlier store say that a walk of them was cut short.
     IfNoRooms,
     /// Yes: the user asked, or an earlier walk of them was cut short.
     Read,
 }
 
 impl Archive {
-    /// What a start does, given every key the current store lists.
+    /// What a store's marks say, given every key it lists.
     pub fn at_start<'a>(listed: impl IntoIterator<Item = &'a [u8]>) -> Archive {
         let (mut done, mut pending) = (false, false);
         for key in listed {
@@ -555,6 +557,10 @@ pub struct Carry {
     mark_pending: bool,
     mark_done: bool,
     marking: bool,
+    /// An earlier store's marks were found: the archived generations were read to the end, or a
+    /// walk of them was cut short, which this one goes on with.
+    read_before: bool,
+    resumed: bool,
 }
 
 impl Carry {
@@ -578,6 +584,8 @@ impl Carry {
             mark_pending: false,
             mark_done: false,
             marking: false,
+            read_before: false,
+            resumed: false,
             preds,
             at: 0,
             phase: Phase::List,
@@ -711,10 +719,29 @@ impl Carry {
     fn end_walk(&mut self) {
         self.writes = self.found.keys().cloned().collect();
         self.old_form = self.find_old_form();
-        if self.in_archive {
-            self.mark_pending = !self.writes.is_empty();
-            self.mark_done =
-                self.stopped.is_none() && self.held.is_empty() && self.left_in_old_form().is_none();
+        self.mark_done = self.in_archive
+            && self.stopped.is_none()
+            && self.held.is_empty()
+            && self.left_in_old_form().is_none();
+        // A resumed walk's mark is carried over even when it stopped before the archive.
+        self.mark_pending =
+            (self.in_archive && !self.writes.is_empty()) || (self.resumed && !self.mark_done);
+    }
+
+    /// The current store has no mark: a chat delegate that is new since a walk of the archived
+    /// generations was cut short does not hold its mark, the earlier store does. The newest store
+    /// that holds a mark decides.
+    fn read_marks(&mut self) {
+        if self.archive != Archive::IfNoRooms || self.read_before {
+            return;
+        }
+        match Archive::at_start(self.listed.iter().map(Vec::as_slice)) {
+            Archive::Skip => self.read_before = true,
+            Archive::Read => {
+                self.archive = Archive::Read;
+                self.resumed = true;
+            }
+            Archive::IfNoRooms => {}
         }
     }
 
@@ -871,6 +898,7 @@ impl Carry {
                     ));
                 }
                 self.indexed = value.is_some();
+                self.read_marks();
                 self.phase = Phase::Meta;
             }
             Phase::Meta => {
