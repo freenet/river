@@ -51,10 +51,16 @@ fail loudly if it isn't.
 ### Step 2: Add Migration Entry
 
 ```bash
-cargo make add-migration  # Run BEFORE your changes alter the WASM
+# Run BEFORE your changes alter the WASM
+cargo make add-migration                # if the chat delegate WASM changes
+cargo make add-room-contract-migration  # if the room contract WASM changes
 ```
 
-If changes are already in the tree, stash first: `git stash`, run add-migration, `git stash pop`.
+A change under `common/` often changes both. If you added a row for a WASM that
+Step 3 then leaves byte-identical, remove that new row before committing: the
+registries list only previous generations.
+
+If changes are already in the tree, stash first: `git stash`, run the commands above, `git stash pop`.
 
 ### Step 3: Build New WASMs and Sync
 
@@ -86,8 +92,10 @@ backstop, not the plan.
 
 ```bash
 cargo make check-migration
+cargo make check-room-contract-migration
 cargo make check-pointer-freshness
 cargo test -p river-core --test migration_test
+cargo test -p river-core --test room_contract_migration_test
 cargo check -p river-ui --target wasm32-unknown-unknown --features no-sync
 cargo fmt
 ```
@@ -95,7 +103,8 @@ cargo fmt
 ### Step 5: Commit, Build, and Publish
 
 ```bash
-git add legacy_delegates.toml pointer-records.toml ui/public/contracts/ cli/contracts/
+git add legacy_delegates.toml common/legacy_room_contracts.toml \
+    pointer-records.toml ui/public/contracts/ cli/contracts/
 git commit -m "fix: <description> with delegate migration"
 cargo make build
 cargo make compress-webapp
@@ -638,7 +647,7 @@ skill covers the call-site swap, the dual-running period and the parity test.
 
 - **Wrong hash algorithm**: BLAKE3 not SHA256 for CodeHash
 - **Forgetting migration**: Users lose all room data
-- **Computing key AFTER changes**: Must run `add-migration` BEFORE changes alter the WASM
+- **Computing key AFTER changes**: Must run `add-migration` and `add-room-contract-migration` BEFORE changes alter the WASM
 - **Not republishing riverctl**: when the room-contract WASM changes, release riverctl too (riverctl does not embed the chat delegate). Bump `cli/Cargo.toml` (and river-core, if it changed) in the PR, then after the UI publish push the `riverctl-v<version>` tag, which publishes river-core before riverctl. Do NOT use `cargo make publish-all` for that: it bumps riverctl a second time, commits on local `main`, and `cargo publish`es riverctl without river-core, which fails whenever riverctl pins a river-core version crates.io does not have yet
 - **Parameters file**: Always use `published-contract/webapp.parameters` (committed) — determines contract ID
 
