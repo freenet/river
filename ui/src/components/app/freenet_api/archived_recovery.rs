@@ -321,6 +321,12 @@ fn active_now(record: Option<&Record>, carried_now: &[[u8; 32]]) -> Vec<[u8; 32]
     active
 }
 
+/// Whether this node is known to hold older data. Counts the generations held
+/// back by [`State::carried_now`]: a run the user asked for reads them. Pure.
+fn holds_older_data(state: &State) -> bool {
+    state.record.as_ref().is_some_and(|r| !r.active.is_empty()) || !state.kept.is_empty()
+}
+
 /// Read the record once per page load. Must succeed before the journal's
 /// `begin`: without it an interrupted import from an archived generation would
 /// be invisible. `Err` (silence, a fault) is retried by the next caller. A
@@ -909,8 +915,7 @@ async fn run() {
             }
         }
         if forced {
-            let any = !active_generations().is_empty() || with_state(|s| !s.kept.is_empty());
-            set_look_status(look_result(outcome, any));
+            set_look_status(look_result(outcome, with_state(|s| holds_older_data(s))));
         }
         if reload_after(outcome, forced) {
             // Read the asked generations with the ordinary load: over an empty
@@ -1072,7 +1077,15 @@ pub(crate) fn refresh_offers() {
 fn refresh_after_decision() {
     refresh_offers();
     let undecided = !OFFERS.peek().is_empty();
-    set_record(|r| r.review = undecided);
+    let unread = with_state(|s| !s.carried_now.is_empty());
+    set_record(|r| r.review = review_after(r.review, undecided, unread));
+}
+
+/// Whether the offers are still to be reviewed. While a generation is held back
+/// (`unread`, see [`State::carried_now`]) its offers have not been seen, so none
+/// on show does not mean none left. Pure.
+fn review_after(review: bool, undecided: bool, unread: bool) -> bool {
+    undecided || (review && unread)
 }
 
 /// The name the user goes by in `room`, for display, if this copy still knows it.
