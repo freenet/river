@@ -479,6 +479,33 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The viewed fixture room's owner takes the nickname `name`, as if learned
+    // from the network.
+    set_hook(
+        "renameViewedOwner",
+        Closure::<dyn FnMut(String, String) -> bool>::new(move |kind: String, name: String| {
+            use river_core::room_state::member::MemberId;
+            use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+            let Some(owner_sk) = crate::example_data::fixture_owner_sk(&kind) else {
+                return false;
+            };
+            let owner = MemberId::from(&owner_sk.verifying_key());
+            crate::public_room::edit_viewed_state(move |state| {
+                let version = state
+                    .member_info
+                    .canonical(owner)
+                    .map_or(1, |i| i.member_info.version + 1);
+                let records = &mut state.member_info.member_info;
+                records.retain(|i| i.member_info.member_id != owner);
+                records.push(AuthorizedMemberInfo::new_with_member_key(
+                    MemberInfo::new_public(owner, version, name),
+                    &owner_sk,
+                ));
+            })
+        })
+        .into_js_value(),
+    );
+
     // `count` messages "<text> NN" from the fixture room's owner arrive in the
     // viewed room's state, as if learned from the network.
     set_hook(

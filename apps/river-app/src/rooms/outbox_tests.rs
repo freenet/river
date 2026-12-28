@@ -1593,6 +1593,36 @@ fn contract_takes(room: &LiveRoom, delta: ChatRoomStateV1Delta) -> ChatRoomState
     state
 }
 
+/// A nickname change that failed is not sent again once another member took the name.
+#[test]
+fn a_nickname_taken_since_is_not_tried_again() {
+    let f = Fixture::new();
+    let room = public_room(&f);
+    let mut taken = room.clone();
+    let owner = MemberId::from(&f.owner.verifying_key());
+    let info = &mut taken.stored.room_state.member_info.member_info;
+    info.retain(|i| i.member_info.member_id != owner);
+    info.push(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo::new_public(owner, 9, "mia_two".into()),
+        &f.owner,
+    ));
+    let mut outbox = outbox();
+    assert!(outbox.command(&room, nick("Mia Two")));
+    outbox.entries[0].status = Status::Failed("the node said no".into());
+    let entry = outbox.entries[0].id;
+    assert!(outbox.command(&taken, Action::Retry { entry }));
+    assert!(next(&mut outbox, &taken, Instant::now()).is_none());
+    let own = outbox.view(&taken, &minutes).own_nickname.unwrap();
+    let why = own.failed.unwrap();
+    assert!(
+        why.contains(crate::chat::name_tags::NAME_TAKEN_REFUSAL),
+        "{why}"
+    );
+    // Its holder left: it goes out.
+    assert!(outbox.command(&room, Action::Retry { entry }));
+    assert!(next(&mut outbox, &room, Instant::now()).is_some());
+}
+
 fn shown_name(outbox: &Outbox, room: &LiveRoom) -> String {
     let view = outbox.view(room, &minutes);
     view.member(view.me).unwrap().nickname.clone()

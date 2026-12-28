@@ -47,7 +47,7 @@ test.describe("Member-ID tags on colliding names", () => {
     await expect(tag).toHaveClass(/text-text-muted/);
   });
 
-  test("typing another member's name shows the name-in-use notice; your own does not", async ({
+  test("another member's name is refused with the reason, and your own name is kept", async ({
     page,
   }) => {
     await page.goto("/");
@@ -66,13 +66,28 @@ test.describe("Member-ID tags on colliding names", () => {
     await self.locator("button").first().click();
     const input = page.locator("#member-info-nickname-input");
     await expect(input).toBeVisible();
-    const notice = page.getByTestId("nickname-taken-notice");
-    await input.fill(otherName.toUpperCase());
-    await expect(notice).toHaveText(
-      "Someone in this room already uses this name; others will see a short ID next to it.",
-    );
-    await expect(notice).toHaveClass(/text-text-muted/);
+    const error = page.getByTestId("nickname-taken-error");
+    const reason =
+      "Someone in this room already uses this name, or one that looks the same. Choose a different name.";
+    // Case, spaces and punctuation do not make it another name.
+    for (const taken of [otherName.toUpperCase(), otherName.split("").join(" "), `${otherName}.`]) {
+      await input.fill(taken);
+      await expect(error).toHaveText(reason);
+      await expect(input).toHaveAttribute("aria-invalid", "true");
+    }
+    // Saving it changes nothing, and the reason stays when the field goes back.
+    const taken = otherName.toUpperCase();
+    await input.fill(taken);
+    await input.press("Enter");
+    await expect(input).toHaveValue(ownName);
+    await expect(error).toHaveText(`\u201C${taken}\u201D was not saved. ${reason}`);
+    await expect(self.getByTestId("member-name")).toHaveText(ownName);
     await input.fill(ownName);
-    await expect(notice).toHaveCount(0);
+    await expect(error).toHaveCount(0);
+    // A free name still saves.
+    await input.fill(`${ownName} 2`);
+    await expect(error).toHaveCount(0);
+    await input.press("Enter");
+    await expect(self.getByTestId("member-name")).toHaveText(`${ownName} 2`);
   });
 });

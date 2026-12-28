@@ -223,6 +223,12 @@ pub enum Action {
         room: VerifyingKey,
         nickname: Option<String>,
     },
+    /// Go on with the join `id` as `nickname`: a member of the room uses the nickname it had
+    /// ([`super::work::WorkState::NameTaken`]). `room` is empty.
+    JoinAs {
+        id: u64,
+        nickname: String,
+    },
     /// Try a failed create or join again ([`super::work`]). `room` is empty.
     RetryWork {
         id: u64,
@@ -396,6 +402,11 @@ impl std::fmt::Debug for Action {
             Action::JoinByLink { room, .. } => f
                 .debug_struct("JoinByLink")
                 .field("room", room)
+                .field("nickname", &"<hidden>")
+                .finish(),
+            Action::JoinAs { id, .. } => f
+                .debug_struct("JoinAs")
+                .field("id", id)
                 .field("nickname", &"<hidden>")
                 .finish(),
             Action::RetryWork { id } => f.debug_struct("RetryWork").field("id", id).finish(),
@@ -735,6 +746,7 @@ impl Action {
             Action::CreateRoom { .. }
                 | Action::Join { .. }
                 | Action::JoinByLink { .. }
+                | Action::JoinAs { .. }
                 | Action::RetryWork { .. }
                 | Action::DismissWork { .. }
                 | Action::SetNotificationMode { .. }
@@ -3797,6 +3809,7 @@ impl Outbox {
             | Action::CreateRoom { .. }
             | Action::Join { .. }
             | Action::JoinByLink { .. }
+            | Action::JoinAs { .. }
             | Action::RetryWork { .. }
             | Action::DismissWork { .. }
             | Action::SetNotificationMode { .. }
@@ -3836,6 +3849,14 @@ impl Outbox {
         };
         if !entry.retryable() {
             return false;
+        }
+        // Another member took the name since it was typed.
+        if let Some(Intent::Record(edit)) = &entry.intent
+            && let Some(nickname) = &edit.nickname
+            && room.nickname_refused(nickname)
+        {
+            entry.status = Status::Failed(crate::chat::name_tags::NAME_TAKEN_REFUSAL.to_owned());
+            return true;
         }
         // Tried again: an owed take-back of its record is no longer owed, and one the node took
         // (shown as not kept) may be taken already, so a refusal of this try proves nothing.

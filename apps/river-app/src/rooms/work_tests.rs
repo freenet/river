@@ -573,6 +573,51 @@ fn get_answer(
     }));
 }
 
+/// A join whose nickname a member of the room uses stops before anything is stored or sent, and
+/// goes on under another one without the invitation being pasted again.
+#[test]
+fn a_join_under_a_taken_name_goes_on_under_another() {
+    let owner_sk = SigningKey::from_bytes(&[60; 32]);
+    let owner = owner_sk.verifying_key();
+    let plan = crate::rooms::create::new_room(owner_sk, "Open", "Olive", false).unwrap();
+    let (_, link) = invitation(&LiveRoom::new(stored(&plan.room)), "http://x/").unwrap();
+    let key = crate::rooms::create::contract_key(&owner);
+    let read = |w: &mut Work| {
+        let ClientRequest::ContractOp(ContractRequest::Get { .. }) = next(w) else {
+            panic!("a GET");
+        };
+        get_answer(w, key, &plan.room.room_state);
+    };
+    let mut w = Work::default();
+    w.join(&link, "olive", &|_| false);
+    read(&mut w);
+    let taken = |w: &Work, name: &str| matches!(state(w), WorkState::NameTaken { nickname, .. } if nickname == name);
+    assert!(taken(&w, "olive"));
+    assert!(
+        w.next_request(false, Instant::now()).is_none(),
+        "nothing sent"
+    );
+
+    let id = w.views()[0].id;
+    assert!(!w.join_as(id + 1, "Bea"), "no such join");
+    assert!(w.join_as(id, "O live"));
+    read(&mut w);
+    assert!(taken(&w, "O live"), "taken as well");
+    assert!(w.join_as(id, "Bea"));
+    assert!(!w.join_as(id, "Cat"), "it goes on already");
+    read(&mut w);
+    expect_read(&mut w, &room_storage_key(&owner));
+
+    // The invitation pasted again takes the place of a join stopped this way.
+    let mut w = Work::default();
+    w.join(&link, "olive", &|_| false);
+    read(&mut w);
+    w.join(&link, "Bea", &|_| false);
+    assert_eq!(w.views().len(), 1);
+    read(&mut w);
+    expect_read(&mut w, &room_storage_key(&owner));
+}
+
 /// The join event's time in an UPDATE.
 fn join_time(r: &ClientRequest<'_>) -> SystemTime {
     let ClientRequest::ContractOp(ContractRequest::Update { data, .. }) = r else {

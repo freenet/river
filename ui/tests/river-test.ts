@@ -97,6 +97,8 @@ type RiverTestHooks = {
   retargetPolicy(kind: "open" | "hard" | "full", bits: number, epoch: number): boolean;
   // The owner of that open room bans the key the join in progress uses (a provisional ban). False if none.
   banJoiner(kind: "open" | "hard" | "full"): boolean;
+  // The owner of that open room, shown in the viewer, takes the nickname `name`. False if none is viewed.
+  renameViewedOwner(kind: "open" | "hard" | "full", name: string): boolean;
   // The room prunes the current room's open-admission member (entry, messages, member_info). `forget` also forgets the proof held this session, as a reload does.
   pruneJoiner(forget: boolean): boolean;
   // While true the join's solver does no work, so cancel and ban tests do not race a lucky proof.

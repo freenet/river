@@ -94,17 +94,15 @@ pub const MIN_TAG_LEN: usize = 4;
 /// The longest tag: a whole member ID ([`member_id_text`]).
 pub const MAX_TAG_LEN: usize = 13;
 
-/// Shown under a nickname field when the name typed folds to one another
-/// current member of the room already uses. Information, never a block and
-/// never an accusation: one person with two identities (two devices, or two
-/// joins) legitimately uses one name twice.
-pub const NAME_TAKEN_WARNING: &str =
-    "Someone in this room already uses this name; others will see a short ID next to it.";
+/// Why a name another current member already uses ([`name_refused`]) cannot be
+/// chosen, when joining or renaming. A plain reason, never an accusation: one
+/// person may hold two identities, and still needs a name for each.
+pub const NAME_TAKEN_REFUSAL: &str = "Someone in this room already uses this name, or one \
+     that looks the same. Choose a different name.";
 
-/// Shown once an invitation join goes ahead under a name that folds to one
-/// another current member already uses. The invitation's nickname prompt
-/// cannot say it, because the room's members are unknown until the room is
-/// fetched. Informational, as [`NAME_TAKEN_WARNING`].
+/// Shown once a join has gone ahead under a name another current member uses
+/// all the same: two people can take one name at once, and the check that
+/// refuses it is only in this app ([`NAME_TAKEN_REFUSAL`]). Informational.
 pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your name; \
      others will see a short ID next to it. You can change your name in your \
      member info.";
@@ -307,6 +305,92 @@ pub fn name_taken_by_another<'a, K: Copy + Eq>(
         })
 }
 
+/// The form the room's moderator bot compares names in, `None` when nothing is
+/// left: lower case, a few Cyrillic look-alikes folded, and everything that is
+/// not a letter or a digit dropped, so `scott_d`, `Scott D.` and `scottd` are
+/// one name. The bot warns and then bans the later holder of a name, so a name
+/// it would match must never be offered as free.
+///
+/// A copy of `comparable` in freenet/river-moderator (`src/impersonation.rs`,
+/// with `normalize` in `src/name_guard.rs`); keep the two the same.
+pub fn moderator_fold(name: &str) -> Option<String> {
+    let folded: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            '\u{0430}' => 'a',
+            '\u{0435}' => 'e',
+            '\u{043E}' => 'o',
+            '\u{0440}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' => 'x',
+            '\u{0443}' => 'y',
+            '\u{0456}' => 'i',
+            '\u{0458}' => 'j',
+            c => c,
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    (!folded.is_empty()).then_some(folded)
+}
+
+/// Everything [`name_refused`] compares a name by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameFolds {
+    /// [`fold_name`]: how the name looks to a reader.
+    pub looks: [Option<String>; 2],
+    /// [`moderator_fold`]: what the moderator bot takes it for.
+    pub moderator: Option<String>,
+}
+
+impl NameFolds {
+    pub fn of(name: &str) -> Self {
+        NameFolds {
+            looks: fold_name(name),
+            moderator: moderator_fold(name),
+        }
+    }
+
+    fn moderator_match(&self, other: &NameFolds) -> bool {
+        self.moderator.is_some() && self.moderator == other.moderator
+    }
+
+    fn same_name(&self, other: &NameFolds) -> bool {
+        self.moderator_match(other) || folds_collide(&self.looks, &other.looks)
+    }
+
+    /// Whether a member now called `current` (`None`: not in the room, or no
+    /// name yet) would newly take `other`'s name by choosing this one. Someone
+    /// who shares `other`'s name already takes nothing by keeping it, but may
+    /// not go from a look-alike to a name the moderator bot matches.
+    fn takes(&self, current: Option<&NameFolds>, other: &NameFolds) -> bool {
+        if self.moderator_match(other) {
+            !current.is_some_and(|c| c.moderator_match(other))
+        } else {
+            self.same_name(other) && !current.is_some_and(|c| c.same_name(other))
+        }
+    }
+}
+
+/// Whether `me` (`None` before joining) may not choose `candidate`, because
+/// another current member uses that name: it looks the same to a reader, or the
+/// moderator bot would take it for the same. `me`'s own entry never counts, and
+/// a name `me` already shares with someone may be kept. `members` are the
+/// current members who chose a name.
+pub fn name_refused<'a, K: Copy + Eq>(
+    candidate: &NameFolds,
+    me: Option<K>,
+    members: impl Iterator<Item = (K, &'a NameFolds)> + Clone,
+) -> bool {
+    let current = members
+        .clone()
+        .find(|(id, _)| Some(*id) == me)
+        .map(|(_, folds)| folds);
+    members
+        .filter(|(id, _)| Some(*id) != me)
+        .any(|(_, other)| candidate.takes(current, other))
+}
+
 /// A member's full ID text: the RFC 4648 base32 of the little-endian bytes of
 /// the 64-bit id, unpadded. Its first eight characters are the "Member ID" the
 /// UI shows; the rest separate two members whose shown IDs are the same.
@@ -368,8 +452,33 @@ pub(crate) fn tag_members(members: &mut [Member]) {
     }
 }
 
-/// Whether `candidate`, typed by the member `me`, folds to a name another current member
-/// chose: the nickname fields' notice and the join notice. Counts the same current members the
+/// Whether the member `me` (`None` before joining) may not choose `candidate`, because another
+/// of the current members in `names` uses that name ([`name_refused`]).
+pub(crate) fn nickname_refused<'a>(
+    candidate: &str,
+    me: Option<i64>,
+    names: impl IntoIterator<Item = (i64, Option<&'a str>)>,
+) -> bool {
+    let folded: Vec<(i64, NameFolds)> = names
+        .into_iter()
+        .filter_map(|(id, name)| Some((id, NameFolds::of(name?))))
+        .collect();
+    name_refused(
+        &NameFolds::of(candidate),
+        me,
+        folded.iter().map(|(id, folds)| (*id, folds)),
+    )
+}
+
+/// Why the user can't rename themselves to `candidate` in `room`, if another current member
+/// uses that name.
+pub(crate) fn rename_refusal(candidate: &str, room: &Room) -> Option<String> {
+    let me = room.member(room.me).map(|m| m.full_id);
+    nickname_refused(candidate, me, room.names_in_use()).then(|| NAME_TAKEN_REFUSAL.to_owned())
+}
+
+/// Whether `candidate`, the name the member `me` joined with, folds to a name another current
+/// member chose: the join notice. Counts the same current members the
 /// tags do ([`Room::names_in_use`]: the members who chose a name and the newcomers who have
 /// not written yet), so the notice and the tags never disagree about who is here.
 pub(crate) fn name_taken(candidate: &str, me: Option<i64>, room: &Room) -> bool {
@@ -779,10 +888,6 @@ mod tests {
                     ("(_,Some(t))=>t.shown_name(),", 1),
                     ("label(owner.shown_name(),", 1),
                     ("label(i.shown_name(),", 1),
-                    (
-                        "super::name_tags::name_taken(typed,Some(m.full_id),room)",
-                        1,
-                    ),
                 ],
             ),
             (
@@ -892,13 +997,14 @@ mod tests {
             // editor (`chat.nickname`); 586 the ban confirmation, which names the member by
             // their ID as well; 783 the dialog title, with its `member-info-id-tag` beside it;
             // the "Shown as" line's reason, picked by the bare name (`tag_reason`).
-            ("member_modal.rs", 12),
+            ("member_modal.rs", 11),
             // 78-79 the bare name the mention is written with, which carries no tag (a mention
             // is a wire value); the popup shows the tag as the candidate's description.
             ("mention.rs", 2),
             // The nickname editor and the create and join form (925-932, 1883-2201, 2242-2650),
-            // and 1400 the reply wire measure, which measures what is sent (the bare name).
-            ("mod.rs", 21),
+            // the same form asking for another nickname for a join (`rejoin`), and 1400 the reply
+            // wire measure, which measures what is sent (the bare name).
+            ("mod.rs", 24),
             // 141 `Member::shown_name` itself, 504 the "Unknown" stand-in of
             // `Room::shown_name`, 518 `Room::names_in_use`.
             ("model.rs", 3),
@@ -918,7 +1024,7 @@ mod tests {
             // 313-424 the create and join form's nickname field; 1468 a hash; 1500 the member
             // row's name, with `member-id-tag-` beside it, and the same name picking that tag's
             // tooltip; 1510 the unnamed check.
-            ("view.rs", 10),
+            ("view.rs", 12),
         ];
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chat");
         let mut found: Vec<(String, usize)> = Vec::new();

@@ -314,6 +314,13 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                 "Create room",
                 |s| s.chat.submit_create(),
             ),
+            DialogKind::Join if chat.form.rejoin.is_some() => (
+                "join-room",
+                "Choose another nickname",
+                super::name_tags::NAME_TAKEN_REFUSAL,
+                "Join room",
+                |s| s.chat.submit_join(),
+            ),
             DialogKind::Join => (
                 "join-room",
                 "Join a room",
@@ -398,6 +405,17 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     );
                 }
             }
+        }
+        // The room and the invitation are known: only the nickname is asked for again.
+        DialogKind::Join if chat.form.rejoin.is_some() => {
+            body = body.child(field(
+                "join-nickname",
+                "Your nickname",
+                "Your nickname in this room",
+                &chat.form.nickname,
+                false,
+                |s| &mut s.chat.form.nickname,
+            ));
         }
         DialogKind::Join => {
             body = body.child(join_code_field(chat, k));
@@ -917,7 +935,7 @@ fn work_row(w: &WorkView, p: &Palette, k: &Kit) -> El {
                         .key(format!("work-dismiss-{id}")),
                 );
         }
-        WorkState::Failed { why, retry } => {
+        WorkState::Failed { why, .. } | WorkState::NameTaken { why, .. } => {
             r = r.child(
                 text(why.clone())
                     .font(st::SMALL)
@@ -927,7 +945,16 @@ fn work_row(w: &WorkView, p: &Palette, k: &Kit) -> El {
                     .key("work-why"),
             );
             let mut choices = row().gap(8.0);
-            if *retry {
+            if matches!(w.state, WorkState::NameTaken { .. }) {
+                choices = choices.child(
+                    Button::new("Choose another nickname")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |s: &mut RiverApp| s.chat.ask_join_name(id))
+                        .build(k)
+                        .key(format!("work-rename-{id}")),
+                );
+            }
+            if matches!(w.state, WorkState::Failed { retry: true, .. }) {
                 choices = choices.child(
                     Button::new("Try again")
                         .variant(ButtonVariant::Ghost)

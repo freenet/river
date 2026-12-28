@@ -92,6 +92,8 @@ pub enum JoinFailure {
     /// The user's rooms failed to load, so it is not known whether they are
     /// already in this room: a join could mint a second identity in it.
     RoomsNotLoaded,
+    /// Another member uses the name chosen.
+    NameTaken,
     /// The browser could not hash.
     Internal(String),
 }
@@ -121,6 +123,9 @@ impl JoinFailure {
                 Try again."
                 .to_string(),
             Self::TooLong(_) => "The message is longer than the room allows.".to_string(),
+            Self::NameTaken => "Someone in this room already uses that name, or one that looks \
+                the same. Send your message again to choose a different name."
+                .to_string(),
             // The detail is logged where the failure is made; it is a Debug
             // string, not something to show a visitor.
             Self::Internal(_) => "Something went wrong while joining. Try again.".to_string(),
@@ -1682,6 +1687,28 @@ fn nickname_for(owner_vk: &VerifyingKey, signing_key: &SigningKey, readmit: bool
     crate::nickname::generate_default_nickname(&signing_key.verifying_key())
 }
 
+/// Whether a visitor may not join `state` as `nickname`, because another
+/// member uses that name. The prompt refuses such a name already; this catches
+/// one taken while the proof was being solved, before the record is signed. A
+/// member being re-admitted chose no new name, so is never stopped by it.
+fn name_taken(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    member_vk: &VerifyingKey,
+    nickname: &str,
+    readmit: bool,
+) -> bool {
+    !readmit
+        && crate::util::name_collision::join_refusal(
+            state,
+            owner_vk,
+            &Default::default(),
+            nickname,
+            MemberId::from(member_vk),
+        )
+        .is_some()
+}
+
 /// Post the entry with the in-flight messages, and make the room the
 /// visitor's own.
 async fn submit(generation: u64, owner_vk: VerifyingKey) {
@@ -1693,6 +1720,15 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
     };
     let solved_bits = policy_bits(&state);
     let nickname = nickname_for(&owner_vk, &signing_key, readmit);
+    if name_taken(
+        &state,
+        &owner_vk,
+        &signing_key.verifying_key(),
+        &nickname,
+        readmit,
+    ) {
+        return fail(generation, JoinFailure::NameTaken);
+    }
     let submission = match build_submission_many(
         &state,
         &owner_vk,
@@ -1969,6 +2005,27 @@ mod tests {
                 return (owner_vk, entry_for_nonce(&owner_vk, sk, nonce));
             }
         }
+    }
+
+    /// A visitor whose name was taken while the proof was solved is stopped
+    /// before their record is signed; a member being re-admitted is not.
+    #[test]
+    fn a_visitor_may_not_join_under_a_name_in_use() {
+        let mut state = room(PrivacyMode::Public, Some(policy(4, 2)));
+        let owner = owner();
+        let owner_vk = owner.verifying_key();
+        state
+            .member_info
+            .member_info
+            .push(AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(MemberId::from(&owner_vk), 1, "scottd".into()),
+                &owner,
+            ));
+        let me = SigningKey::from_bytes(&[21; 32]).verifying_key();
+        assert!(name_taken(&state, &owner_vk, &me, "Scott D", false));
+        assert!(!name_taken(&state, &owner_vk, &me, "Scott D", true));
+        assert!(!name_taken(&state, &owner_vk, &me, "Scott E", false));
+        assert!(!JoinFailure::NameTaken.retryable());
     }
 
     #[test]

@@ -150,17 +150,15 @@ pub const MIN_TAG_LEN: usize = 4;
 /// The longest tag: a whole member ID ([`member_id_text`]).
 pub const MAX_TAG_LEN: usize = 13;
 
-/// Shown under a nickname field when the name typed folds to one another
-/// current member of the room already uses. Information, never a block and
-/// never an accusation: one person with two identities (two devices, or two
-/// joins) legitimately uses one name twice.
-pub const NAME_TAKEN_WARNING: &str =
-    "Someone in this room already uses this name; others will see a short ID next to it.";
+/// Why a name another current member already uses ([`name_refused`]) cannot be
+/// chosen, when joining or renaming. A plain reason, never an accusation: one
+/// person may hold two identities, and still needs a name for each.
+pub const NAME_TAKEN_REFUSAL: &str = "Someone in this room already uses this name, or one \
+     that looks the same. Choose a different name.";
 
-/// Shown once an invitation join goes ahead under a name that folds to one
-/// another current member already uses. The invitation's nickname prompt
-/// cannot say it, because the room's members are unknown until the room is
-/// fetched. Informational, as [`NAME_TAKEN_WARNING`].
+/// Shown once a join has gone ahead under a name another current member uses
+/// all the same: two people can take one name at once, and the check that
+/// refuses it is only in this app ([`NAME_TAKEN_REFUSAL`]). Informational.
 pub const NAME_TAKEN_ON_JOIN: &str = "Someone in this room already uses your name; \
      others will see a short ID next to it. You can change your name in your \
      member info.";
@@ -363,6 +361,92 @@ pub fn name_taken_by_another<'a, K: Copy + Eq>(
         })
 }
 
+/// The form the room's moderator bot compares names in, `None` when nothing is
+/// left: lower case, a few Cyrillic look-alikes folded, and everything that is
+/// not a letter or a digit dropped, so `scott_d`, `Scott D.` and `scottd` are
+/// one name. The bot warns and then bans the later holder of a name, so a name
+/// it would match must never be offered as free.
+///
+/// A copy of `comparable` in freenet/river-moderator (`src/impersonation.rs`,
+/// with `normalize` in `src/name_guard.rs`); keep the two the same.
+pub fn moderator_fold(name: &str) -> Option<String> {
+    let folded: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            '\u{0430}' => 'a',
+            '\u{0435}' => 'e',
+            '\u{043E}' => 'o',
+            '\u{0440}' => 'p',
+            '\u{0441}' => 'c',
+            '\u{0445}' => 'x',
+            '\u{0443}' => 'y',
+            '\u{0456}' => 'i',
+            '\u{0458}' => 'j',
+            c => c,
+        })
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    (!folded.is_empty()).then_some(folded)
+}
+
+/// Everything [`name_refused`] compares a name by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameFolds {
+    /// [`fold_name`]: how the name looks to a reader.
+    pub looks: [Option<String>; 2],
+    /// [`moderator_fold`]: what the moderator bot takes it for.
+    pub moderator: Option<String>,
+}
+
+impl NameFolds {
+    pub fn of(name: &str) -> Self {
+        NameFolds {
+            looks: fold_name(name),
+            moderator: moderator_fold(name),
+        }
+    }
+
+    fn moderator_match(&self, other: &NameFolds) -> bool {
+        self.moderator.is_some() && self.moderator == other.moderator
+    }
+
+    fn same_name(&self, other: &NameFolds) -> bool {
+        self.moderator_match(other) || folds_collide(&self.looks, &other.looks)
+    }
+
+    /// Whether a member now called `current` (`None`: not in the room, or no
+    /// name yet) would newly take `other`'s name by choosing this one. Someone
+    /// who shares `other`'s name already takes nothing by keeping it, but may
+    /// not go from a look-alike to a name the moderator bot matches.
+    fn takes(&self, current: Option<&NameFolds>, other: &NameFolds) -> bool {
+        if self.moderator_match(other) {
+            !current.is_some_and(|c| c.moderator_match(other))
+        } else {
+            self.same_name(other) && !current.is_some_and(|c| c.same_name(other))
+        }
+    }
+}
+
+/// Whether `me` (`None` before joining) may not choose `candidate`, because
+/// another current member uses that name: it looks the same to a reader, or the
+/// moderator bot would take it for the same. `me`'s own entry never counts, and
+/// a name `me` already shares with someone may be kept. `members` are the
+/// current members who chose a name.
+pub fn name_refused<'a, K: Copy + Eq>(
+    candidate: &NameFolds,
+    me: Option<K>,
+    members: impl Iterator<Item = (K, &'a NameFolds)> + Clone,
+) -> bool {
+    let current = members
+        .clone()
+        .find(|(id, _)| Some(*id) == me)
+        .map(|(_, folds)| folds);
+    members
+        .filter(|(id, _)| Some(*id) != me)
+        .any(|(_, other)| candidate.takes(current, other))
+}
+
 /// A member's full ID text: the RFC 4648 base32 of the little-endian bytes of
 /// the 64-bit id, unpadded. Its first eight characters are the "Member ID" the
 /// UI shows; the rest separate two members whose shown IDs are the same.
@@ -423,7 +507,7 @@ impl<'a> CanonicalRecords<'a> {
 }
 
 /// The name `record`'s member chose, as this viewer renders it, with its
-/// [`fold_name`], or `None` when they are shown under a placeholder: no
+/// [`NameFolds`], or `None` when they are shown under a placeholder: no
 /// `member_info` record (`Unknown`), a nickname this viewer cannot decrypt
 /// (`[Encrypted: …]`), or one that sanitises to nothing (`Unnamed`). Decided
 /// from the state, never by matching the placeholder's text, so a member who
@@ -431,7 +515,7 @@ impl<'a> CanonicalRecords<'a> {
 fn chosen_name(
     record: Option<&AuthorizedMemberInfo>,
     secrets: &HashMap<u32, [u8; 32]>,
-) -> Option<(String, [Option<String>; 2])> {
+) -> Option<(String, NameFolds)> {
     let sealed = &record?.member_info.preferred_nickname;
     let raw = crate::util::ecies::unseal_bytes_with_secrets(sealed, secrets).ok()?;
     let raw = String::from_utf8_lossy(&raw);
@@ -442,8 +526,8 @@ fn chosen_name(
     if name == crate::util::display_name::UNNAMED && fold_name(&raw)[0].is_none() {
         return None;
     }
-    let folds = fold_name(&name);
-    folds[0].is_some().then_some((name, folds))
+    let folds = NameFolds::of(&name);
+    folds.looks[0].is_some().then_some((name, folds))
 }
 
 /// One current member as [`RoomNames`] holds them.
@@ -451,7 +535,7 @@ fn chosen_name(
 struct NamedMember {
     id: MemberId,
     /// The name they chose and its folds; `None` under a placeholder.
-    name: Option<(String, [Option<String>; 2])>,
+    name: Option<(String, NameFolds)>,
 }
 
 /// A room's current members, the names they chose and their [`NameTags`],
@@ -491,7 +575,7 @@ impl RoomNames {
     }
 
     /// Whether `candidate`, typed by `me` (`None` before joining), folds to a
-    /// name another current member uses: the name-in-use notice. The
+    /// name another current member uses: the notice after a join. The
     /// candidate is folded once and compared with the folds kept here.
     pub(crate) fn taken_by_another(&self, candidate: &str, me: Option<MemberId>) -> bool {
         let mine = fold_name(candidate);
@@ -500,8 +584,20 @@ impl RoomNames {
                 Some(m.id) != me
                     && m.name
                         .as_ref()
-                        .is_some_and(|(_, folds)| folds_collide(&mine, folds))
+                        .is_some_and(|(_, folds)| folds_collide(&mine, &folds.looks))
             })
+    }
+
+    /// [`name_refused`] for `candidate`, chosen by `me` (`None` before
+    /// joining).
+    fn refused(&self, candidate: &str, me: Option<MemberId>) -> bool {
+        name_refused(
+            &NameFolds::of(candidate),
+            me,
+            self.members
+                .iter()
+                .filter_map(|m| m.name.as_ref().map(|(_, folds)| (m.id, folds))),
+        )
     }
 
     fn build(
@@ -522,7 +618,7 @@ impl RoomNames {
                 Some((
                     m.id,
                     looks_tagged(name),
-                    [folds[0].as_ref(), folds[1].as_ref()],
+                    [folds.looks[0].as_ref(), folds.looks[1].as_ref()],
                 ))
             }),
             |id: MemberId| member_id_text(id.0 .0),
@@ -669,17 +765,28 @@ pub(crate) fn render_again_after_busy_read() {
 /// How long [`render_again_after_busy_read`] waits before the next render.
 const BUSY_READ_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The notice under a nickname field, if any: shown while the typed name folds
-/// to one another current member uses, and never for the member's own name.
-/// `me` is `None` before joining.
-pub(crate) fn nickname_notice(
+/// Why `typed` cannot be chosen by `me` (`None` before joining), if another
+/// current member uses that name ([`name_refused`]). Never for the member's own
+/// name.
+pub(crate) fn nickname_refusal(
     names: &RoomNames,
     typed: &str,
     me: Option<MemberId>,
 ) -> Option<&'static str> {
-    names
-        .taken_by_another(typed, me)
-        .then_some(NAME_TAKEN_WARNING)
+    names.refused(typed, me).then_some(NAME_TAKEN_REFUSAL)
+}
+
+/// [`nickname_refusal`] for a join as `member_id` into the room `state`, before
+/// anything is signed. A member the room already holds may join again under the
+/// name it holds them by.
+pub(crate) fn join_refusal(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    secrets: &HashMap<u32, [u8; 32]>,
+    name: &str,
+    member_id: MemberId,
+) -> Option<&'static str> {
+    nickname_refusal(&room_names(state, owner_vk, secrets), name, Some(member_id))
 }
 
 #[cfg(test)]
@@ -690,6 +797,57 @@ mod tests {
         NameTags::new(names.iter().copied(), |id: u32| {
             member_id_text(i64::from(id) * 0x0101_0101_0101)
         })
+    }
+
+    /// The moderator bot's own rule (`comparable` in freenet/river-moderator):
+    /// case, spaces, punctuation and its few Cyrillic look-alikes do not make
+    /// a different name; a number does.
+    #[test]
+    fn the_moderator_fold_is_the_bots() {
+        let fold = |s: &str| moderator_fold(s).unwrap_or_default();
+        for same in [
+            "ivanfoster",
+            "Ivan  Foster",
+            "Ivan-Foster!",
+            "IVAN\u{200B}FOSTER",
+            "\u{0456}v\u{0430}n f\u{043E}ster",
+        ] {
+            assert_eq!(fold(same), "ivanfoster", "{same}");
+        }
+        assert_eq!(fold("Ravon2"), "ravon2");
+        assert_eq!(fold("\u{674E}\u{96F7}"), "\u{674E}\u{96F7}");
+        assert_eq!(moderator_fold("\u{1F642} -"), None);
+    }
+
+    /// What may be chosen, for someone called `current` in a room with one
+    /// other member.
+    #[test]
+    fn a_name_is_refused_only_when_newly_taken() {
+        let refused = |candidate: &str, current: Option<&str>, other: &str| {
+            let folds: Vec<(u32, NameFolds)> = current
+                .map(|c| (1, NameFolds::of(c)))
+                .into_iter()
+                .chain([(2, NameFolds::of(other))])
+                .collect();
+            name_refused(
+                &NameFolds::of(candidate),
+                Some(1),
+                folds.iter().map(|(id, f)| (*id, f)),
+            )
+        };
+        assert!(refused("Bob", None, "bob"));
+        assert!(refused("Bob", Some("Carl"), "bob"));
+        assert!(refused("B0b", Some("Carl"), "Bob"), "looks the same");
+        assert!(refused("B.o.b", Some("Carl"), "Bob"), "the bot's match");
+        assert!(!refused("Bob 2", Some("Carl"), "Bob"));
+        assert!(!refused("BOB", Some("Bob"), "bob"), "shared already");
+        assert!(!refused("bob", Some("Bob"), "Carl"), "your own");
+        // A look-alike the bot does not match may not become one it does.
+        assert!(refused("ian", Some("lan"), "Ian"));
+        assert!(
+            !refused("\u{1F642}", None, "\u{1F642}"),
+            "nothing to compare"
+        );
     }
 
     #[test]
@@ -1246,43 +1404,83 @@ mod tests {
             }
         }
 
-        /// The nickname field's notice: shown for a name another member uses,
-        /// never for the member's own, never for a placeholder.
+        /// Joining under a name in use is refused, by how it looks and by the
+        /// moderator bot's rule; a free name, a name whose holder left and the
+        /// name the room holds the joiner by are not.
         #[test]
-        fn the_nickname_notice_ignores_your_own_name_and_placeholders() {
+        fn a_join_under_a_name_in_use_is_refused() {
+            let (mut state, owner) = state();
+            name(&mut state, 5, "scottd");
+            let none = HashMap::new();
+            let refused = |state: &ChatRoomStateV1, name: &str, me: u8| {
+                join_refusal(state, &owner, &none, name, id(me)).is_some()
+            };
+            for taken in ["scottd", "ScottD", " Scott D ", "scott_d", "Scott-D."] {
+                assert!(refused(&state, taken, 20), "{taken}");
+                assert!(!refused(&state, taken, 5), "{taken}: the holder, again");
+            }
+            assert!(refused(&state, "RAVON", 20), "the owner's");
+            assert!(!refused(&state, "scottd2", 20));
+            assert!(!refused(&state, "Zed", 20));
+            assert!(!refused(&state, "ravon", 2), "already shared: may be kept");
+            assert!(refused(&state, "scottd", 2), "not a name they share");
+
+            state.members.members.retain(|m| m.member.id() != id(5));
+            assert!(!refused(&state, "scottd", 20), "its holder left");
+        }
+
+        /// A private room's names count once its secret is held.
+        #[test]
+        fn a_join_reads_sealed_names_with_the_secrets_held() {
+            let (mut state, owner) = state();
+            let mut sealed = MemberInfo::new_public(id(5), 1, String::new());
+            sealed.preferred_nickname = river_core::ecies::seal_bytes(b"scottd", &SECRET, 1);
+            state
+                .member_info
+                .member_info
+                .push(AuthorizedMemberInfo::new_with_member_key(sealed, &key(5)));
+            let held = HashMap::from([(1, SECRET)]);
+            assert!(join_refusal(&state, &owner, &held, "ScottD", id(20)).is_some());
+            assert!(join_refusal(&state, &owner, &HashMap::new(), "ScottD", id(20)).is_none());
+        }
+
+        /// The nickname field's refusal: for a name another member uses, never
+        /// for the member's own, never for a placeholder.
+        #[test]
+        fn the_nickname_refusal_ignores_your_own_name_and_placeholders() {
             let (state, owner) = state();
             let names = room_names(&state, &owner, &HashMap::new());
             assert_eq!(
-                nickname_notice(&names, "\u{0410}lice", Some(id(2))),
-                Some(NAME_TAKEN_WARNING),
+                nickname_refusal(&names, "\u{0410}lice", Some(id(2))),
+                Some(NAME_TAKEN_REFUSAL),
                 "a look-alike (Cyrillic A) of another member's name"
             );
             assert_eq!(
-                nickname_notice(&names, "Alice", Some(id(7))),
+                nickname_refusal(&names, "Alice", Some(id(7))),
                 None,
                 "your own name"
             );
             assert_eq!(
-                nickname_notice(&names, "Alice", None),
-                Some(NAME_TAKEN_WARNING),
+                nickname_refusal(&names, "Alice", None),
+                Some(NAME_TAKEN_REFUSAL),
                 "before joining, every member counts"
             );
-            assert_eq!(nickname_notice(&names, "Unknown", Some(id(4))), None);
-            assert_eq!(nickname_notice(&names, "   ", Some(id(4))), None, "empty");
-            assert_eq!(nickname_notice(&names, "Zed", Some(id(4))), None);
+            assert_eq!(nickname_refusal(&names, "Unknown", Some(id(4))), None);
+            assert_eq!(nickname_refusal(&names, "   ", Some(id(4))), None, "empty");
+            assert_eq!(nickname_refusal(&names, "Zed", Some(id(4))), None);
             // A name that ends like a tag is only tagged: it is not taken by,
             // and does not take, the name it starts with.
             assert_eq!(
-                nickname_notice(&names, "Ravon \u{00B7} Q7AB", Some(id(11))),
+                nickname_refusal(&names, "Ravon \u{00B7} Q7AB", Some(id(11))),
                 None
             );
             assert_eq!(
-                nickname_notice(&names, "Ravon \u{00B7} Q7AB", Some(id(4))),
-                Some(NAME_TAKEN_WARNING)
+                nickname_refusal(&names, "Ravon \u{00B7} Q7AB", Some(id(4))),
+                Some(NAME_TAKEN_REFUSAL)
             );
             assert_eq!(
-                nickname_notice(&names, "Ravon", Some(id(11))),
-                Some(NAME_TAKEN_WARNING),
+                nickname_refusal(&names, "Ravon", Some(id(11))),
+                Some(NAME_TAKEN_REFUSAL),
                 "others use Ravon"
             );
         }
@@ -1543,10 +1741,11 @@ mod tests {
             (
                 "members/member_info_modal/nickname_field.rs",
                 &[
-                    ("\"data-testid\":\"nickname-taken-notice\"", 1),
+                    ("\"data-testid\":\"nickname-taken-error\"", 1),
                     ("\"data-testid\":\"member-info-id-tag\"", 1),
                     ("tag_reason(&initial_nickname_for_revert)", 1),
-                    ("nickname_notice(&names,typed,Some(member_id))", 1),
+                    ("nickname_refusal(&names,typed,Some(member_id))", 1),
+                    ("nickname_refusal(&names,&new_value,Some(member_id),)", 1),
                 ],
             ),
             (
@@ -1579,14 +1778,18 @@ mod tests {
                 &[
                     ("member_id_tag(\"viewed-room-author-id-tag\"", 1),
                     ("member_id_tag(\"viewed-room-member-id-tag\"", 1),
-                    ("\"data-testid\":\"viewed-room-nickname-taken-notice\"", 1),
+                    ("\"data-testid\":\"viewed-room-nickname-taken-error\"", 1),
                     ("taken:names_in_use(&owner_vk)", 1),
-                    ("nickname_notice(names,&nickname.read(),*me)", 1),
+                    ("nickname_refusal(names,&nickname.read(),*me)", 1),
                 ],
             ),
             (
                 "get_response.rs",
-                &[("crate::util::name_collision::join_notice(", 1), ("show_toast(notice,None)", 1)],
+                &[
+                    ("crate::util::name_collision::join_refusal(", 1),
+                    ("crate::util::name_collision::join_notice(", 1),
+                    ("show_toast(notice,None)", 1),
+                ],
             ),
         ];
         let sources = sources();

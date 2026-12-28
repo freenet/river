@@ -391,11 +391,28 @@ pub async fn handle_get_response(
             // The room's `max_nickname_size` is a client rule, checked here
             // before the invitee's member_info is signed: over it, the join
             // stops and the invitation dialog returns to the nickname prompt
-            // with the reason (freenet/river#703).
+            // with the reason (freenet/river#703). A name another current
+            // member uses is refused the same way. The prompt could not say
+            // it: the members are unknown until this GET.
             if let Some(reason) = river_core::room_state::member_info::nickname_refusal(
                 preferred_nickname.len(),
                 &retrieved_state.configuration.configuration,
-            ) {
+            )
+            .or_else(|| {
+                crate::util::name_collision::join_refusal(
+                    &retrieved_state,
+                    &owner_vk,
+                    &river_core::pq_secrets::held_secrets(
+                        &self_sk,
+                        &owner_vk,
+                        &retrieved_state.secrets,
+                        &invitation_secrets,
+                    ),
+                    &preferred_nickname,
+                    member_id,
+                )
+                .map(str::to_owned)
+            }) {
                 warn!(
                     "Invitation not completed for room {:?}: {reason}",
                     MemberId::from(owner_vk)
@@ -480,10 +497,9 @@ pub async fn handle_get_response(
                 }
             };
 
-            // The invitation's nickname prompt cannot see the room's members
-            // (the room is unknown until this GET), so the name-in-use
-            // notice for an invitation join is given here, once the join is
-            // going ahead: a toast, never a block (freenet/river#1213).
+            // A name another member uses was refused above, unless the room
+            // already holds this member under it. Then the join goes ahead
+            // and says so in a toast (freenet/river#1213).
             if let Some(notice) = crate::util::name_collision::join_notice(
                 &retrieved_state,
                 &owner_vk,

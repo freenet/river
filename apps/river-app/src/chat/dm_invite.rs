@@ -142,16 +142,21 @@ impl Chat {
             .iter()
             .filter(|w| w.room.as_deref() == Some(target))
             .collect();
-        if joins
-            .iter()
-            .any(|w| !matches!(w.state, WorkState::Failed { .. }))
-        {
+        if joins.iter().any(|w| {
+            !matches!(
+                w.state,
+                WorkState::Failed { .. } | WorkState::NameTaken { .. }
+            )
+        }) {
             return CardState::Accepting;
         }
         if let Some(w) = joins.last() {
             return match &w.state {
                 // A join that failed with nothing to try again is over: Accept starts a new one.
-                WorkState::Failed { why, retry: false } => CardState::Refused(why.clone()),
+                // So is one whose nickname is taken: Accept makes a nickname that is free.
+                WorkState::Failed { why, retry: false } | WorkState::NameTaken { why, .. } => {
+                    CardState::Refused(why.clone())
+                }
                 WorkState::Failed { why, .. } => CardState::Failed(why.clone()),
                 _ => CardState::Accepting,
             };

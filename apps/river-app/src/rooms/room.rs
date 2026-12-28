@@ -1039,6 +1039,22 @@ impl LiveRoom {
         )
     }
 
+    /// Whether the user may not choose `candidate` as their nickname here, because another
+    /// current member uses that name.
+    pub(super) fn nickname_refused(&self, candidate: &str) -> bool {
+        let owner = RiverMemberId::from(&self.stored.owner_vk);
+        let me = self
+            .stored
+            .self_verifying_key()
+            .map(|vk| RiverMemberId::from(&vk));
+        let names = self.current_names(owner, me, &self.newcomers());
+        crate::chat::name_tags::nickname_refused(
+            candidate,
+            me.map(|id| id.0.0),
+            names.iter().map(|(id, n)| (*id, n.as_deref())),
+        )
+    }
+
     /// The current members, each with the name they chose (`None` under a placeholder): the
     /// owner, the member list and the newcomers, in a fixed order. What the tags and the
     /// nickname notice are both worked out from.

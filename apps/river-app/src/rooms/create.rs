@@ -385,13 +385,24 @@ impl JoinPlan {
 pub struct JoinRefusal {
     pub why: String,
     pub retry: bool,
+    /// Another current member uses the nickname: the join can go on under another one.
+    pub name_taken: bool,
 }
 
 impl JoinRefusal {
+    fn name_taken() -> Self {
+        JoinRefusal {
+            why: crate::chat::name_tags::NAME_TAKEN_REFUSAL.into(),
+            retry: true,
+            name_taken: true,
+        }
+    }
+
     pub(crate) fn final_(why: impl Into<String>) -> Self {
         JoinRefusal {
             why: why.into(),
             retry: false,
+            name_taken: false,
         }
     }
 
@@ -399,6 +410,7 @@ impl JoinRefusal {
         JoinRefusal {
             why: why.into(),
             retry: true,
+            name_taken: false,
         }
     }
 }
@@ -555,6 +567,70 @@ pub fn fit_nickname(nickname: &str, config: &Configuration) -> Option<String> {
     (FALLBACK_NICKNAME.len() <= limit).then(|| FALLBACK_NICKNAME.to_owned())
 }
 
+/// [`fit_nickname`] for a nickname made for the user, with a number added when a member of the
+/// room uses it (`taken`): the user did not choose it, so is not asked to choose another.
+pub fn free_nickname(
+    nickname: &str,
+    config: &Configuration,
+    taken: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let fitted = fit_nickname(nickname, config)?;
+    if !taken(&fitted) {
+        return Some(fitted);
+    }
+    let numbered = (2..100).find_map(|n| {
+        let number = format!(" {n}");
+        let shorter = Configuration {
+            max_nickname_size: config
+                .max_nickname_size
+                .min(river_core::room_state::member_info::NICKNAME_CEILING)
+                .checked_sub(number.len())?,
+            ..Default::default()
+        };
+        let name = fit_nickname(&fitted, &shorter)? + &number;
+        (!taken(&name)).then_some(name)
+    });
+    // Every number taken: the join says the name is.
+    Some(numbered.unwrap_or(fitted))
+}
+
+/// The room `state`, as the member holding `sk` reads it before joining: whose names are in use
+/// there ([`LiveRoom::nickname_refused`]).
+pub(super) fn read_before_join(
+    owner_vk: VerifyingKey,
+    sk: &SigningKey,
+    state: &ChatRoomStateV1,
+    contract_key: ContractKey,
+    invitation_secrets: BTreeMap<u32, [u8; 32]>,
+) -> LiveRoom {
+    LiveRoom::new(super::work::stored(&NewRoom {
+        owner_vk,
+        room_state: state.clone(),
+        self_vk: Some(sk.verifying_key()),
+        self_sk: Some(sk.clone()),
+        contract_key,
+        last_read_message_id: None,
+        self_authorized_member: None,
+        invite_chain: Vec::new(),
+        self_member_info: None,
+        self_nickname: None,
+        invitation_secrets,
+    }))
+}
+
+/// The invitation's secrets the room has reached (the web UI drops later ones).
+pub(super) fn reached_secrets(
+    invitation: &Invitation,
+    state: &ChatRoomStateV1,
+) -> BTreeMap<u32, [u8; 32]> {
+    invitation
+        .room_secrets
+        .iter()
+        .filter(|(v, _)| *v <= state.secrets.current_version)
+        .copied()
+        .collect()
+}
+
 /// The nickname used when a generated one does not fit at all.
 const FALLBACK_NICKNAME: &str = "Member";
 
@@ -612,13 +688,7 @@ pub fn join(
     }
     let sk = &invitation.invitee_signing_key;
     let me = MemberId::from(&sk.verifying_key());
-    // The invitation's secrets the room has reached (the web UI drops later ones).
-    let invitation_secrets: BTreeMap<u32, [u8; 32]> = invitation
-        .room_secrets
-        .iter()
-        .filter(|(v, _)| *v <= state.secrets.current_version)
-        .copied()
-        .collect();
+    let invitation_secrets = reached_secrets(invitation, state);
     let present: std::collections::HashSet<MemberId> = state
         .members
         .members
@@ -630,6 +700,19 @@ pub fn join(
     // A second join event or a new version-0 nickname record would only repeat or replace what
     // the room has.
     let already = me == owner_id || present.contains(&me);
+    // Before anything is signed. Someone already in the room keeps the name they have there.
+    if !already
+        && read_before_join(
+            owner_vk,
+            sk,
+            state,
+            contract_key,
+            invitation_secrets.clone(),
+        )
+        .nickname_refused(nickname)
+    {
+        return Err(JoinRefusal::name_taken());
+    }
     let sealed = if already {
         None
     } else if config.privacy_mode == PrivacyMode::Private {
@@ -854,6 +937,11 @@ pub fn link_join(
                 "Something went wrong while joining. Try again.",
             ));
         }
+    }
+    if read_before_join(owner_vk, &sk, state, contract_key, BTreeMap::new())
+        .nickname_refused(nickname)
+    {
+        return Err(JoinRefusal::name_taken());
     }
     // The web UI's record: the next version for this id (1 for a new key), public, with the
     // published post-quantum key.

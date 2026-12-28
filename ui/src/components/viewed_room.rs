@@ -1001,11 +1001,12 @@ const NICKNAME_CANCEL_ID: &str = "viewed-room-nickname-cancel-button";
 const NICKNAME_FIELD_ID: &str = "viewed-room-nickname-field";
 
 /// The room's current members and their names, and the reader's own member
-/// id, for the join prompt's name-in-use notice (freenet/river#1213). Read
+/// id, for the join prompt to refuse a name in use. Read
 /// from the reader's own copy of the room for a member being re-admitted, or
 /// from the viewed room's public state for a visitor; also from the public
 /// state when the reader's copy holds no members yet. `None` when neither can
-/// be read for this render, which drops the notice and asks for another render.
+/// be read for this render, which asks for another render; the join checks the
+/// name again before it signs anything.
 fn names_in_use(
     owner_vk: &VerifyingKey,
 ) -> Option<(
@@ -1065,8 +1066,7 @@ fn NicknamePrompt(
     default: String,
     on_done: EventHandler<NameAnswer>,
     /// The room's current members and the reader's own member id
-    /// (`names_in_use`): a name that folds to another member's gets an
-    /// informational notice, never a block (freenet/river#1213).
+    /// (`names_in_use`): a name another member uses is refused here.
     #[props(default)]
     taken: Option<(
         std::rc::Rc<crate::util::name_collision::RoomNames>,
@@ -1084,10 +1084,11 @@ fn NicknamePrompt(
     let on_cancel_nick = use_callback(move |_| on_done.call(NameAnswer::Cancel));
     let has_emoji = contains_hidden_chars(&nickname.read());
     let too_long = nickname.read().len() > river_core::room_state::member_info::NICKNAME_CEILING;
-    let disabled = invitation_accept_disabled(&nickname.read(), None);
-    let notice = taken.as_ref().and_then(|(names, me)| {
-        crate::util::name_collision::nickname_notice(names, &nickname.read(), *me)
+    let taken = taken.as_ref().and_then(|(names, me)| {
+        crate::util::name_collision::nickname_refusal(names, &nickname.read(), *me)
     });
+    let disabled = taken.is_some() || invitation_accept_disabled(&nickname.read(), None);
+    let invalid = has_emoji || taken.is_some();
     rsx! {
         div {
             // The layer scrolls and the dialog centres with `m-auto`, which
@@ -1168,12 +1169,12 @@ fn NicknamePrompt(
                         input {
                             id: NICKNAME_FIELD_ID,
                             "data-testid": "viewed-room-nickname-input",
-                            class: if has_emoji {
+                            class: if invalid {
                                 "w-full px-3 py-2 bg-surface border border-danger rounded-lg text-text placeholder-text-muted focus:outline-none focus:ring-2 focus:ring-danger focus:border-transparent"
                             } else {
                                 "w-full px-3 py-2 bg-surface border border-border rounded-xl text-text placeholder-text-muted focus:outline-none focus:border-text-muted"
                             },
-                            "aria-invalid": if has_emoji { "true" } else { "false" },
+                            "aria-invalid": if invalid { "true" } else { "false" },
                             r#type: "text",
                             value: "{nickname}",
                             onmounted: move |cx| {
@@ -1194,12 +1195,12 @@ fn NicknamePrompt(
                                 "That display name is too long."
                             }
                         }
-                        if let Some(notice) = notice {
+                        if let Some(taken) = taken {
                             p {
-                                "data-testid": "viewed-room-nickname-taken-notice",
-                                class: "mt-1 text-xs text-text-muted",
-                                role: "status",
-                                "{notice}"
+                                "data-testid": "viewed-room-nickname-taken-error",
+                                class: "mt-1 text-xs text-danger",
+                                role: "alert",
+                                "{taken}"
                             }
                         }
                         p { class: "mt-2 text-xs text-text-muted",
@@ -1383,6 +1384,13 @@ pub(crate) fn JoinComposer(
     };
     let can_send = !draft.read().trim().is_empty() && phase != JoinPhase::Submitting;
 
+    // The name chosen was taken by someone else while the proof ran: the next
+    // Send asks for a name again.
+    let ask_again = matches!(
+        phase,
+        JoinPhase::Failed(public_join::JoinFailure::NameTaken)
+    );
+
     // Sends the draft now.
     let mut do_send = move || {
         let text = draft.peek().clone();
@@ -1402,7 +1410,7 @@ pub(crate) fn JoinComposer(
         if draft.peek().trim().is_empty() {
             return;
         }
-        if !readmit && !*nick_asked.peek() {
+        if !readmit && (ask_again || !*nick_asked.peek()) {
             // A failed or cancelled start leaves no key; make one so the
             // prompt can be prefilled.
             if public_join::default_nickname().is_none() {

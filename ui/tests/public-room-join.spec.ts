@@ -151,6 +151,49 @@ test("a proof that finishes while the name prompt is open does not post under th
   expect(panics).toEqual([]);
 });
 
+test("the name prompt refuses a name a member already uses", async ({ page }) => {
+  const panics = panicsOf(page);
+  await openRoom(page, "open");
+  expect(await callRiverTest(page, "renameViewedOwner", "open", "scottd")).toBe(true);
+  await page.getByTestId("viewed-room-composer").fill("Hello from Scott");
+  await page.getByTestId("viewed-room-send").click();
+  const input = page.getByTestId("viewed-room-nickname-input");
+  const cont = page.getByTestId("viewed-room-nickname-continue");
+  const error = page.getByTestId("viewed-room-nickname-taken-error");
+  for (const taken of ["scottd", "ScottD", "Scott D", "scott_d"]) {
+    await input.fill(taken);
+    await expect(error).toBeVisible();
+    await expect(cont).toBeDisabled();
+  }
+  await input.press("Enter");
+  await expect(page.getByTestId("viewed-room-nickname-modal")).toBeVisible();
+  await input.fill("Scott E");
+  await expect(error).toHaveCount(0);
+  await cont.click();
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  expect(await callRiverTest(page, "currentRoomSelfNickname")).toBe("Scott E");
+  expect(panics).toEqual([]);
+});
+
+test("a name taken while the proof runs is refused, and the next Send asks for another", async ({ page }) => {
+  const panics = panicsOf(page);
+  await openRoom(page, "open");
+  await callRiverTest(page, "holdSolver", true);
+  const composer = page.getByTestId("viewed-room-composer");
+  await composer.fill("Just too late");
+  await sendFirst(page, "ScottD");
+  expect(await callRiverTest(page, "renameViewedOwner", "open", "scottd")).toBe(true);
+  await callRiverTest(page, "holdSolver", false);
+  await expect(page.getByTestId("viewed-room-join-error")).toContainText("already uses that name", { timeout: 30_000 });
+  await expect(composer).toHaveValue("Just too late");
+  expect(await callRiverTest(page, "roomMessageCount", "Just too late")).toBe(0);
+  await sendFirst(page, "Scott E");
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  expect(await callRiverTest(page, "roomMessageCount", "Just too late")).toBe(1);
+  expect(await callRiverTest(page, "currentRoomSelfNickname")).toBe("Scott E");
+  expect(panics).toEqual([]);
+});
+
 test("Continue without typing posts under the suggested name", async ({ page }) => {
   const panics = panicsOf(page);
   await openRoom(page, "open");
