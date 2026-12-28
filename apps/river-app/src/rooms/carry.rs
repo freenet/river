@@ -173,7 +173,8 @@ fn hex32(s: &str) -> Result<[u8; 32], String> {
 }
 
 /// The oldest generation read at every start: V42 (2026-12-03). Everything before it is ARCHIVED
-/// (the web UI's `archived_recovery::OLDEST_STARTUP_GENERATION`).
+/// (the web UI's `archived_recovery::OLDEST_STARTUP_GENERATION`). Moving it past a store hides that
+/// store's [`ARCHIVE_PENDING_KEY`] from a user who has rooms.
 const OLDEST_STARTUP_GENERATION: &str =
     "d39166581bb0a449ab02f4f0206de646df67c14c4f24aded4ec637d9aff016f7";
 
@@ -188,7 +189,7 @@ const KNOWN_DEAD: [&str; 4] = [
 ];
 
 /// Marks in the current store (presence is the whole message) that the archived generations are
-/// being carried, stored before the first room of theirs, so a quit half way is picked up again
+/// being carried, stored before any room of that walk, so a quit half way is picked up again
 /// although the store is no longer empty; and that they were read to the end. A new chat delegate
 /// starts without them, so the walk looks for them in the earlier stores ([`Carry::read_marks`]).
 pub const ARCHIVE_PENDING_KEY: &[u8] = b"__river_app_archived_walk__:pending";
@@ -533,8 +534,8 @@ pub struct Carry {
     pub carried: usize,
     /// Tombstones written.
     pub tombstones: usize,
-    /// Whether the room list was empty when the walk began.
-    pub list_was_empty: bool,
+    /// Whether the room list was empty when the walk began, and no room was written since.
+    list_was_empty: bool,
     /// When the walk sent its first request ([`super::work::WALK_BUDGET`]).
     pub began: Option<std::time::Instant>,
     /// Where the archived generations begin in `preds`, and whether the walk goes there.
@@ -557,8 +558,8 @@ pub struct Carry {
     mark_pending: bool,
     mark_done: bool,
     marking: bool,
-    /// An earlier store's marks were found: the archived generations were read to the end, or a
-    /// walk of them was cut short, which this one goes on with.
+    /// What an earlier store's marks said ([`Self::read_marks`]): the archived generations were read
+    /// to the end, or a walk of them was cut short, which this one goes on with.
     read_before: bool,
     resumed: bool,
 }
@@ -707,7 +708,10 @@ impl Carry {
                 }
                 Archive::Read => true,
             };
-            if !self.in_archive {
+            if self.in_archive {
+                // Try again goes back in, whatever was written by then.
+                self.archive = Archive::Read;
+            } else {
                 self.at = self.preds.len();
             }
         }
@@ -730,7 +734,9 @@ impl Carry {
 
     /// The current store has no mark: a chat delegate that is new since a walk of the archived
     /// generations was cut short does not hold its mark, the earlier store does. The newest store
-    /// that holds a mark decides.
+    /// that holds a mark decides whether there is a walk to go on with. A done mark there only says
+    /// there is none: a user with no rooms anywhere is still looked for once in each new store, as
+    /// the web UI does (`ARCHIVED_RECORD_KEY`), since "not installed" is no proof.
     fn read_marks(&mut self) {
         if self.archive != Archive::IfNoRooms || self.read_before {
             return;
@@ -825,6 +831,8 @@ impl Carry {
 
     /// Go on to the room keys of the predecessor being read, or to the next one.
     fn read_rooms(&mut self) {
+        // Not before: until here its index can still prove short, and lack the done mark.
+        self.read_marks();
         let rooms = self.wanted(&self.listed.clone());
         if rooms.is_empty() {
             self.next_pred();
@@ -898,7 +906,6 @@ impl Carry {
                     ));
                 }
                 self.indexed = value.is_some();
-                self.read_marks();
                 self.phase = Phase::Meta;
             }
             Phase::Meta => {
@@ -1115,7 +1122,8 @@ impl Carry {
             self.unranking = true;
             return Some(Write::RemoveRank(room, delegate));
         }
-        // Before any room from an archived generation; and once nothing is left to write.
+        // Before any room when the archived generations were read or a walk of them is resumed;
+        // and once nothing is left to write.
         if self.writing.is_none() {
             let last = self.writes.is_empty();
             let mark = if self.mark_pending {
@@ -1236,6 +1244,7 @@ impl Carry {
         let Some(found) = self.found.remove(&key) else {
             return;
         };
+        self.list_was_empty &= !room;
         match (found.item, self.write_step) {
             (Item::Room(..), WriteStep::Slot) if stored => {
                 self.carried += 1;

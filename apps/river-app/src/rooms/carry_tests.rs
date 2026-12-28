@@ -1321,7 +1321,8 @@ fn a_resumed_walk_that_stops_early_keeps_the_mark() {
         (42, marked(&[], &[])),
         (41, marked(&[2], &[])),
     ]);
-    let mut carry = archived_carry(&[43, 42, 41], 2, vec![], Archive::IfNoRooms);
+    // The current store holds a room, so only the mark can send the walk into V41.
+    let mut carry = archived_carry(&[43, 42, 41], 2, vec![key(3)], Archive::IfNoRooms);
     walk_reads(&mut carry, &stores, &[(42, Fault::Unreadable)]);
     let writes = all_writes(&mut carry);
     assert_eq!(carry.carried, 1);
@@ -1332,6 +1333,57 @@ fn a_resumed_walk_that_stops_early_keeps_the_mark() {
     let writes = all_writes(&mut carry);
     assert_eq!(carry.carried, 2);
     assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
+}
+
+/// An index that proves short after it was listed says nothing about the marks: the done mark may
+/// be what it lacks.
+#[test]
+fn a_short_index_s_pending_mark_is_not_carried_over() {
+    let mut short = marked(&[1], &[ARCHIVE_PENDING_KEY]);
+    short.insert(b"rooms_data".to_vec(), blob(&[1], &[]));
+    let stores = Stores::from([(42, short), (41, marked(&[2], &[]))]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    assert!(carry.stopped.is_some());
+    assert!(!carry.writes_left());
+}
+
+/// A done mark in an earlier store does not keep a user with no rooms anywhere from being looked
+/// for once in a new store.
+#[test]
+fn no_rooms_anywhere_is_looked_into_again_in_a_new_store() {
+    let stores = Stores::from([
+        (42, marked(&[], &[ARCHIVE_DONE_KEY])),
+        (41, marked(&[2], &[])),
+    ]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    all_writes(&mut carry);
+    assert_eq!(carry.carried, 1);
+}
+
+/// Try again reads the archived generations if the walk was in them, although it wrote a room of
+/// theirs; and not if it only wrote a newer one's, which leaves the store with a room.
+#[test]
+fn try_again_goes_into_the_archive_only_if_the_walk_was_there() {
+    let stores = Stores::from([
+        (43, marked(&[1], &[])),
+        (42, marked(&[], &[])),
+        (41, marked(&[2], &[])),
+        (40, marked(&[3], &[])),
+    ]);
+    let carried = |ns: &[u8], from, unreadable| {
+        let mut carry = archived_carry(ns, from, vec![], Archive::IfNoRooms);
+        walk_reads(&mut carry, &stores, &[(unreadable, Fault::Unreadable)]);
+        all_writes(&mut carry);
+        assert_eq!(carry.carried, 1);
+        carry.restart();
+        walk_reads(&mut carry, &stores, &[]);
+        all_writes(&mut carry);
+        carry.carried
+    };
+    assert_eq!(carried(&[42, 41, 40], 1, 40), 2);
+    assert_eq!(carried(&[43, 42, 41], 2, 42), 1);
 }
 
 #[test]
