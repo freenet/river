@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Tests for the two publish guards added after the 2026-08-04 web-container
-# fork (freenet/river#634):
+# Tests for the publish guards. The first two were added after the 2026-08-04
+# web-container fork (freenet/river#634):
 #
 #   1. the version counter is FORWARD-ONLY -- no publish path rolls it back;
 #   2. the post-publish read-back classifies what the network answered, and
@@ -418,6 +418,88 @@ if grep -v '^[[:space:]]*#' <<<"$sign_block" |
 else
     fail "a refused archive stops sign-webapp" "the guard call does not end in '|| exit 1'"
 fi
+
+# ---------------------------------------------------------------------------
+# publish-pointer-records.sh: which runs count as CI for the commit.
+#
+# GitHub lists Dependabot's own update jobs beside the commit's CI. They fail
+# whenever Dependabot cannot resolve an update, which says nothing about the
+# commit, and on 2026-12-28 two of them blocked a pointer publish on a commit
+# whose CI was green. The real script runs here against a throwaway origin and
+# a stubbed `gh`; the stubbed node has no peers, so it always stops there.
+# ---------------------------------------------------------------------------
+
+ptr="$sandbox/pointer"
+mkdir -p "$ptr/bin" "$ptr/repo/scripts"
+for tool in fdev b3sum xxd pointer-record pointer-codehash; do
+    printf '#!/bin/sh\nexit 0\n' >"$ptr/bin/$tool"
+done
+cat >"$ptr/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+# Like the real one: newest 20 unless --limit says otherwise, and only the
+# fields named by --json.
+limit=20 fields="" prev=""
+for arg in "$@"; do
+    case "$prev" in --limit | -L) limit="$arg" ;; --json) fields="$arg" ;; esac
+    prev="$arg"
+done
+jq -c --argjson n "$limit" --arg f "$fields" \
+    '.[:$n] | map(with_entries(select(.key as $k | $f | split(",") | index($k))))' <<<"$STUB_RUNS"
+STUB
+chmod +x "$ptr/bin/"*
+cp "$repo_root/scripts/publish-pointer-records.sh" "$repo_root/scripts/pointer-toml-lib.sh" "$ptr/repo/scripts/"
+cp "$repo_root/pointer-records.toml" "$ptr/repo/"
+(
+    cd "$ptr/repo" && git init -q -b main . && git add . &&
+        git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+            commit -q --no-verify -m t &&
+        git init -q --bare "$ptr/origin.git" && git remote add origin "$ptr/origin.git" &&
+        git push -q origin main
+) || fail "the pointer publish sandbox was built"
+
+# run_json <workflowName> <event> <status> <conclusion>
+# The name differs from the workflow name, as it does for a real Dependabot job.
+run_json() {
+    printf '{"name":"%s","workflowName":"%s","event":"%s","status":"%s","conclusion":"%s"}' \
+        "title of $1" "$1" "$2" "$3" "$4"
+}
+
+# ci_check <description> <text the output must contain> <run>...
+ci_check() {
+    local what="$1" want="$2" out
+    shift 2
+    out="$(cd "$ptr/repo" && STUB_RUNS="[$(IFS=,; echo "$*")]" PATH="$ptr/bin:$PATH" \
+        timeout 60 scripts/publish-pointer-records.sh --node-port 7599 --dry-run 2>&1)"
+    if grep -qF "$want" <<<"$out"; then
+        ok "$what"
+    else
+        fail "$what" "expected: $want" "got: $(tail -n 1 <<<"$out")"
+    fi
+}
+
+green="$(run_json Build push completed success)"
+bot_failed="$(run_json 'Dependabot Updates' dynamic completed failure)"
+ci_check "green CI passes the pointer publish's CI check" "CI green on" "$green"
+ci_check "a failed Dependabot update job does not block a pointer publish" "CI green on" \
+    "$green" "$bot_failed"
+ci_check "failed CI still blocks a pointer publish" "are not green" \
+    "$(run_json Build push completed failure)" "$bot_failed"
+ci_check "running CI still blocks a pointer publish" "are not green" \
+    "$green" "$(run_json 'Native apps' push in_progress '')"
+ci_check "Dependabot update jobs alone do not count as CI" "NO CI runs exist" \
+    "$(run_json 'Dependabot Updates' dynamic completed success)"
+ci_check "only GitHub's own Dependabot jobs are left out" "are not green" \
+    "$green" "$(run_json 'Dependabot Updates' push completed failure)"
+ci_check "other runs GitHub starts itself still count" "are not green" \
+    "$green" "$(run_json CodeQL dynamic completed failure)"
+skipped="$(run_json 'Claude Code' issue_comment completed skipped)"
+mapfile -t many < <(for _ in {1..25}; do echo "$skipped"; done)
+ci_check "a failed Build behind 25 newer runs is still seen" "are not green" \
+    "${many[@]}" "$(run_json Build push completed failure)"
+ci_check "skipped runs without a Build are not green CI" "no successful Build run" "${many[@]}"
+mapfile -t many < <(for _ in {1..1000}; do echo "$skipped"; done)
+ci_check "a run list that may be cut short is refused" "could not read every CI run" \
+    "$green" "${many[@]}"
 
 printf '\n%d checks, %d failures\n' "$checks" "$failures"
 [[ "$failures" -eq 0 ]]

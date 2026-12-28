@@ -120,8 +120,20 @@ ORIGIN_SHA="$(git rev-parse origin/main)"
 say "HEAD == origin/main == $HEAD_SHA"
 
 command -v gh >/dev/null 2>&1 || die "gh not found — cannot verify CI on $HEAD_SHA"
-RUNS="$(gh run list --repo freenet/river --commit "$HEAD_SHA" --json conclusion,status,name 2>/dev/null || echo "")"
+# `gh run list` returns the newest 20 runs unless told otherwise, and skipped
+# Claude Code runs alone have pushed `Build` past that on main. A list that
+# fills the limit may be cut short, so it is refused rather than trusted.
+RUN_LIMIT=1000
+RUNS="$(gh run list --repo freenet/river --commit "$HEAD_SHA" --limit "$RUN_LIMIT" --json conclusion,status,name,workflowName,event 2>/dev/null || echo "")"
 [ -n "$RUNS" ] || die "could not read CI status for $HEAD_SHA. Refusing to publish on an unknown signal."
+[ "$(printf '%s' "$RUNS" | jq 'length')" -lt "$RUN_LIMIT" ] \
+    || die "could not read every CI run for $HEAD_SHA. Refusing to publish on an unknown signal."
+
+# GitHub attaches Dependabot's own update jobs to main's newest commit. They try
+# to open dependency PRs and fail when an update cannot be resolved, so they are
+# not CI for this commit, passing or failing. Every other run counts.
+RUNS="$(printf '%s' "$RUNS" | jq '[.[] | select((.event == "dynamic" and .workflowName == "Dependabot Updates") | not)]')" \
+    || die "could not parse CI status for $HEAD_SHA. Refusing to publish on an unknown signal."
 
 # COUNT THE RUNS, not only the bad ones. An empty list yields zero failures,
 # so a `length == 0` test on its own reports "green" for a commit CI never ran
@@ -134,12 +146,17 @@ what you think it is. Refusing to publish."
 
 # Non-SUCCESS conclusions include failure, cancelled and timed_out; a
 # still-running check is also not a green signal.
-BAD="$(printf '%s' "$RUNS" | jq '[.[] | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')"
+NOT_GREEN='.[] | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))'
+BAD="$(printf '%s' "$RUNS" | jq "[$NOT_GREEN] | length")"
 if [ "$BAD" != "0" ]; then
-    gh run list --repo freenet/river --commit "$HEAD_SHA" --limit 20 | sed 's/^/    /'
+    printf '%s' "$RUNS" | jq -r "$NOT_GREEN"' | "    \(.workflowName): \(.status) \(.conclusion) (\(.name))"'
     die "$BAD of $TOTAL CI check(s) on $HEAD_SHA are not green. Never publish on red or pending CI."
 fi
-say "CI green on $HEAD_SHA ($TOTAL run(s), all successful)"
+# Skipped runs pass the test above, and every issue or PR comment adds one, so
+# ask for the run that proves CI happened: a successful `Build` of this push.
+BUILT="$(printf '%s' "$RUNS" | jq '[.[] | select(.workflowName == "Build" and .event == "push" and .conclusion == "success")] | length')"
+[ "${BUILT:-0}" -gt 0 ] || die "no successful Build run for $HEAD_SHA. Refusing to publish."
+say "CI green on $HEAD_SHA ($TOTAL run(s), none failed or pending)"
 
 # ------------------------------------------------------------------ THE NODE
 echo ""
