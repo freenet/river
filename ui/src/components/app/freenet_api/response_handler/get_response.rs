@@ -232,11 +232,11 @@ pub async fn handle_get_response(
                 );
 
                 // Refresh-only: merge the retrieved network state into the
-                // existing RoomData and repopulate secrets, exactly as the
-                // existing-room refresh path does. Do NOT touch `self_sk`,
-                // membership, or self-credentials. Deferred (like every other
-                // ROOMS mutation in this handler) to avoid a borrow conflict
-                // with the synchronous signal reads above.
+                // existing RoomData, exactly as the existing-room refresh
+                // path does. Do NOT touch `self_sk`, membership, or
+                // self-credentials. Deferred (like every other ROOMS mutation
+                // in this handler) to avoid a borrow conflict with the
+                // synchronous signal reads above.
                 crate::util::defer(move || {
                     let purges_healed = ROOMS.with_mut(|rooms| {
                         let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
@@ -693,7 +693,7 @@ pub async fn handle_get_response(
                     // publish, so this is treated as "already a member" — it
                     // SKIPS the membership block below and nothing else. Do not
                     // early-return here: real work follows this block
-                    // (`rebuild_private_actions_state` and the rest of the
+                    // (`rebuild_actions_state` and the rest of the
                     // accept path) that has nothing to do with the identity.
                     // Unreachable in practice on this path, which assigns
                     // `self_sk` a few lines above.

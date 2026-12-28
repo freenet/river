@@ -1018,6 +1018,13 @@ impl RoomData {
         }
     }
 
+    /// Replace the state with its `ChatRoomStateV1::normalized` form. That
+    /// cleanup rebuilds only the public actions.
+    pub fn store_normalized(&mut self, normalized: ChatRoomStateV1) {
+        self.room_state = normalized;
+        self.rebuild_private_actions_state();
+    }
+
     /// Bring everything derived from `room_state` up to date after a fetched
     /// state was merged into it or replaced it. True when a DM purge this
     /// device signed had to be signed again, so the room needs a sync.
@@ -7643,6 +7650,58 @@ mod tests {
         }
     }
 
+    use crate::components::app::freenet_api::room_synchronizer::RoomSynchronizer;
+
+    /// Put `room` in `ROOMS`, run `step` as the app would, and return the room.
+    fn after_step(room: RoomData, step: impl AsyncFnOnce(&mut RoomSynchronizer)) -> RoomData {
+        use crate::components::app::ROOMS;
+        use dioxus::prelude::*;
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let owner_vk = room.owner_vk;
+            ROOMS.with_mut(|rooms| rooms.map.insert(owner_vk, room));
+            futures::executor::block_on(step(&mut RoomSynchronizer::new()));
+            let room = ROOMS.read().map[&owner_vk].clone();
+            room
+        })
+    }
+
+    /// A reload, through the real GET handler: for a room this device holds,
+    /// and for an imported one that is still a placeholder.
+    #[test]
+    fn actions_show_after_the_get_handler_refreshes_a_room() {
+        use crate::components::app::freenet_api::response_handler::get_response::handle_get_response;
+        for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
+            for imported in [false, true] {
+                let (mut room, kept, deleted) = room_with_actions(privacy.clone());
+                room.rebuild_actions_state();
+                let state = to_cbor_vec(&room.room_state);
+                let key = crate::util::owner_vk_to_contract_key(&room.owner_vk);
+                if imported {
+                    room.room_state = ChatRoomStateV1::default();
+                }
+                let room = after_step(room, async |sync| {
+                    handle_get_response(sync, key, vec![], state).await.unwrap()
+                });
+                assert_actions_show(&room, &kept, &deleted);
+            }
+        }
+    }
+
+    /// Before it sends a room, the sync stores the state as cleanup leaves it.
+    #[test]
+    fn private_actions_survive_the_cleanup_before_a_sync() {
+        let (mut room, kept, deleted) = room_with_actions(PrivacyMode::Private);
+        room.rebuild_actions_state();
+        let normalized = room.room_state.normalized(&room.parameters()).unwrap();
+        assert!(
+            !normalized.recent_messages.is_edited(&kept),
+            "premise: cleanup drops the private actions"
+        );
+        room.store_normalized(normalized);
+        assert_actions_show(&room, &kept, &deleted);
+    }
+
     /// Fix 1 (#228 PR 2 v2): UI-side `rotate_secret` derives the new
     /// secret deterministically via `key_derivation::derive_room_secret`,
     /// so two replicas (UI + delegate, or two devices) produce the
@@ -8929,13 +8988,13 @@ mod tests {
     /// Source-grep pin test: every state-ingestion path in the
     /// synchronizer AND response-handler must call
     /// `repopulate_secrets_from_state`, itself or through
-    /// `after_fetched_state`, which also restores the edits, reactions and
-    /// deletions. The helper is the load-bearing
-    /// fix for #251 — if a future refactor drops the call from any
-    /// path, the regression returns silently (the unit tests above only
+    /// `after_fetched_state`. `repopulate_secrets_from_state` is the
+    /// load-bearing fix for #251 — if a future refactor drops the call from
+    /// any path, the regression returns silently (the unit tests above only
     /// verify the helper's contract, not that its call sites still
-    /// exist). See the bug-prevention-patterns guidance on source-grep
-    /// pins in `~/code/freenet/.claude/rules/bug-prevention-patterns.md`.
+    /// exist). The other entries pin the calls that restore the edits,
+    /// reactions and deletions. See the bug-prevention-patterns guidance on
+    /// source-grep pins in `~/code/freenet/.claude/rules/bug-prevention-patterns.md`.
     ///
     /// The match is a literal substring (e.g. `"repopulate_secrets_from_state("`)
     /// rather than a regex, so a comment elsewhere in the file that
@@ -8962,6 +9021,12 @@ mod tests {
                 "repopulate_secrets_from_state(",
                 1, // handle_load_rooms_response
                 include_str!("components/app/freenet_api/response_handler.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/room_synchronizer.rs",
+                "store_normalized(",
+                1, // process_rooms
+                include_str!("components/app/freenet_api/room_synchronizer.rs"),
             ),
             (
                 "ui/src/components/app/freenet_api/delegate_migration.rs",

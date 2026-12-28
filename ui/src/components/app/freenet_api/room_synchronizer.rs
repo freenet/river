@@ -1378,7 +1378,7 @@ impl RoomSynchronizer {
             if to_cbor_vec(&normalized) != to_cbor_vec(&state) {
                 ROOMS.with_mut(|rooms| {
                     if let Some(rd) = rooms.map.get_mut(&room_vk) {
-                        rd.room_state = normalized.clone();
+                        rd.store_normalized(normalized.clone());
                     }
                 });
             }
