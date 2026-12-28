@@ -17,19 +17,29 @@ if [ -z "$WASM_FILES" ]; then
     exit 0
 fi
 
-# Migration entries in `legacy_delegates.toml` only cover the
-# chat-delegate WASM (the file format that breaks user data without
-# migration). Room contract WASM uses permissionless on-the-fly
-# migration via `OptionalUpgradeV1` / `regenerate_contract_key()` and
-# does NOT need an entry in `legacy_delegates.toml`. So split the
-# check:
-#   - chat_delegate.wasm staged -> require legacy_delegates.toml staged
-#   - only room_contract.wasm staged -> allow without migration entry
+# Each WASM has its own registry of old hashes:
+#   - chat_delegate.wasm -> legacy_delegates.toml. Required here: without the
+#     entry users lose their room data.
+#   - room_contract.wasm -> common/legacy_room_contracts.toml. Only a reminder
+#     here, since an earlier commit on the branch may have added the row. CI's
+#     check-room-contract-migration fails a PR without it.
 DELEGATE_STAGED=$(echo "$WASM_FILES" | grep "chat_delegate.wasm" || true)
-ROOM_ONLY=$(echo "$WASM_FILES" | grep -v "chat_delegate.wasm" || true)
+ROOM_STAGED=$(echo "$WASM_FILES" | grep "room_contract.wasm" || true)
+ROOM_ROW_STAGED=$(git diff --cached --name-only -- common/legacy_room_contracts.toml 2>/dev/null || true)
 
-if [ -z "$DELEGATE_STAGED" ] && [ -n "$ROOM_ONLY" ]; then
-    echo "⚠️  room_contract.wasm staged without chat_delegate change — allowing commit (permissionless room-contract migration)."
+if [ -n "$ROOM_STAGED" ] && [ -z "$ROOM_ROW_STAGED" ]; then
+    echo "⚠️  room_contract.wasm is staged, but common/legacy_room_contracts.toml is not."
+    echo "   CI fails the PR unless that file lists the old WASM's hash. If no earlier"
+    echo "   commit on this branch added it:"
+    echo "     1. Restore the old WASMs (the next step hashes the file on disk):"
+    echo "        git restore --staged --worktree ui/public/contracts/ cli/contracts/"
+    echo "     2. cargo make add-room-contract-migration"
+    echo "     3. cargo make sync-wasm"
+    echo "   See .claude/rules/delegate-migration.md."
+fi
+
+if [ -z "$DELEGATE_STAGED" ]; then
+    echo "⚠️  WASM files staged without a chat_delegate change - allowing commit."
     exit 0
 fi
 
@@ -54,9 +64,11 @@ echo "updating legacy_delegates.toml will break delegate key continuity"
 echo "and cause users to lose room data."
 echo ""
 echo "If this is intentional:"
-echo "  1. cargo make add-migration"
-echo "  2. cargo make sync-wasm"
-echo "  3. Stage legacy_delegates.toml alongside the WASMs"
+echo "  1. Restore the old WASMs (the next step hashes the file on disk):"
+echo "     git restore --staged --worktree ui/public/contracts/ cli/contracts/"
+echo "  2. cargo make add-migration"
+echo "  3. cargo make sync-wasm"
+echo "  4. Stage legacy_delegates.toml alongside the WASMs"
 echo ""
 echo "If this is accidental (e.g., cargo make build rebuilt WASMs):"
 echo "  git restore --staged ui/public/contracts/ cli/contracts/"

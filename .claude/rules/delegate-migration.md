@@ -22,14 +22,18 @@ migration entry, **users lose all room data**.
 
 ## Quick Reference
 
-1. `cargo make add-migration` — computes old delegate key and appends to `legacy_delegates.toml`
+1. Record the old key of each WASM that will change:
+   - `cargo make add-migration`: computes old delegate key and appends to `legacy_delegates.toml`
+   - `cargo make add-room-contract-migration`: appends the old room-contract code hash to `common/legacy_room_contracts.toml`
 2. `cargo make sync-wasm` — builds new WASMs and copies to all committed locations
-3. `cargo make check-migration` — validates the migration entry exists
-4. `cargo test -p river-core --test migration_test` — validates TOML entries are well-formed
+3. `cargo make check-migration` and `cargo make check-room-contract-migration` validate that the migration entries exist
+4. `cargo test -p river-core --test migration_test --test room_contract_migration_test` validates that TOML entries are well-formed
+
+The full sequence, with the pinned test values and pointer records, is under "Upgrade Workflow" below.
 
 **Key rules:**
-- Run `add-migration` BEFORE your changes alter the WASM (stash changes first if needed)
-- **Single source of truth**: `legacy_delegates.toml` — never manually edit byte arrays
+- Run `add-migration` and `add-room-contract-migration` BEFORE your changes alter the WASM (stash changes first if needed)
+- **Single source of truth**: `legacy_delegates.toml` and `common/legacy_room_contracts.toml`; never manually edit byte arrays
 - **Both steps use BLAKE3**: `code_hash = BLAKE3(wasm)`, `delegate_key = BLAKE3(code_hash)` — NOT SHA256
 - **Publish both UI and riverctl** when the ROOM-CONTRACT WASM changes: the
   UI with `cargo make publish-river`, riverctl by pushing its
@@ -122,6 +126,8 @@ cargo make sync-wasm
 #     you skip it.
 cargo make sign-pointer-records
 
+# 2c. Update the values the tests pin (table in river-publish.md, Step 3c).
+
 # 3. Run migration tests
 cargo test -p river-core --test migration_test
 cargo test -p river-core --test room_contract_migration_test
@@ -132,6 +138,7 @@ cargo check -p river-ui --target wasm32-unknown-unknown --features no-sync
 
 # 5. Commit everything
 git add legacy_delegates.toml common/legacy_room_contracts.toml \
+    common/src/migration.rs ui/src/components/app/chat_delegate.rs \
     pointer-records.toml ui/public/contracts/ cli/contracts/
 git commit -m "fix: update WASMs with delegate migration entry"
 

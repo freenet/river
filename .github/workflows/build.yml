@@ -360,6 +360,9 @@ jobs:
       # (freenet/river#614).
       run: ./scripts/tests/verify-release-test.sh
 
+    - name: Test the pre-commit WASM hook
+      run: ./scripts/tests/pre-commit-hook-test.sh
+
     - name: Test release-notes previous-tag selection
       # --notes-start-tag for the riverctl and desktop releases; also tag-only.
       run: ./scripts/tests/previous-tag-test.sh

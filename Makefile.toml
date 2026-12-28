@@ -938,17 +938,19 @@ echo "Configuring git hooks path → .githooks/"
 git config core.hooksPath .githooks
 
 echo ""
-echo "✓ Git hooks enabled. The pre-commit hook will now block commits that"
-echo "  stage WASM files (ui/public/contracts/, cli/contracts/) without a"
-echo "  corresponding migration entry in legacy_delegates.toml."
+echo "✓ Git hooks enabled. The pre-commit hook will now:"
+echo "  - block commits that stage chat_delegate.wasm without legacy_delegates.toml"
+echo "  - print a reminder when room_contract.wasm is staged without"
+echo "    common/legacy_room_contracts.toml (CI fails the PR if the row is missing)"
 echo ""
-echo "  This prevents accidental delegate key changes that break room data."
+echo "  This prevents accidental key changes that break room data."
 echo "  See .claude/rules/wasm-safety.md for details."
 echo ""
 echo "  To intentionally update WASMs:"
-echo "    1. cargo make add-migration"
+echo "    1. cargo make add-migration                (if chat_delegate.wasm changes)"
+echo "       cargo make add-room-contract-migration  (if room_contract.wasm changes)"
 echo "    2. cargo make sync-wasm"
-echo "    3. Stage legacy_delegates.toml alongside the WASMs"
+echo "    3. Stage the registry files alongside the WASMs"
 '''
 
 [tasks.clippy]

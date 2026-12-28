@@ -88,6 +88,25 @@ CI's `check-pointer-freshness` fails the PR if you skip this, so it is not
 possible to publish a stale pointer through the normal flow. That is the
 backstop, not the plan.
 
+### Step 3c: Update the pinned test values
+
+Two tests pin what a re-key changes. CI fails until you update them:
+
+| If you... | Update | In |
+|---|---|---|
+| added a room-contract row | the registry length and fingerprint in `registry_values_and_order_are_stable_across_codegen_changes` | `common/src/migration.rs` |
+| rebuilt a changed `chat_delegate.wasm` | the hash in `chat_delegate_wasm_is_byte_identical` | `ui/src/components/app/chat_delegate.rs` |
+
+```bash
+# A failure prints the new value on its `left:` line. The first test checks the
+# length before the fingerprint, so expect it to fail twice.
+cargo test -p river-core --lib --features migration registry_values
+b3sum ui/public/contracts/chat_delegate.wasm   # the delegate hash to pin
+```
+
+Editing `common/src/migration.rs` does not re-key anything: neither WASM
+compiles it (the `migration` feature is client-only).
+
 ### Step 4: Validate and Test
 
 ```bash
@@ -96,6 +115,7 @@ cargo make check-room-contract-migration
 cargo make check-pointer-freshness
 cargo test -p river-core --test migration_test
 cargo test -p river-core --test room_contract_migration_test
+cargo test -p river-core --lib --features migration registry_values
 cargo check -p river-ui --target wasm32-unknown-unknown --features no-sync
 cargo fmt
 ```
@@ -104,6 +124,7 @@ cargo fmt
 
 ```bash
 git add legacy_delegates.toml common/legacy_room_contracts.toml \
+    common/src/migration.rs ui/src/components/app/chat_delegate.rs \
     pointer-records.toml ui/public/contracts/ cli/contracts/
 git commit -m "fix: <description> with delegate migration"
 cargo make build
