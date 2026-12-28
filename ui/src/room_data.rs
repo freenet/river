@@ -7639,12 +7639,15 @@ mod tests {
     }
 
     /// A decoded state that replaces the room's, as on the first sync of an
-    /// imported room, brings no `actions_state` in a public room either.
+    /// imported room, brings no `actions_state` in a public room either. The
+    /// secrets, not stored either (#251), must be back before the actions.
     #[test]
     fn actions_show_after_a_fetched_state_replaces_the_room() {
         for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
             let (mut room, kept, deleted) = room_with_actions(privacy);
             room.room_state = fetched(&room);
+            room.invitation_secrets = room.secrets.drain().collect();
+            room.current_secret_version = None;
             room.after_fetched_state();
             assert_actions_show(&room, &kept, &deleted);
         }
@@ -7685,6 +7688,23 @@ mod tests {
                 });
                 assert_actions_show(&room, &kept, &deleted);
             }
+        }
+    }
+
+    /// The rooms of an older chat delegate arrive decoded too.
+    #[test]
+    fn actions_show_in_a_room_from_an_older_delegate() {
+        use crate::components::app::freenet_api::delegate_migration::{
+            LiveImportSeam, RiverImportSeam,
+        };
+        for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
+            let (room, kept, deleted) = room_with_actions(privacy);
+            let stored = rooms_holding(room.owner_vk, room.clone());
+            let room = after_step(room, async |_| {
+                crate::components::app::chat_delegate::mark_room_set_complete(0);
+                LiveImportSeam::new(0).merge_rooms(stored, 0).await.unwrap()
+            });
+            assert_actions_show(&room, &kept, &deleted);
         }
     }
 
