@@ -49,7 +49,7 @@ use river_core::room_state::direct_messages::{
 };
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersV1};
 use river_core::room_state::message::{
-    AuthorizedMessageV1, MessageOrderKey, MessageV1, MessagesV1, RoomMessageBody,
+    AuthorizedMessageV1, MessageOrderKey, MessageV1, MessagesV1, RetentionHorizon, RoomMessageBody,
 };
 use river_core::room_state::{
     ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta, ChatRoomStateV1Summary,
@@ -116,6 +116,13 @@ fn fixture() -> &'static Fixture {
     FIXTURE.get_or_init(build_fixture)
 }
 
+/// Every third message of the pool is an event, so both retention windows
+/// fill. Not aligned with [`MSG_PER_TIMESTAMP`], so events also tie with other
+/// messages on their timestamp.
+fn is_event_index(i: usize) -> bool {
+    i % 3 == 2
+}
+
 fn build_fixture() -> Fixture {
     // FIXED seeds, not `SigningKey::generate(&mut OsRng)`.
     //
@@ -169,7 +176,11 @@ fn build_fixture() -> Fixture {
                     time: (SystemTime::UNIX_EPOCH
                         + Duration::from_secs(BASE_SECS + (i / MSG_PER_TIMESTAMP) as u64))
                     .into(),
-                    content: RoomMessageBody::public(format!("message {i}")),
+                    content: if is_event_index(i) {
+                        RoomMessageBody::join_event()
+                    } else {
+                        RoomMessageBody::public(format!("message {i}"))
+                    },
                 },
                 &author_sk,
             )
@@ -440,7 +451,8 @@ fn message_keys(m: &MessagesV1) -> Vec<MessageOrderKey> {
     keys
 }
 
-/// The oracle: the newest `min(|union|, cap)` entries by `(time, id)`.
+/// The oracle: of the entries that are not events the newest `cap`, and of the
+/// events the newest half as many (rounded up), each by `(time, id)`.
 ///
 /// Stated as an exact set, so it fails BOTH ways — a merge that keeps too
 /// little (a horizon that over-states and withholds entries the receiver would
@@ -449,8 +461,21 @@ fn message_keys(m: &MessagesV1) -> Vec<MessageOrderKey> {
 fn newest_message_keys(mut keys: Vec<MessageOrderKey>, cap: usize) -> Vec<MessageOrderKey> {
     keys.sort();
     keys.dedup();
-    let cut = keys.len().saturating_sub(cap);
-    keys.split_off(cut)
+    let is_event = |key: &MessageOrderKey| {
+        fixture()
+            .messages
+            .iter()
+            .any(|m| m.message.content.is_event() && m.id() == key.id)
+    };
+    let newest = |mut keys: Vec<MessageOrderKey>, cap: usize| {
+        let cut = keys.len().saturating_sub(cap);
+        keys.split_off(cut)
+    };
+    let (events, others): (Vec<_>, Vec<_>) = keys.into_iter().partition(is_event);
+    let mut kept = newest(others, cap);
+    kept.extend(newest(events, cap.div_ceil(2)));
+    kept.sort();
+    kept
 }
 
 fn message_key_union(a: &MessagesV1, b: &MessagesV1) -> Vec<MessageOrderKey> {
@@ -661,8 +686,9 @@ fn merging_a_peer_with_itself_is_the_identity() {
 // MessagesV1 — the retention invariant
 // ---------------------------------------------------------------------------
 
-/// The merged result is EXACTLY the newest `min(|union|, max_recent_messages)`
-/// entries by `(time, id)`.
+/// The merged result is EXACTLY what [`newest_message_keys`] says of the union:
+/// the newest by `(time, id)` of the events, and of everything else, up to the
+/// cap of each.
 ///
 /// Deliberately an exact equality in both directions:
 ///
@@ -1491,6 +1517,7 @@ fn the_generator_reaches_at_capacity_peers_with_divergent_windows() {
 
     // `TestRunner::run` takes an `Fn`, so the tallies live behind `Cell`.
     let divergent_at_capacity = Cell::new(0usize);
+    let events_divergent_at_capacity = Cell::new(0usize);
     let dm_pair_at_capacity = Cell::new(0usize);
     let both_pairs_publish_a_horizon = Cell::new(0usize);
     let strategy = (
@@ -1506,12 +1533,24 @@ fn the_generator_reaches_at_capacity_peers_with_divergent_windows() {
             let a = messages_from(&parent, &idx_a);
             let b = messages_from(&parent, &idx_b);
 
-            let a_keys = message_keys(&a);
-            let b_keys = message_keys(&b);
             // "Divergent" in the sense that matters: B holds something A lacks
-            // AND A is full, so A must prune to take anything on.
-            if a_keys.len() == cap && b_keys.iter().any(|k| !a_keys.contains(k)) {
-                divergent_at_capacity.set(divergent_at_capacity.get() + 1);
+            // AND A is full of its kind (events, or other messages), so A must
+            // prune to take it on. Each kind is counted.
+            let a_keys = message_keys(&a);
+            for (events, horizon, tally) in [
+                (false, a.retention_horizon(cap), &divergent_at_capacity),
+                (
+                    true,
+                    a.event_retention_horizon(cap),
+                    &events_divergent_at_capacity,
+                ),
+            ] {
+                let unseen = b.messages.iter().any(|m| {
+                    m.message.content.is_event() == events && !a_keys.contains(&m.order_key())
+                });
+                if matches!(horizon, RetentionHorizon::OldestRetained(_)) && unseen {
+                    tally.set(tally.get() + 1);
+                }
             }
 
             let dms = dms_from(&parent, &dm_idx, &[]);
@@ -1531,12 +1570,18 @@ fn the_generator_reaches_at_capacity_peers_with_divergent_windows() {
         .expect("self-check strategy must not fail");
 
     let divergent_at_capacity = divergent_at_capacity.get();
+    let events_divergent_at_capacity = events_divergent_at_capacity.get();
     let dm_pair_at_capacity = dm_pair_at_capacity.get();
     let both_pairs_publish_a_horizon = both_pairs_publish_a_horizon.get();
     assert!(
         divergent_at_capacity >= 50,
         "only {divergent_at_capacity}/512 cases put an at-capacity peer against a \
          divergent window — the message properties would be mostly decorative"
+    );
+    assert!(
+        events_divergent_at_capacity >= 50,
+        "only {events_divergent_at_capacity}/512 cases put a peer at its event cap \
+         against a divergent window"
     );
     assert!(
         dm_pair_at_capacity >= 50,

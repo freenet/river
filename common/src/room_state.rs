@@ -1152,48 +1152,43 @@ impl ChatRoomStateV1 {
                 || current_member_ids.contains(&m.message.author)
                 || pool.contains(&m.message.author)
         });
-        // Then the `max_recent_messages` cap over what is left, newest by
-        // `(time, id)` kept: the cap step 1 counted, so every author it
-        // counted keeps a message. A provisional author's message is taken
-        // only inside the provisional quota and the pool cap, the rule the
-        // member loop's window scan applied (P6), so the messages kept are
-        // exactly those the scan took.
+        // Then the caps over what is left, newest by `(time, id)` kept:
+        // `max_recent_messages` for messages that are not events, and
+        // `max_recent_events` for events, so neither pushes the other out.
+        // They are the caps step 1 counted, so every author it counted keeps
+        // a message. A provisional author's message is taken only inside the
+        // provisional quota and the pool cap, and never when it is an event:
+        // the rules the member loop's window scan applied (P6), so the
+        // messages kept are exactly those the scan took.
         {
-            let cap = self.configuration.configuration.max_recent_messages;
+            let mut message_slots = self.configuration.configuration.max_recent_messages;
+            let mut event_slots = crate::room_state::message::max_recent_events(message_slots);
             let messages = &mut self.recent_messages.messages;
             messages.sort_by_key(|m| m.order_key());
-            if pool.is_empty() {
-                if messages.len() > cap {
-                    messages.drain(0..messages.len() - cap);
-                }
-            } else {
-                let mut taken = 0;
-                let mut scan = crate::room_state::provisional::ProvisionalScan::new(&plan);
-                let mut keep = vec![false; messages.len()];
-                for (i, m) in messages.iter().enumerate().rev() {
-                    if taken >= cap {
-                        break;
-                    }
-                    let author = m.message.author;
-                    if pool.contains(&author)
-                        && !current_member_ids.contains(&author)
-                        && !scan.take(author)
-                    {
-                        continue;
-                    }
+            let mut scan = crate::room_state::provisional::ProvisionalScan::new(&plan);
+            let mut keep = vec![false; messages.len()];
+            for (i, m) in messages.iter().enumerate().rev() {
+                let author = m.message.author;
+                let provisional = pool.contains(&author) && !current_member_ids.contains(&author);
+                let (slots, admitted) = if m.message.content.is_event() {
+                    (&mut event_slots, !provisional)
+                } else {
+                    // The scan counts what it takes, so ask it only for a
+                    // message the window has room for.
+                    let admitted = message_slots > 0 && (!provisional || scan.take(author));
+                    (&mut message_slots, admitted)
+                };
+                if admitted && *slots > 0 {
+                    *slots -= 1;
                     keep[i] = true;
-                    taken += 1;
                 }
-                let mut i = 0;
-                messages.retain(|_| {
-                    i += 1;
-                    keep[i - 1]
-                });
-                debug_assert!(
-                    scan.pool() == pool,
-                    "step 5b took a different provisional pool than the member loop (P6)"
-                );
             }
+            let mut kept = keep.into_iter();
+            messages.retain(|_| kept.next().unwrap_or(false));
+            debug_assert!(
+                scan.pool() == pool,
+                "step 5b took a different provisional pool than the member loop (P6)"
+            );
         }
 
         // Rebuild the PUBLIC `actions_state` cache now that removed authors'
@@ -1358,9 +1353,10 @@ impl ChatRoomStateV1 {
         let live = |author: &MemberId| {
             *author == owner_id || (held.contains(author) && !enforced_banned_ids.contains(author))
         };
-        // The newest `max_recent_messages` live messages. Liveness only goes
+        // The newest `max_recent_messages` live messages that are not events,
+        // and the newest `max_recent_events` live events. Liveness only goes
         // (the held set only shrinks), so a message found not live is dropped
-        // from the order for good.
+        // from its order for good.
         //
         // A provisional author's message (P6) is taken only while fewer than
         // `plan.quota` provisional messages are taken, its author holds fewer
@@ -1373,27 +1369,29 @@ impl ChatRoomStateV1 {
         // reads only the provisional messages, newest first), so one that is
         // not taken stays so in every later pass and is dropped from the
         // order for good, like a message that is not live.
+        //
+        // A provisional author's event is never taken. An event says a member
+        // joined, which a provisional author has not. Letting the scan take
+        // one would also break the rule above: whether the event window
+        // reaches it does depend on the members.
         let window = self.configuration.configuration.max_recent_messages;
         let mut message_authors: HashSet<MemberId> = HashSet::new();
         let mut scan = crate::room_state::provisional::ProvisionalScan::new(plan);
-        let mut taken = 0;
-        let mut scanned = 0;
-        let mut order = Vec::with_capacity(lp.newest_first.len());
-        while taken < window && scanned < lp.newest_first.len() {
-            let author = lp.newest_first[scanned];
+        take_newest(&mut lp.newest_first, window, |author| {
             if live(&author) {
                 message_authors.insert(author);
-                taken += 1;
-                order.push(author);
-            } else if plan.ids.contains(&author) && scan.take(author) {
-                taken += 1;
-                order.push(author);
+                return true;
             }
-            scanned += 1;
-        }
-        let rest = lp.newest_first.split_off(scanned);
-        order.extend(rest);
-        lp.newest_first = order;
+            plan.ids.contains(&author) && scan.take(author)
+        });
+        let event_window = crate::room_state::message::max_recent_events(window);
+        take_newest(&mut lp.newest_events_first, event_window, |author| {
+            let taken = live(&author);
+            if taken {
+                message_authors.insert(author);
+            }
+            taken
+        });
         lp.pool = scan.pool();
 
         let held = &lp.held;
@@ -1538,8 +1536,9 @@ impl ChatRoomStateV1 {
     /// cap to what is kept. Returns the ids the prune kept (before the cap).
     ///
     /// A member is needed as:
-    /// - the author of one of the newest `max_recent_messages` messages whose
-    ///   authors are live in THIS pass (the owner, or a member not
+    /// - the author of one of the newest `max_recent_messages` messages that
+    ///   are not events, or of one of the newest `max_recent_events` events,
+    ///   whose authors are live in THIS pass (the owner, or a member not
     ///   enforced-banned), so a message of a member this cleanup removes
     ///   never takes a slot;
     /// - a participant of a DM that survives step 6 and the DM caps, judged
@@ -1568,20 +1567,25 @@ impl ChatRoomStateV1 {
                 self.recent_messages.messages.iter().collect();
             ordered.sort_by_key(|m| std::cmp::Reverse(m.order_key()));
             let window = self.configuration.configuration.max_recent_messages;
+            let event_window = crate::room_state::message::max_recent_events(window);
             let mut authors = HashSet::new();
-            let mut taken = 0;
+            let (mut taken, mut events_taken) = (0, 0);
             for m in ordered {
-                if taken >= window {
-                    break;
-                }
                 let author = m.message.author;
-                if author == owner_id
-                    || (members_now.contains(&author) && !enforced_banned_ids.contains(&author))
-                {
-                    authors.insert(author);
-                    taken += 1;
-                } else if plan.ids.contains(&author) && scan.take(author) {
-                    taken += 1;
+                let live = author == owner_id
+                    || (members_now.contains(&author) && !enforced_banned_ids.contains(&author));
+                if m.message.content.is_event() {
+                    if live && events_taken < event_window {
+                        authors.insert(author);
+                        events_taken += 1;
+                    }
+                } else if taken < window {
+                    if live {
+                        authors.insert(author);
+                        taken += 1;
+                    } else if plan.ids.contains(&author) && scan.take(author) {
+                        taken += 1;
+                    }
                 }
             }
             authors
@@ -1659,14 +1663,31 @@ struct MemberLoop<'c> {
     /// The ids the pass holds: no capped-out id, and only ids with a record
     /// whose inviter is the owner or held.
     held: HashSet<MemberId>,
-    /// Message authors, newest message first (the order the window takes),
-    /// less messages already found not live.
+    /// The authors of the messages that are not events, newest message first
+    /// (the order the window takes), less messages already found not live.
     newest_first: Vec<MemberId>,
+    /// The same for the events, which have a window of their own.
+    newest_events_first: Vec<MemberId>,
     /// The stored DMs, for the participants of those a pass keeps.
     dms: crate::room_state::direct_messages::DmParticipantIndex,
     /// The provisional authors the last pass's window scan took messages of
     /// (the pool, P6).
     pool: HashSet<MemberId>,
+}
+
+/// Scan `order` (message authors, newest message first) until `take` has
+/// accepted `window` of them. Those it refuses leave `order`; those past the
+/// end of the scan stay, for a later pass that reaches further.
+fn take_newest(order: &mut Vec<MemberId>, window: usize, mut take: impl FnMut(MemberId) -> bool) {
+    let mut taken = 0;
+    order.retain(|author| {
+        if taken >= window {
+            return true;
+        }
+        let accepted = take(*author);
+        taken += usize::from(accepted);
+        accepted
+    });
 }
 
 impl<'c> MemberLoop<'c> {
@@ -1687,19 +1708,24 @@ impl<'c> MemberLoop<'c> {
         }
         // A stable sort by newest first, as the plain pass sorts its live
         // messages: filtering this order gives the same order.
-        let mut order: Vec<(crate::room_state::message::MessageOrderKey, MemberId)> = messages
-            .messages
-            .iter()
-            .map(|m| (m.order_key(), m.message.author))
-            .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0));
+        let newest_first = |events: bool| -> Vec<MemberId> {
+            let mut order: Vec<_> = messages
+                .messages
+                .iter()
+                .filter(|m| m.message.content.is_event() == events)
+                .map(|m| (m.order_key(), m.message.author))
+                .collect();
+            order.sort_by(|a, b| b.0.cmp(&a.0));
+            order.into_iter().map(|(_, author)| author).collect()
+        };
         let mut lp = MemberLoop {
             candidates,
             records_of,
             invited_by,
             by_id,
             held: HashSet::new(),
-            newest_first: order.into_iter().map(|(_, a)| a).collect(),
+            newest_first: newest_first(false),
+            newest_events_first: newest_first(true),
             dms: crate::room_state::direct_messages::DmParticipantIndex::new(direct_messages),
             pool: HashSet::new(),
         };
@@ -1956,7 +1982,7 @@ fn refuse_beyond_receiver_bounds(
 /// room with `config`'s caps, so the receiver applies it rather than
 /// refusing it; the rest follows in later rounds (freenet/river#703). Each
 /// part keeps first what the caps keep first:
-/// - messages: the newest (the `max_recent_messages` trim keeps the newest);
+/// - messages: the newest (the caps keep the newest);
 /// - bans: what `BansV1::enforce_user_ban_cap` keeps at the bound, judged in
 ///   the sender's state;
 /// - members: first the authors of the messages kept and their invite
@@ -2250,10 +2276,20 @@ fn merge_may_have_withheld_a_survivor(
     merged: &ChatRoomStateV1,
 ) -> bool {
     use crate::room_state::direct_messages::{DmRetentionHorizon, MAX_DM_MESSAGES_PER_PAIR};
-    use crate::room_state::message::RetentionHorizon;
+    use crate::room_state::message::{max_recent_events, RetentionHorizon};
     let config = &merged.configuration.configuration;
-    let messages = !matches!(summary.recent_messages.horizon, RetentionHorizon::Open)
-        && merged.recent_messages.messages.len() < config.max_recent_messages;
+    let withheld_below_cap = |horizon: &RetentionHorizon, held: usize, cap: usize| {
+        !matches!(horizon, RetentionHorizon::Open) && held < cap
+    };
+    let cap = config.max_recent_messages;
+    let non_events = merged.recent_messages.non_event_count();
+    let events = merged.recent_messages.messages.len() - non_events;
+    let messages = withheld_below_cap(&summary.recent_messages.horizon, non_events, cap)
+        || withheld_below_cap(
+            &summary.recent_messages.event_horizon,
+            events,
+            max_recent_events(cap),
+        );
     let dms = &merged.direct_messages.messages;
     let dm_global = !matches!(
         summary.direct_messages.global_horizon,
@@ -2301,6 +2337,7 @@ impl ChatRoomStateV1Summary {
         let MessagesSummary {
             message_ids,
             horizon: _open,
+            event_horizon: _events_open,
         } = recent_messages;
         let DirectMessagesSummary {
             message_signatures,
@@ -2319,6 +2356,7 @@ impl ChatRoomStateV1Summary {
             recent_messages: MessagesSummary {
                 message_ids,
                 horizon: RetentionHorizon::Open,
+                event_horizon: RetentionHorizon::Open,
             },
             direct_messages: DirectMessagesSummary {
                 message_signatures,
@@ -5445,12 +5483,23 @@ mod member_loop_tests {
         )
     }
     fn msg(owner: MemberId, who: &SigningKey, t: u64) -> AuthorizedMessageV1 {
+        signed(owner, who, t, RoomMessageBody::public(format!("m{t}")))
+    }
+    fn join_event(owner: MemberId, who: &SigningKey, t: u64) -> AuthorizedMessageV1 {
+        signed(owner, who, t, RoomMessageBody::join_event())
+    }
+    fn signed(
+        owner: MemberId,
+        who: &SigningKey,
+        t: u64,
+        content: RoomMessageBody,
+    ) -> AuthorizedMessageV1 {
         AuthorizedMessageV1::new(
             MessageV1 {
                 room_owner: owner,
                 author: id(who),
                 time: (SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + t)).into(),
-                content: RoomMessageBody::public(format!("m{t}")),
+                content,
             },
             who,
         )
@@ -5645,7 +5694,14 @@ mod member_loop_tests {
             }
             s.members.members = members;
             s.recent_messages.messages = (0..next(2 * n as u64))
-                .map(|t| msg(ow, &ks[next(n as u64) as usize], next(50) * 100 + t))
+                .map(|t| {
+                    let (who, at) = (&ks[next(n as u64) as usize], next(50) * 100 + t);
+                    if t % 3 == 0 {
+                        join_event(ow, who, at)
+                    } else {
+                        msg(ow, who, at)
+                    }
+                })
                 .collect();
             s.recent_messages.rebuild_actions_state();
             s.bans.0 = (0..next(4))

@@ -2115,10 +2115,16 @@ fn why_not_kept(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> String {
         return KEY_NOT_HERE.into();
     }
     let keeps = state.configuration.configuration.max_recent_messages;
-    let held = &state.recent_messages.messages;
-    if held.len() >= keeps
+    // Events have a window of their own, so only the other messages fill this one.
+    let held = state
+        .recent_messages
+        .messages
+        .iter()
+        .filter(|m| !m.message.content.is_event());
+    if held.clone().count() >= keeps
         && messages.iter().any(|m| {
-            held.first()
+            held.clone()
+                .next()
                 .is_none_or(|o| m.message.time <= o.message.time)
         })
     {
@@ -5245,8 +5251,8 @@ fn own_records_in(
     let mut key_indices = std::collections::HashMap::new();
     for (idx, m) in mine.into_iter().enumerate() {
         let id = m.id();
-        // Events (`join_event`, etc.) count toward the author's cap like actions,
-        // but are not visible text messages and must not trigger eviction warnings.
+        // An event (`join_event`, etc.) is not a visible text message and must not
+        // trigger eviction warnings. The room keeps none by a newcomer.
         let visible = !m.message.content.is_action()
             && !m.message.content.is_event()
             && !messages.is_deleted(&id);
@@ -5276,8 +5282,9 @@ pub fn own_eviction(room: &LiveRoom) -> Option<crate::chat::model::NewcomerEvict
 }
 
 /// The viewer's own records in `room`, oldest first by the room's order, each `true` for a
-/// visible text message and `false` for any other record (a reaction, an edit, a delete, an
-/// event, a message already deleted). The room counts every record toward a newcomer's allowance.
+/// visible text message and `false` for any other record (a reaction, an edit, a delete, a
+/// message already deleted). The room counts every record but an event (it keeps none by a
+/// newcomer) toward a newcomer's allowance.
 pub fn own_records(room: &LiveRoom) -> Vec<bool> {
     let Some(vk) = room.stored.self_verifying_key() else {
         return Vec::new();

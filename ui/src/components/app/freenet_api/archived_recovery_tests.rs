@@ -490,8 +490,164 @@ fn only_an_archived_identity_that_a_newer_one_replaced_is_offered() {
     assert!(!worth_offering(38, 39, 38), "both current");
 }
 
-/// The bookkeeping stays in its own store across a re-key; an identity the user
-/// set aside is carried.
+fn carried(live: Option<Record>, old: Record) -> Record {
+    record_carried(live, old, legacy_delegate_pairs().last().unwrap().0)
+}
+
+/// freenet/river#1276: after a re-key, a user with rooms whose question was
+/// still open is asked again by itself, and what it had found is read again.
+#[test]
+fn an_unfinished_question_survives_a_rekey() {
+    let all = askable();
+    let old = Record {
+        open_loads: 2,
+        active: vec![all[5]],
+        held: vec![all[1]],
+        ..Default::default()
+    };
+    // The new store has no record, or one made meanwhile that asks nothing.
+    let quiet = Record {
+        done: true,
+        open_loads: MAX_OPEN_LOADS,
+        checked_at_ms: 7,
+        ..Default::default()
+    };
+    for live in [None, Some(quiet)] {
+        let record = carried(live, old.clone());
+        assert!(!record.done);
+        assert_eq!(record.open_loads, 0, "this store counts its own loads");
+        assert_eq!(
+            (&record.active, &record.held),
+            (&vec![all[5]], &vec![all[1]])
+        );
+        let io = FakeIo {
+            rooms_empty: Some(false),
+            now: 1_000 * DAY_MS,
+            ..Default::default()
+        }
+        .with(record);
+        assert_eq!(io.run(false), finished(1), "asked although there are rooms");
+        assert_eq!(io.active(), HashSet::from([all[1], all[5]]));
+    }
+}
+
+#[test]
+fn a_finished_question_and_its_decisions_survive_a_rekey() {
+    let old = Record {
+        done: true,
+        checked_at_ms: DAY_MS,
+        active: vec![[1; 32]],
+        review: true,
+        declined: vec![[9; 32]],
+        ..Default::default()
+    };
+    let record = carried(None, old.clone());
+    let from = record.carried_from.unwrap();
+    assert_eq!(
+        record,
+        Record {
+            carried_from: Some(from),
+            ..old.clone()
+        }
+    );
+    assert!(!probe_wanted(Some(&record), true, false, 2 * DAY_MS));
+
+    // What the new store already knows stands beside it.
+    let live = Record {
+        active: vec![[2; 32]],
+        held: vec![[1; 32]],
+        declined: vec![[8; 32]],
+        ..Default::default()
+    };
+    let record = carried(Some(live), old);
+    assert!(!record.done, "the new store's own question is still open");
+    assert_eq!(record.active, [[2; 32], [1; 32]]);
+    assert!(record.held.is_empty(), "active, so no longer withheld");
+    assert_eq!(record.declined, [[8; 32], [9; 32]]);
+}
+
+/// Every load may walk: a record merged on each would undo what the user did
+/// since. A newer generation that was silent the first time still counts.
+#[test]
+fn each_earlier_record_is_merged_once() {
+    let table = legacy_delegate_pairs();
+    let (older, newer) = (table[table.len() - 2].0, table[table.len() - 1].0);
+    let from = |key| Record {
+        carried_from: Some(key),
+        ..Default::default()
+    };
+    assert!(carry_wanted(None, &older));
+    assert!(carry_wanted(Some(&Record::default()), &older));
+    assert!(!carry_wanted(Some(&from(newer)), &newer));
+    assert!(!carry_wanted(Some(&from(newer)), &older));
+    assert!(carry_wanted(Some(&from(older)), &newer));
+}
+
+/// The live carry: stored once, and a store that is refused leaves the record
+/// to be carried by a later attempt.
+#[test]
+fn a_record_is_carried_durably_and_once() {
+    let from = legacy_delegate_pairs().last().unwrap().0;
+    let found = askable()[5];
+    let old = Record {
+        active: vec![found],
+        declined: vec![[9; 32]],
+        ..Default::default()
+    };
+    let refused = FakeIo {
+        store_fails_from: Some(0),
+        ..Default::default()
+    };
+    assert!(block_on(carry_with(&refused, from, old.clone())).is_err());
+    assert!(carry_wanted(refused.record().as_ref(), &from));
+
+    let io = FakeIo::default();
+    assert_eq!(
+        block_on(carry_with(&io, from, old.clone())),
+        Ok(vec![found])
+    );
+    assert_eq!(io.record().unwrap().declined, [[9; 32]]);
+    // The user looks again, which clears what they had turned down.
+    io.record.borrow_mut().as_mut().unwrap().declined.clear();
+    assert_eq!(block_on(carry_with(&io, from, old)), Ok(vec![]));
+    assert!(io.record().unwrap().declined.is_empty());
+    assert_eq!(io.stored.borrow().len(), 1);
+}
+
+/// The sweep under way counts its answers against the generations it asked, so
+/// one found in an earlier record waits for the next read.
+#[test]
+fn a_generation_from_an_earlier_record_is_asked_from_the_next_load_on() {
+    let record = Record {
+        active: vec![[1; 32], [2; 32]],
+        ..Default::default()
+    };
+    assert_eq!(active_now(Some(&record), &[[2; 32]]), [[1; 32]]);
+    assert_eq!(active_now(Some(&record), &[]), [[1; 32], [2; 32]]);
+    assert!(active_now(None, &[]).is_empty());
+}
+
+/// "Keep the current one" in a store that has no record yet.
+#[test]
+fn a_decision_is_kept_without_a_record() {
+    let identity = vk(9);
+    let new = record_changed(true, None, |r| add_declined(r, &identity)).unwrap();
+    assert_eq!(new.declined, [identity.to_bytes()]);
+    assert!(!probe_wanted(Some(&new), false, false, u64::MAX));
+    assert!(
+        probe_wanted(Some(&new), true, false, 1_000 * DAY_MS),
+        "a user left without rooms is still asked for"
+    );
+    assert_eq!(record_changed(true, None, |r| r.review = false), None);
+    assert_eq!(
+        record_changed(false, None, |r| r.review = true),
+        None,
+        "an unread record is never replaced"
+    );
+}
+
+/// The bookkeeping is never imported as an item; an identity the user set aside
+/// is carried.
 #[test]
 fn a_rekey_carries_kept_identities_and_not_the_record() {
     use crate::components::app::freenet_api::delegate_migration::{
@@ -812,6 +968,39 @@ fn the_hooks_are_in_place() {
             "s.sweep_wanted = true",
         ),
         (
+            "carried generations",
+            body(
+                own,
+                "fn read_active_again() {",
+                "
+}
+",
+            ),
+            "s.carried_now.clear();",
+        ),
+        (
+            "held back",
+            body(
+                own,
+                "pub(crate) async fn carry_record(",
+                "
+}
+",
+            ),
+            "s.carried_now.extend(new)",
+        ),
+        (
+            "kept decision",
+            body(
+                own,
+                "fn set_record(",
+                "
+}
+",
+            ),
+            "s.record = new;",
+        ),
+        (
             "rearm",
             body(own, "fn read_active_again() {", "\n}\n"),
             "rearm_for_new_lineage(); chat_delegate::retry_rooms_load();",
@@ -858,6 +1047,11 @@ fn the_hooks_are_in_place() {
             "defer(super::archived_recovery::refresh_offers)",
         ),
         ("walked offers", walk, "archived_recovery::refresh_offers()"),
+        (
+            "carried record",
+            walk,
+            "super::archived_recovery::carry_record(from, record).await",
+        ),
     ] {
         let squeeze = |s: &str| s.split_whitespace().collect::<String>().replace(",)", ")");
         assert!(

@@ -1005,6 +1005,19 @@ fn a_join_event_is_a_line_between_the_messages_not_a_message() {
     assert_eq!(join.line().0, "Mia joined");
 }
 
+/// The room details show the messages held against `max_recent_messages`, which does not count
+/// join events: they have a window of their own.
+#[test]
+fn join_events_are_not_counted_as_messages_held() {
+    let f = Fixture::new();
+    let held = |joins| {
+        let room = LiveRoom::new(f.stored(with_joins(&f, joins)));
+        room.view(&minutes).details.usage.messages
+    };
+    assert_eq!(held(&[]), 4);
+    assert_eq!(held(&[(0, &f.me, 90), (1, &f.owner, 150)]), 4);
+}
+
 #[test]
 fn joins_with_no_message_between_them_fold_within_an_hour() {
     let f = Fixture::new();

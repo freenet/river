@@ -72,7 +72,10 @@ instead:
   older versions". An identity they replaced is offered, never swapped in;
   switching keeps the other one, and its sent direct messages, under
   `river_kept_identity:` and `river_kept_dms:`. Those are user data: a re-key
-  must carry them.
+  must carry them. The record of the question itself
+  (`__river_archived_generations__`) is merged into the new store's before the
+  walk imports anything (`carry_record`, freenet/river#1276), so an unfinished
+  recovery is finished and a declined offer stays declined.
 - To make startup cheaper later, move the boundary in BOTH places. Do not
   delete rows, and do not lower `MIN_WORKING_FLOOR` in
   `scripts/legacy-delegate-gate.sh`.

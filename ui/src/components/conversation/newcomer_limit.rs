@@ -246,8 +246,8 @@ pub(crate) fn own_eviction_of(
     let mut key_indices = HashMap::new();
     for (idx, m) in held.into_iter().enumerate() {
         let id = m.id();
-        // Events (`join_event`, etc.) count toward the author's cap like actions,
-        // but are not visible text messages and must not trigger eviction warnings.
+        // An event (`join_event`, etc.) is not a visible text message and must not
+        // trigger eviction warnings. The room keeps none by a newcomer.
         let visible = !m.message.content.is_action()
             && !m.message.content.is_event()
             && !messages.is_deleted(&id);
@@ -267,9 +267,9 @@ pub(crate) fn own_eviction_of(
 /// Whether the newcomer's next send would make the room drop a message they can
 /// see. `records` are the author's records the room holds or is about to hold
 /// (sent, not yet applied), oldest first, each `true` when it is a visible text
-/// message and `false` for any other record: a reaction, an edit, a delete, an
-/// event, a message already deleted. The room counts every record toward the
-/// allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
+/// message and `false` for any other record: a reaction, an edit, a delete, a
+/// message already deleted. The room counts every record but an event (it keeps
+/// none by a newcomer) toward the allowance and trims the author's OLDEST ones (`ProvisionalScan::take`, which
 /// keeps the newest by `(time, id)`), so one more record evicts the oldest
 /// `records.len() + 1 - allowance`. An allowance of 0 keeps nothing from
 /// newcomers, so there is no oldest message to name. The desktop app runs the

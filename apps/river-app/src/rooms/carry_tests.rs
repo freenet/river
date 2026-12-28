@@ -1253,6 +1253,139 @@ fn a_walk_cut_short_goes_on_although_the_store_holds_a_room_by_now() {
     assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
 }
 
+/// A store holding `rooms` and `marks`.
+fn marked(rooms: &[u8], marks: &[&[u8]]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let rooms = rooms.iter().map(|n| (key(*n), slot(*n, 7)));
+    store(
+        rooms
+            .chain(marks.iter().map(|m| (m.to_vec(), vec![1])))
+            .collect(),
+    )
+}
+
+/// The read of the archived V41 was cut short after one of its two rooms was carried to V42, and
+/// the next start has a new chat delegate: it finishes that read, whether or not V42's room was
+/// carried over by then.
+#[test]
+fn a_walk_cut_short_before_a_re_key_goes_on_after_it() {
+    let stores = Stores::from([
+        (42, marked(&[1], &[ARCHIVE_PENDING_KEY])),
+        (41, marked(&[1, 2], &[])),
+    ]);
+    for (current, carried) in [(vec![], 2), (vec![key(1)], 1)] {
+        let at_start = Archive::at_start(current.iter().map(Vec::as_slice));
+        let mut carry = archived_carry(&[42, 41], 1, current, at_start);
+        walk_reads(&mut carry, &stores, &[]);
+        let writes = all_writes(&mut carry);
+        assert_eq!(carry.carried, carried);
+        assert!(
+            writes
+                .iter()
+                .any(|w| matches!(w, Write::Slot(k, _) if *k == key(2)))
+        );
+        // In the new store the mark goes before any room, so a second quit is picked up too.
+        assert!(is_mark(&writes[0], ARCHIVE_PENDING_KEY));
+        assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
+    }
+}
+
+/// The newest earlier store that holds a mark decides; one that holds none (only the web UI ran
+/// on it) is looked past.
+#[test]
+fn the_newest_mark_of_an_earlier_store_decides() {
+    let read = |newer: &[&[u8]], older: &[&[u8]]| {
+        let stores = Stores::from([
+            (43, marked(&[1], newer)),
+            (42, marked(&[1], older)),
+            (41, marked(&[2], &[])),
+        ]);
+        let mut carry = archived_carry(&[43, 42, 41], 2, vec![], Archive::IfNoRooms);
+        walk_reads(&mut carry, &stores, &[]);
+        all_writes(&mut carry);
+        carry.carried == 2
+    };
+    let (pending, done) = (ARCHIVE_PENDING_KEY, ARCHIVE_DONE_KEY);
+    assert!(read(&[], &[pending]));
+    assert!(read(&[pending], &[done]));
+    assert!(!read(&[done], &[pending]));
+    assert!(!read(&[pending, done], &[]));
+    assert!(!read(&[], &[]));
+}
+
+/// A walk that stops before it is back in the archived generations still carries the mark over
+/// before the rooms it writes, and Try again goes on into them.
+#[test]
+fn a_resumed_walk_that_stops_early_keeps_the_mark() {
+    let stores = Stores::from([
+        (43, marked(&[1], &[ARCHIVE_PENDING_KEY])),
+        (42, marked(&[], &[])),
+        (41, marked(&[2], &[])),
+    ]);
+    // The current store holds a room, so only the mark can send the walk into V41.
+    let mut carry = archived_carry(&[43, 42, 41], 2, vec![key(3)], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[(42, Fault::Unreadable)]);
+    let writes = all_writes(&mut carry);
+    assert_eq!(carry.carried, 1);
+    assert!(is_mark(&writes[0], ARCHIVE_PENDING_KEY));
+    assert!(!writes.iter().any(|w| is_mark(w, ARCHIVE_DONE_KEY)));
+    carry.restart();
+    walk_reads(&mut carry, &stores, &[]);
+    let writes = all_writes(&mut carry);
+    assert_eq!(carry.carried, 2);
+    assert!(is_mark(writes.last().unwrap(), ARCHIVE_DONE_KEY));
+}
+
+/// An index that proves short after it was listed says nothing about the marks: the done mark may
+/// be what it lacks.
+#[test]
+fn a_short_index_s_pending_mark_is_not_carried_over() {
+    let mut short = marked(&[1], &[ARCHIVE_PENDING_KEY]);
+    short.insert(b"rooms_data".to_vec(), blob(&[1], &[]));
+    let stores = Stores::from([(42, short), (41, marked(&[2], &[]))]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    assert!(carry.stopped.is_some());
+    assert!(!carry.writes_left());
+}
+
+/// A done mark in an earlier store does not keep a user with no rooms anywhere from being looked
+/// for once in a new store.
+#[test]
+fn no_rooms_anywhere_is_looked_into_again_in_a_new_store() {
+    let stores = Stores::from([
+        (42, marked(&[], &[ARCHIVE_DONE_KEY])),
+        (41, marked(&[2], &[])),
+    ]);
+    let mut carry = archived_carry(&[42, 41], 1, vec![], Archive::IfNoRooms);
+    walk_reads(&mut carry, &stores, &[]);
+    all_writes(&mut carry);
+    assert_eq!(carry.carried, 1);
+}
+
+/// Try again reads the archived generations if the walk was in them, although it wrote a room of
+/// theirs; and not if it only wrote a newer one's, which leaves the store with a room.
+#[test]
+fn try_again_goes_into_the_archive_only_if_the_walk_was_there() {
+    let stores = Stores::from([
+        (43, marked(&[1], &[])),
+        (42, marked(&[], &[])),
+        (41, marked(&[2], &[])),
+        (40, marked(&[3], &[])),
+    ]);
+    let carried = |ns: &[u8], from, unreadable| {
+        let mut carry = archived_carry(ns, from, vec![], Archive::IfNoRooms);
+        walk_reads(&mut carry, &stores, &[(unreadable, Fault::Unreadable)]);
+        all_writes(&mut carry);
+        assert_eq!(carry.carried, 1);
+        carry.restart();
+        walk_reads(&mut carry, &stores, &[]);
+        all_writes(&mut carry);
+        carry.carried
+    };
+    assert_eq!(carried(&[42, 41, 40], 1, 40), 2);
+    assert_eq!(carried(&[43, 42, 41], 2, 42), 1);
+}
+
 #[test]
 fn an_archived_generation_that_cannot_be_read_leaves_the_walk_open() {
     let stores = Stores::from([

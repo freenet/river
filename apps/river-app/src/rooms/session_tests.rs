@@ -10548,6 +10548,33 @@ mod rekey {
         assert_eq!(asks_of(&node, &v41), asked);
     }
 
+    /// The read of the archived generations was cut short in V42, whose store holds the mark and the
+    /// one room carried by then. The chat delegate is new since: the other room comes back too.
+    #[test]
+    fn an_archived_read_cut_short_before_a_re_key_is_finished_after_it() {
+        use crate::rooms::carry::{ARCHIVE_DONE_KEY, ARCHIVE_PENDING_KEY};
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let b = TestRoom::new(2, "B", 1, &["b1"]);
+        let v42 = predecessors().iter().find(|p| p.version == "V42");
+        let v42 = v42.expect("V42 is registered").key.clone();
+        node.with(|w| {
+            on_network(w, &[&a, &b]);
+            let (a, b) = (
+                (room_storage_key(&a.vk()), a.slot()),
+                (room_storage_key(&b.vk()), b.slot()),
+            );
+            let mark = (ARCHIVE_PENDING_KEY.to_vec(), vec![1]);
+            w.legacy.insert(v42, legacy_store(vec![mark, a.clone()]));
+            w.legacy.insert(newest_archived(), legacy_store(vec![a, b]));
+        });
+        let session = start(&node, "archived-re-key", quick());
+        session.wait_rooms("both are back", |r, _, _| names(r) == ["A", "B"]);
+        session.wait_until("the archive is marked read", || {
+            node.with(|w| w.slots.contains_key(ARCHIVE_DONE_KEY))
+        });
+    }
+
     /// A user who has rooms is not asked for, and gets the missing one with "Look for rooms".
     #[test]
     fn looking_for_older_rooms_brings_a_missing_one_back() {
