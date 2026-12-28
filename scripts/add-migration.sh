@@ -2,8 +2,9 @@
 # Add a migration entry for the published delegate WASM.
 #
 # Records the PUBLISHED generation: the WASM committed at the merge-base of HEAD
-# and origin/main, as CI does (scripts/ci-published-base.sh). The file on disk
-# is not read, so this is right before or after a rebuild.
+# and origin/main (see scripts/ci-published-base.sh). The file on disk
+# is not read, so this is right before or after a rebuild. If main has re-keyed
+# since you branched, merge it first: CI compares a PR with main's tip.
 #
 # Usage:
 #   scripts/add-migration.sh "V7" "Description of what changed"
@@ -23,7 +24,7 @@ DESCRIPTION="${2:?Usage: add-migration.sh VERSION DESCRIPTION}"
 # Compute code_hash = BLAKE3(wasm)
 cd "$REPO_ROOT"
 git rev-parse -q --verify origin/main >/dev/null || die "origin/main not found. Run: git fetch origin main"
-BASE=$(git merge-base origin/main HEAD)
+BASE=$(git merge-base origin/main HEAD) || die "no merge-base with origin/main"
 git cat-file -e "$BASE:$WASM_PATH" || die "$WASM_PATH not found at $BASE"
 CODE_HASH=$(git show "$BASE:$WASM_PATH" | b3sum --no-names)
 
@@ -62,5 +63,5 @@ echo "  1. cargo make sync-wasm     # copy new WASMs to committed locations"
 echo "  2. cargo make sign-pointer-records  # re-sign the river.chat-delegate pointer"
 echo "  3. Update the files in the table in .claude/rules/river-publish.md, Step 3c"
 echo "  4. cargo check -p river-ui  # verify build with new migration entry"
-echo "  5. git add legacy_delegates.toml pointer-records.toml ui/public/contracts/ cli/contracts/, and the Step 3c files"
+echo "  5. git add legacy_delegates.toml pointer-records.toml ui/public/contracts/ cli/contracts/ # and the Step 3c files"
 echo "  6. git commit"

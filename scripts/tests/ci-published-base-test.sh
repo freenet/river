@@ -81,17 +81,20 @@ run_local() { # add_script check_script wasm toml
   cp "$HERE/$add" "$HERE/$check" scripts/
   printf 'gen0' > "$wasm"; printf '# registry\n' > "$toml"
   git add -A; git commit -qm main0
+  local M; M=$(git rev-parse HEAD)
   expect() { # name expected actual
     local ok=ok; [ "$2" = "$3" ] || { ok="WRONG (expected $2)"; FAILS=$((FAILS+1)); }
     printf '%-32s %-36s %s %s\n' "$add" "$1" "$3" "$ok"; }
   verdict() { "$@" >/dev/null 2>&1 && echo PASS || echo FAIL; }
 
   expect "no origin/main: refuses" FAIL "$(verdict "scripts/$add" V1 test)"
+  printf genM > "$wasm"; git commit -qam "main re-keys after topic branched"
   git update-ref refs/remotes/origin/main HEAD
-  git checkout -q -b topic; printf gen1 > "$wasm"; git commit -qam "rebuild, no row"
+  git checkout -q -b topic "$M"; printf gen1 > "$wasm"; git commit -qam "rebuild, no row"
   expect "committed rebuild, local check" FAIL "$(verdict "scripts/$check")"
   printf gen2 > "$wasm"   # rebuilt again, not committed
-  "scripts/$add" V1 test >/dev/null 2>&1; "scripts/$add" V2 again >/dev/null 2>&1
+  expect "adds the row" PASS "$(verdict "scripts/$add" V1 test)"
+  expect "second run is a no-op" PASS "$(verdict "scripts/$add" V2 again)"
   got="$(grep '^code_hash' "$toml" | cut -d'"' -f2 | tr '\n' ' ')"
   expect "records the published hash, once" "$(printf gen0 | b3sum --no-names) " "$got"
   expect "registered, local check" PASS "$(verdict "scripts/$check")"

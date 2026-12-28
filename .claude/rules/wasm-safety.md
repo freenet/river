@@ -35,6 +35,7 @@ If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/c
    if you skip it.
 4. Run `cargo test -p river-core --test migration_test` and
    `cargo test -p river-core --test room_contract_migration_test` to validate
+5. Updated the other files that name a generation (`river-publish.md`, Step 3c)
 
 If you see modified WASMs and did NOT intentionally change them (e.g., `cargo make build`
 rebuilt them as a side effect), restore them:

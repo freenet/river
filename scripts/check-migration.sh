@@ -91,7 +91,7 @@ else
 
     WORKING_HASH=$(wasm_hash_file "$WASM_PATH")
     git rev-parse -q --verify origin/main >/dev/null || die "origin/main not found. Run: git fetch origin main"
-    BASE=$(git merge-base origin/main HEAD)
+    BASE=$(git merge-base origin/main HEAD) || die "no merge-base with origin/main"
     BASE_HASH=$(wasm_hash_at_ref "$BASE")
 
     if [ -z "$BASE_HASH" ]; then

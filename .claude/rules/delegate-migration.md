@@ -113,6 +113,8 @@ cleared. The full flow is in `.claude/rules/contract-upgrade.md`.
 git fetch origin main
 cargo make add-migration                # if the chat delegate WASM changes
 cargo make add-room-contract-migration  # if the room contract WASM changes
+#    A new room-contract row usually needs a river-core version bump, which must
+#    come before step 2: see river-publish.md, Step 2.
 
 # 2. Build new WASMs and copy to all committed locations
 cargo make sync-wasm

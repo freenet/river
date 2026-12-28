@@ -21,16 +21,19 @@ fi
 #   - chat_delegate.wasm -> legacy_delegates.toml. Required here: without the
 #     entry users lose their room data.
 #   - room_contract.wasm -> common/legacy_room_contracts.toml. Only a reminder
-#     here, since an earlier commit on the branch may have added the row. CI's
-#     check-room-contract-migration fails a PR without it.
+#     here; CI's check-room-contract-migration fails a PR without the row.
+# A branch needs each row once, so a registry changed by this commit or by an
+# earlier one on the branch counts.
+BASE=$(git merge-base origin/main HEAD 2>/dev/null || true)
+branch_changes() { git diff --cached --name-only ${BASE:+"$BASE"} -- "$1" 2>/dev/null || true; }
 DELEGATE_STAGED=$(echo "$WASM_FILES" | grep "chat_delegate.wasm" || true)
 ROOM_STAGED=$(echo "$WASM_FILES" | grep "room_contract.wasm" || true)
-ROOM_ROW_STAGED=$(git diff --cached --name-only -- common/legacy_room_contracts.toml 2>/dev/null || true)
+ROOM_ROW=$(branch_changes common/legacy_room_contracts.toml)
 
-if [ -n "$ROOM_STAGED" ] && [ -z "$ROOM_ROW_STAGED" ]; then
-    echo "⚠️  room_contract.wasm is staged without common/legacy_room_contracts.toml."
-    echo "   Unless this branch already added the row, run"
-    echo "   'cargo make add-room-contract-migration' and commit that file too, or CI fails the PR."
+if [ -n "$ROOM_STAGED" ] && [ -z "$ROOM_ROW" ]; then
+    echo "⚠️  room_contract.wasm is staged, but this branch has not changed"
+    echo "   common/legacy_room_contracts.toml. Run 'cargo make add-room-contract-migration'"
+    echo "   and commit that file too, or CI fails the PR."
 fi
 
 if [ -z "$DELEGATE_STAGED" ]; then
@@ -40,10 +43,10 @@ fi
 
 # Allow if commit message contains migration/sync-wasm keywords
 # (We cannot read the commit message in pre-commit, but we can check
-# if legacy_delegates.toml is also staged - a proxy for intentional changes)
-MIGRATION_STAGED=$(git diff --cached --name-only -- legacy_delegates.toml 2>/dev/null || true)
+# if the branch changes legacy_delegates.toml - a proxy for intentional changes)
+MIGRATION=$(branch_changes legacy_delegates.toml)
 
-if [ -n "$MIGRATION_STAGED" ]; then
+if [ -n "$MIGRATION" ]; then
     echo "⚠️  WASM files staged with migration entry - allowing commit."
     exit 0
 fi

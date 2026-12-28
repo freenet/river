@@ -12,9 +12,20 @@ ROOM_ROW=common/legacy_room_contracts.toml
 REMINDER="cargo make add-room-contract-migration"
 
 fails=0
+earlier=""  # files an earlier commit on the branch already changed
 check() { # <name> <expected exit> <reminder: yes|no> <staged files...>
     local name="$1" want="$2" reminder="$3" got=0 out f; shift 3
     rm -rf "$tmp/repo"; git init -q "$tmp/repo"
+    if [ -n "$earlier" ]; then
+        local g=(git -C "$tmp/repo" -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null)
+        "${g[@]}" commit -q --allow-empty -m main
+        "${g[@]}" update-ref refs/remotes/origin/main HEAD
+        for f in $earlier; do
+            mkdir -p "$tmp/repo/$(dirname "$f")"; echo old > "$tmp/repo/$f"
+            "${g[@]}" add "$f"
+        done
+        "${g[@]}" commit -q -m earlier
+    fi
     for f in "$@"; do
         mkdir -p "$tmp/repo/$(dirname "$f")"; echo x > "$tmp/repo/$f"
         git -C "$tmp/repo" add "$f"
@@ -23,7 +34,7 @@ check() { # <name> <expected exit> <reminder: yes|no> <staged files...>
     local reminded=no
     if [[ "$out" == *"$REMINDER"* && "$out" == *"$ROOM_ROW"* ]]; then reminded=yes; fi
     if [ "$got" != "$want" ] || [ "$reminded" != "$reminder" ]; then
-        echo "FAIL: $name: exit $got (want $want), reminder $reminded (want $reminder)"
+        echo "FAIL: $name${earlier:+ (second commit)}: exit $got (want $want), reminder $reminded (want $reminder)"
         printf '%s\n' "$out" | sed 's/^/    /'
         fails=$((fails + 1))
     fi
@@ -41,6 +52,11 @@ check "delegate with its row"              0 no  $DELEGATE $DELEGATE_ROW
 check "delegate without its row"           1 no  $DELEGATE
 check "both WASMs, room row only"          1 no  $DELEGATE $ROOM $ROOM_ROW
 check "both WASMs, no rows"                1 yes $DELEGATE $ROOM
+
+earlier="$DELEGATE $ROOM $DELEGATE_ROW $ROOM_ROW"
+check "both WASMs rebuilt, rows committed" 0 no  $DELEGATE $ROOM
+earlier="$DELEGATE $ROOM"
+check "both WASMs rebuilt, rows missing"   1 yes $DELEGATE $ROOM
 }
 
 [ "$fails" -eq 0 ] || exit 1

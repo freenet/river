@@ -9,7 +9,7 @@
 # older generations to recover a dormant room (freenet/river#292).
 #
 # Usage:
-#   scripts/check-room-contract-migration.sh                         # HEAD vs working tree
+#   scripts/check-room-contract-migration.sh                         # published vs working tree
 #   scripts/check-room-contract-migration.sh --ci BASE_SHA HEAD_SHA  # CI mode: two commits
 set -euo pipefail
 
@@ -93,7 +93,7 @@ else
 
     WORKING_HASH=$(wasm_hash_file "$WASM_PATH")
     git rev-parse -q --verify origin/main >/dev/null || die "origin/main not found. Run: git fetch origin main"
-    BASE=$(git merge-base origin/main HEAD)
+    BASE=$(git merge-base origin/main HEAD) || die "no merge-base with origin/main"
     BASE_HASH=$(wasm_hash_at_ref "$BASE")
 
     if [ -z "$BASE_HASH" ]; then
@@ -121,7 +121,7 @@ else
     echo "Old hash NOT in $TOML_PATH!"
     echo ""
     echo "To fix:"
-    echo "  1. Revert the WASM change: git checkout $BASE -- $WASM_PATH"
+    echo "  1. Revert the WASM change: git checkout $BASE -- $WASM_PATH cli/contracts/room_contract.wasm"
     echo "  2. OR run: cargo make add-room-contract-migration"
     exit 1
 fi

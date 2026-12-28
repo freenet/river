@@ -62,6 +62,17 @@ A change under `common/` often changes both. If you added a row for a WASM that
 Step 3 then leaves byte-identical, remove that new row before committing: the
 registries list only previous generations.
 
+If main has re-keyed since you branched, merge it first: CI compares a PR with
+main's tip.
+
+**A room-contract row usually needs a river-core bump, before Step 3.** The
+registry ships inside river-core, and the riverctl release skips a river-core
+version that is already on crates.io. Without the bump, the new riverctl would
+get the old registry and could not recover rooms left on the outgoing contract.
+Bump the version in the root `Cargo.toml`, the `=` pin in `cli/Cargo.toml`, and
+both `Cargo.lock` and `apps/Cargo.lock`. The bump can re-key the chat delegate
+too; if it does, add that row as well.
+
 ### Step 3: Build New WASMs and Sync
 
 ```bash
@@ -95,7 +106,7 @@ CI fails until you do:
 | If this changed | Update |
 |---|---|
 | `room_contract.wasm` | `common/src/migration.rs`: the length and fingerprint in `registry_values_and_order_are_stable_across_codegen_changes` |
-| `room_contract.wasm` | `cli/Cargo.toml` and `Cargo.lock`: bump riverctl if its version is already on crates.io (`apps/Cargo.lock` too if you bump river-core) |
+| `room_contract.wasm` | `cli/Cargo.toml` and `Cargo.lock`: bump riverctl if its version is already on crates.io |
 | `chat_delegate.wasm` | `ui/src/components/app/chat_delegate.rs`: the hash in `chat_delegate_wasm_is_byte_identical` |
 | `chat_delegate.wasm` | `scripts/legacy-delegate-gate/manifest.txt`: a line for the generation Step 2 added |
 
@@ -107,7 +118,7 @@ b3sum ui/public/contracts/chat_delegate.wasm   # the delegate hash to pin
 ```
 
 None of these edits re-keys anything: neither WASM compiles `migration.rs` (its
-feature is client-only). Bumping river-core does, so do that before Step 3.
+feature is client-only).
 
 ### Step 4: Validate and Test
 
@@ -671,7 +682,7 @@ skill covers the call-site swap, the dual-running period and the parity test.
 
 - **Wrong hash algorithm**: BLAKE3 not SHA256 for CodeHash
 - **Forgetting migration**: Users lose all room data
-- **Not republishing riverctl**: when the room-contract WASM changes, release riverctl too (riverctl does not embed the chat delegate). Bump `cli/Cargo.toml` (and river-core, if it changed) in the PR, then after the UI publish push the `riverctl-v<version>` tag, which publishes river-core before riverctl. Do NOT use `cargo make publish-all` for that: it bumps riverctl a second time, commits on local `main`, and `cargo publish`es riverctl without river-core, which fails whenever riverctl pins a river-core version crates.io does not have yet
+- **Not republishing riverctl**: when the room-contract WASM changes, release riverctl too (riverctl does not embed the chat delegate). Bump `cli/Cargo.toml` (and river-core, if it changed; a new registry row is a change) in the PR, then after the UI publish push the `riverctl-v<version>` tag, which publishes river-core before riverctl. Do NOT use `cargo make publish-all` for that: it bumps riverctl a second time, commits on local `main`, and `cargo publish`es riverctl without river-core, which fails whenever riverctl pins a river-core version crates.io does not have yet
 - **Parameters file**: Always use `published-contract/webapp.parameters` (committed) — determines contract ID
 
 ## Contract ID
