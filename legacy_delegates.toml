@@ -324,3 +324,10 @@ description = "Chat delegate before post-quantum (hybrid X25519 + ML-KEM) room-s
 date = "2026-12-03"
 delegate_key = "d39166581bb0a449ab02f4f0206de646df67c14c4f24aded4ec637d9aff016f7"
 code_hash = "3c8b153cfa419e6096620fb5316a6c99eb0229d6290cc8b76fbeedc7e25fdb31"
+
+[[entry]]
+version = "V43"
+description = "Chat delegate before join events got their own window in the room history (backlog #728)"
+date = "2026-12-27"
+delegate_key = "444be65e715a3e1b334e98b6d6491292dc01f85a2c3f435456f2ecf1dd626898"
+code_hash = "d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b"

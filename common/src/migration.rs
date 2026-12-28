@@ -153,8 +153,11 @@ mod tests {
         // V42 registers the last generation before post-quantum room secrets,
         // published member KEM keys and CBOR byte-string signatures
         // (freenet/river#43, #575).
-        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 42);
-        assert_eq!(&hasher.finalize().to_hex()[..16], "77b28757bd5771a9");
+        //
+        // V43 registers the last generation in which join events shared the
+        // message window, before they got one of their own.
+        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 43);
+        assert_eq!(&hasher.finalize().to_hex()[..16], "b555a02bef9de019");
     }
 
     #[test]

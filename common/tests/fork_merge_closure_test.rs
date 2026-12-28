@@ -234,6 +234,9 @@ struct Stats {
     /// Runs whose forks end holding provisional entries, and provisional bans.
     runs_with_entries: usize,
     runs_with_provisional_bans: usize,
+    /// Fork pairs that differ in the events held while one of them is at its
+    /// event cap: what the event horizon decides.
+    runs_with_a_full_event_window: usize,
     /// `Mode::RichPq`: what the post-quantum records exercised.
     #[cfg(feature = "pq-kem")]
     pq: PqStats,
@@ -273,6 +276,23 @@ struct PqStats {
 
 thread_local! {
     static STATS: RefCell<Stats> = RefCell::new(Stats::default());
+}
+
+thread_local! {
+    static WITH_EVENTS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with some of the generated messages made join events: every one that
+/// comes with a member's record (what a client sends when it accepts an
+/// invitation), and every one at a time divisible by three, whoever its author
+/// (so provisional authors sign events too, which no room keeps). Events have a
+/// window of their own. The random draws are the same with and without, so the
+/// pinned seeds of the plain runs keep their meaning.
+fn with_events<T>(f: impl FnOnce() -> T) -> T {
+    WITH_EVENTS.with(|e| e.set(true));
+    let out = f();
+    WITH_EVENTS.with(|e| e.set(false));
+    out
 }
 
 fn take_stats() -> Stats {
@@ -461,6 +481,7 @@ impl World {
         c
     }
 
+    /// A message, or under [`with_events`] sometimes a join event.
     fn msg(&self, author: Option<usize>, t: u64, text: &str) -> AuthorizedMessageV1 {
         let (author_id, sk) = match author {
             None => (self.owner_id, &self.owner_sk),
@@ -471,7 +492,13 @@ impl World {
                 room_owner: self.owner_id,
                 author: author_id,
                 time: (self.base_time + Duration::from_secs(t)).into(),
-                content: RoomMessageBody::public(text.to_string()),
+                content: if WITH_EVENTS.with(Cell::get)
+                    && (text.starts_with("join ") || t.is_multiple_of(3))
+                {
+                    RoomMessageBody::join_event()
+                } else {
+                    RoomMessageBody::public(text.to_string())
+                },
             },
             sk,
         )
@@ -2631,6 +2658,22 @@ fn endings(mode: Mode, seeds: &[(u64, usize)]) -> Failures {
             if !a.provisional.bans.is_empty() || !b.provisional.bans.is_empty() {
                 s.runs_with_provisional_bans += 1;
             }
+            let events = |s: &ChatRoomStateV1| -> Vec<_> {
+                let held = s.recent_messages.messages.iter();
+                held.filter(|m| m.message.content.is_event())
+                    .map(|m| m.id())
+                    .collect()
+            };
+            let full = |s: &ChatRoomStateV1| {
+                events(s).len()
+                    == s.configuration
+                        .configuration
+                        .max_recent_messages
+                        .div_ceil(2)
+            };
+            if events(&a) != events(&b) && (full(&a) || full(&b)) {
+                s.runs_with_a_full_event_window += 1;
+            }
             #[cfg(feature = "pq-kem")]
             {
                 let held = |s: &ChatRoomStateV1| {
@@ -2852,6 +2895,34 @@ fn extended_forks_converge_and_cleanup_is_idempotent() {
         "{}",
         failures.report("extended", seeds.len())
     );
+}
+
+/// The other modes again with join events among the messages. Joins and other
+/// messages are capped apart, each with its own retention horizon, and each
+/// must merge the same way round whichever fork is short of which.
+#[test]
+fn forks_with_events_converge() {
+    let seeds = default_seeds(seeds_from_env(3));
+    for mode in [
+        Mode::Honest,
+        Mode::Adversarial,
+        Mode::Extended,
+        Mode::Provisional,
+        Mode::Collide,
+        Mode::Rich,
+    ] {
+        let failures = with_events(|| endings(mode, &seeds));
+        let stats = take_stats();
+        assert!(
+            stats.runs_with_a_full_event_window > 0,
+            "{mode:?}: no fork pair was at its event cap: {stats:?}"
+        );
+        assert!(
+            failures.is_empty(),
+            "{}",
+            failures.report(&format!("{mode:?} with events"), seeds.len())
+        );
+    }
 }
 
 /// Honest forks that also rotate secrets, make the room private, post

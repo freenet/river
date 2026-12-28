@@ -6845,12 +6845,16 @@ mod tests {
     /// byte-string signatures, #575): the delegate now builds hybrid-KEM
     /// secret records and links ML-KEM. V42 (`3c8b153c…`) is the outgoing
     /// generation.
+    ///
+    /// Updated for V43 (join events get their own window, river-core 0.7.0 ->
+    /// 0.8.0): the delegate links the room-state code that change edits. V43
+    /// (`d9f64f34…`) is the outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b",
+            "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (add-migration BEFORE rebuilding) and update this pin in the same commit"
@@ -7320,6 +7324,14 @@ mod tests {
 
         impl RiverImportSeam for RecordingSeam {
             fn merge_mentions(&mut self, _log: crate::mentions_log::MentionsLog) {}
+
+            async fn carry_archived_record(
+                &mut self,
+                _from: [u8; 32],
+                _record: crate::components::app::freenet_api::archived_recovery::Record,
+            ) -> Result<(), String> {
+                Ok(())
+            }
 
             async fn merge_rooms(&mut self, _rooms: Rooms, source_rank: u32) -> Result<(), String> {
                 self.room_merges.push(source_rank);

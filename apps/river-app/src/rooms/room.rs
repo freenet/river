@@ -978,7 +978,8 @@ impl LiveRoom {
             usage: Usage {
                 members: self.stored.room_state.members.members.len(),
                 bans: self.stored.room_state.bans.0.len(),
-                messages: self.stored.room_state.recent_messages.messages.len(),
+                // Shown against `max_recent_messages`, which does not count events.
+                messages: self.stored.room_state.recent_messages.non_event_count(),
             },
             secret_version: self.stored.room_state.secrets.current_version,
             name_source: self.unseal(&config.display.name).unwrap_or_default(),

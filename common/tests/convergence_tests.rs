@@ -3122,15 +3122,15 @@ fn lowering_max_recent_messages_from_above_the_work_bound_converges() {
     assert_eq!(lower_max_recent_messages_with_a_stale_peer(1_003, 2), 0);
 }
 
-/// One delta may carry `max(max_recent_messages, 1000)` messages; one more is
-/// rejected. The bound counts the delta as sent, so repeated copies of one
+/// One delta may carry as many messages as a room holds (`max_recent_messages`
+/// and half as many events), or 1000 if that is more; one more is rejected. The bound counts the delta as sent, so repeated copies of one
 /// message suffice.
 #[test]
 fn a_messages_delta_over_the_work_bound_is_rejected() {
     use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 
     for max_recent_messages in [10usize, 1_500] {
-        let bound = max_recent_messages.max(1_000);
+        let bound = (max_recent_messages + max_recent_messages.div_ceil(2)).max(1_000);
         let owner_sk = SigningKey::generate(&mut OsRng);
         let owner_id: MemberId = owner_sk.verifying_key().into();
         let parameters = ChatRoomParametersV1 {

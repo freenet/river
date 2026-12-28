@@ -399,6 +399,51 @@ fn an_entry_with_no_message_is_dropped() {
     );
 }
 
+/// An event says a member joined, which a provisional member has not: theirs is
+/// not kept, and does not hold a place in the room by itself.
+#[test]
+fn a_provisional_members_event_is_not_kept() {
+    let mut room = Room::new(20, 10, Some(policy(4, 7)));
+    let (a, b) = (sk(1), sk(2));
+    let event = |room: &Room, k: &SigningKey, t: u64| {
+        let m = room.msg(k, t, "").message;
+        AuthorizedMessageV1::new(
+            MessageV1 {
+                content: RoomMessageBody::join_event(),
+                ..m
+            },
+            k,
+        )
+    };
+    // Beside a message, only the message is kept.
+    let mut d = room.join_delta(&a, 1, "hello");
+    d.recent_messages
+        .as_mut()
+        .unwrap()
+        .push(event(&room, &a, 2));
+    room.apply(d).unwrap();
+    assert!(room.has_entry(&a));
+    assert_eq!(room.state.recent_messages.messages.len(), 1);
+    assert!(!room.state.recent_messages.messages[0]
+        .message
+        .content
+        .is_event());
+
+    // Alone, nothing of the newcomer is kept.
+    let mut d = room.join_delta(&b, 3, "");
+    d.recent_messages = Some(vec![event(&room, &b, 3)]);
+    room.apply(d).unwrap();
+    assert!(!room.has_entry(&b) && !room.has_msg_by(&b));
+
+    // Once a member, the author's event is kept like anyone's.
+    let invite = room.invite(None, &a.verifying_key());
+    let mut d = room.members_delta(vec![invite]);
+    d.recent_messages = Some(vec![event(&room, &a, 4)]);
+    room.apply(d).unwrap();
+    assert!(room.is_member(&a));
+    assert_eq!(room.state.recent_messages.messages.len(), 2);
+}
+
 #[test]
 fn nothing_is_admitted_without_a_policy_or_in_a_private_room() {
     // No policy: the same delta applies and leaves nothing.

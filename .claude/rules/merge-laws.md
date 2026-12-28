@@ -147,6 +147,29 @@ cleanup removes therefore never takes a member, message or DM slot. A
 member set may exceed `max_members` between the field applies and cleanup;
 nothing reads it there.
 
+## Events have a window of their own
+
+`max_recent_messages` counts only messages that are not events. Beside them a
+room keeps the newest `max_recent_events` events (joins): half as many, rounded
+up. In one shared window a burst of joins in a busy room pushed the
+conversation out of history.
+
+- What decides the window is the message's own signed content
+  (`RoomMessageBody::is_event`), never who the author is or what else the state
+  holds. A sender and a receiver must agree on it, or the sender offers what
+  the receiver drops, for ever.
+- Each window has its own retention horizon in `MessagesSummary` (`horizon`,
+  `event_horizon`), and `merge_may_have_withheld_a_survivor` checks each.
+- The rule is applied in three places that must agree: the member loop's window
+  scan, cleanup step 5b, and the test-only reference `prune_and_cap_members`.
+- A provisional author's event is never kept: it would make which provisional
+  messages the scan takes depend on the members.
+- The event window is also how long a member who has never spoken stays in a
+  busy room, since nothing else of theirs holds their place. Making it much
+  smaller drops silent joiners sooner.
+- The windows do not shield a room from `max_members`: the authors of both can
+  together outnumber it, and that cap goes by invite depth, not by who spoke.
+
 ## The ban cap keeps bans in a fixed order
 
 Over `max_user_bans`, `BansV1::enforce_user_ban_cap` keeps bans greedily in
@@ -252,7 +275,8 @@ hold nothing new for each other does not normalize it.
 
 `common/tests/fork_merge_closure_test.rs` grows pairs of forks (honest,
 adversarial, extended ban shapes, colliding configurations, and the rich mode:
-secrets, private rooms, DMs, purges, pointers) and requires convergence, a
+secrets, private rooms, DMs, purges, pointers; and most of them again with join
+events among the messages) and requires convergence, a
 commutative first exchange, and cleanup and `merge(S, S)` fixpoints after
 every apply and merge. The default seed count is a smoke test. Run
 `FORK_SEEDS=1000` (with `CARGO_PROFILE_TEST_OPT_LEVEL=3`) before merging any

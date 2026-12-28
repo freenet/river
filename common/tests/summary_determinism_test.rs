@@ -168,10 +168,12 @@ fn messages_summary_serialization_is_order_independent() {
     let s_fwd = MessageSummary {
         message_ids: ids_fwd.into_iter().collect(),
         horizon: horizon.clone(),
+        event_horizon: horizon.clone(),
     };
     let s_rev = MessageSummary {
         message_ids: ids_rev.into_iter().collect(),
-        horizon,
+        horizon: horizon.clone(),
+        event_horizon: horizon,
     };
 
     assert_eq!(
@@ -323,6 +325,10 @@ fn top_level_summary_serialization_is_order_independent() {
             horizon: RetentionHorizon::OldestRetained(MessageOrderKey {
                 time: (SystemTime::UNIX_EPOCH + Duration::from_secs(1)).into(),
                 id: MessageId(FastHash(0)),
+            }),
+            event_horizon: RetentionHorizon::OldestRetained(MessageOrderKey {
+                time: (SystemTime::UNIX_EPOCH + Duration::from_secs(2)).into(),
+                id: MessageId(FastHash(1)),
             }),
         };
         let direct_messages = DirectMessagesSummary {
