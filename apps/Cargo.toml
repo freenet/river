@@ -40,6 +40,13 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0db
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "105be317a92eb1f86e0dbf113ab6a39add1231c7" }
 river-app = { path = "river-app" }
 
+# Optimize dependencies in debug and test builds. The view tests draw real screens, and with
+# the font and drawing crates unoptimized a full test run took about an hour of CPU. "*"
+# covers every crate outside this workspace (river-core too), so river-app and river-desktop
+# still compile quickly. Overflow checks and debug assertions stay on.
+[profile.dev.package."*"]
+opt-level = 1
+
 # The signature and hash crates are slow unoptimized, and the room tests verify
 # signatures. Debug and test builds only, as in the root workspace.
 [profile.dev.package.curve25519-dalek]
