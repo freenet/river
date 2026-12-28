@@ -24,14 +24,17 @@ git add -u
 
 If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/contracts/`,
 **do not commit them** unless you have:
-1. Run `cargo make add-migration` to record the old delegate key
+1. Recorded the old key of each WASM that changes, before rebuilding:
+   `cargo make add-migration` for `chat_delegate.wasm`,
+   `cargo make add-room-contract-migration` for `room_contract.wasm`
 2. Run `cargo make sync-wasm` to intentionally rebuild WASMs
 3. Run `cargo make sign-pointer-records` — a rebuilt WASM invalidates River's
    published pointer records, which third parties resolve instead of pinning a
    key and open UI tabs watch to know they must reload (see
    `pointer-records.toml`, #580). CI's `check-pointer-freshness` fails the PR
    if you skip it.
-4. Run `cargo test -p river-core --test migration_test` to validate
+4. Run `cargo test -p river-core --test migration_test` and
+   `cargo test -p river-core --test room_contract_migration_test` to validate
 
 If you see modified WASMs and did NOT intentionally change them (e.g., `cargo make build`
 rebuilt them as a side effect), restore them:
