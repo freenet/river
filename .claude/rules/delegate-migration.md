@@ -22,7 +22,7 @@ migration entry, **users lose all room data**.
 
 ## Quick Reference
 
-1. Record the old key of each WASM that will change:
+1. Record the old key of each WASM that changes:
    - `cargo make add-migration`: computes old delegate key and appends to `legacy_delegates.toml`
    - `cargo make add-room-contract-migration`: appends the old room-contract code hash to `common/legacy_room_contracts.toml`
 2. `cargo make sync-wasm` — builds new WASMs and copies to all committed locations
@@ -32,7 +32,7 @@ migration entry, **users lose all room data**.
 The full sequence, with the pinned test values and pointer records, is under "Upgrade Workflow" below.
 
 **Key rules:**
-- Run `add-migration` and `add-room-contract-migration` BEFORE your changes alter the WASM (stash changes first if needed)
+- Both `add-*` commands record the published WASM (the one at the merge-base with `origin/main`), so they are right before or after a rebuild. Run `git fetch origin main` first
 - **Single source of truth**: `legacy_delegates.toml` and `common/legacy_room_contracts.toml`; never manually edit byte arrays
 - **Both steps use BLAKE3**: `code_hash = BLAKE3(wasm)`, `delegate_key = BLAKE3(code_hash)` — NOT SHA256
 - **Publish both UI and riverctl** when the ROOM-CONTRACT WASM changes: the
@@ -108,13 +108,11 @@ cleared. The full flow is in `.claude/rules/contract-upgrade.md`.
 ## Upgrade Workflow
 
 ```bash
-# 1. BEFORE rebuilding any WASM, record the OLD (currently-committed) hashes.
-#    Both scripts hash the WASM as it sits on disk now, so they must run
-#    before step 2 rebuilds it. If your changes already rebuilt the WASM,
-#    `git checkout HEAD -- ui/public/contracts/ cli/contracts/` first.
-cargo make add-migration
-#    AND, if the room-contract WASM changed, add its old hash too:
-cargo make add-room-contract-migration
+# 1. Record the published hash of each WASM that changes. If step 2 leaves one
+#    byte-identical, remove its new row again.
+git fetch origin main
+cargo make add-migration                # if the chat delegate WASM changes
+cargo make add-room-contract-migration  # if the room contract WASM changes
 
 # 2. Build new WASMs and copy to all committed locations
 cargo make sync-wasm
@@ -126,7 +124,7 @@ cargo make sync-wasm
 #     you skip it.
 cargo make sign-pointer-records
 
-# 2c. Update the values the tests pin (table in river-publish.md, Step 3c).
+# 2c. Update the files in the table in river-publish.md, Step 3c.
 
 # 3. Run migration tests
 cargo test -p river-core --test migration_test
@@ -138,8 +136,8 @@ cargo check -p river-ui --target wasm32-unknown-unknown --features no-sync
 
 # 5. Commit everything
 git add legacy_delegates.toml common/legacy_room_contracts.toml \
-    common/src/migration.rs ui/src/components/app/chat_delegate.rs \
     pointer-records.toml ui/public/contracts/ cli/contracts/
+#    ...and the files from step 2c
 git commit -m "fix: update WASMs with delegate migration entry"
 
 # 6. AFTER the PR merges, from main: publish the re-signed records.
@@ -169,7 +167,7 @@ cargo make publish-pointer-records
 ```
 
 CI's `check-pointer-freshness` fails the PR if a pointed-at WASM changed and no
-new record was signed. So in practice: whenever you run `add-migration`, you
+new record was signed. So in practice: whenever you run either `add-*` command, you
 also need `sign-pointer-records`. See FREENET.md for the integrator-facing side,
 including the scope boundary — **a pointer solves addressing only** and says
 nothing about whether secrets survived the re-key, which is exactly what the
@@ -177,7 +175,7 @@ rest of this file is about.
 
 ## Validation
 
-- **`cargo make check-migration`** — local check: builds delegate WASM and verifies migration entry exists if hash changed
+- **`cargo make check-migration`** — local check: if the delegate WASM differs from the published one, verifies the published hash is in `legacy_delegates.toml` (`cargo make check-room-contract-migration` does the same for the room contract)
 - **`cargo test -p river-core --test migration_test`** — validates TOML entries: correct hex, 32-byte keys, delegate_key = BLAKE3(code_hash)
 - **CI `check-delegate-migration` workflow** — builds base and PR WASMs, verifies old hash is in `legacy_delegates.toml`
 - **CI `check-room-contract-migration` workflow** — verifies a changed room-contract WASM's old hash is in `common/legacy_room_contracts.toml`

@@ -28,14 +28,9 @@ ROOM_STAGED=$(echo "$WASM_FILES" | grep "room_contract.wasm" || true)
 ROOM_ROW_STAGED=$(git diff --cached --name-only -- common/legacy_room_contracts.toml 2>/dev/null || true)
 
 if [ -n "$ROOM_STAGED" ] && [ -z "$ROOM_ROW_STAGED" ]; then
-    echo "⚠️  room_contract.wasm is staged, but common/legacy_room_contracts.toml is not."
-    echo "   CI fails the PR unless that file lists the old WASM's hash. If no earlier"
-    echo "   commit on this branch added it:"
-    echo "     1. Restore the old WASMs (the next step hashes the file on disk):"
-    echo "        git restore --staged --worktree ui/public/contracts/ cli/contracts/"
-    echo "     2. cargo make add-room-contract-migration"
-    echo "     3. cargo make sync-wasm"
-    echo "   See .claude/rules/delegate-migration.md."
+    echo "⚠️  room_contract.wasm is staged without common/legacy_room_contracts.toml."
+    echo "   Unless this branch already added the row, run"
+    echo "   'cargo make add-room-contract-migration' and commit that file too, or CI fails the PR."
 fi
 
 if [ -z "$DELEGATE_STAGED" ]; then
@@ -64,11 +59,9 @@ echo "updating legacy_delegates.toml will break delegate key continuity"
 echo "and cause users to lose room data."
 echo ""
 echo "If this is intentional:"
-echo "  1. Restore the old WASMs (the next step hashes the file on disk):"
-echo "     git restore --staged --worktree ui/public/contracts/ cli/contracts/"
-echo "  2. cargo make add-migration"
-echo "  3. cargo make sync-wasm"
-echo "  4. Stage legacy_delegates.toml alongside the WASMs"
+echo "  1. cargo make add-migration"
+echo "  2. cargo make sync-wasm"
+echo "  3. Stage legacy_delegates.toml alongside the WASMs"
 echo ""
 echo "If this is accidental (e.g., cargo make build rebuilt WASMs):"
 echo "  git restore --staged ui/public/contracts/ cli/contracts/"

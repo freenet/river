@@ -24,7 +24,7 @@ git add -u
 
 If `git status` shows modified `.wasm` files in `ui/public/contracts/` or `cli/contracts/`,
 **do not commit them** unless you have:
-1. Recorded the old key of each WASM that changes, before rebuilding:
+1. Recorded the old key of each WASM that changes:
    `cargo make add-migration` for `chat_delegate.wasm`,
    `cargo make add-room-contract-migration` for `room_contract.wasm`
 2. Run `cargo make sync-wasm` to intentionally rebuild WASMs

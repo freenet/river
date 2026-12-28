@@ -885,7 +885,7 @@ exec scripts/publish-pointer-records.sh --node-port "$POINTER_NODE_PORT" --point
 ''']
 
 [tasks.add-migration]
-description = "Add migration entry for currently committed delegate WASM"
+description = "Add migration entry for the published delegate WASM"
 script = '''
 #!/bin/bash
 set -e
@@ -904,7 +904,7 @@ description = "Check if room-contract WASM changed and a registry entry is neede
 script = ["scripts/check-room-contract-migration.sh"]
 
 [tasks.add-room-contract-migration]
-description = "Add registry entry for currently committed room-contract WASM (#292)"
+description = "Add registry entry for the published room-contract WASM (#292)"
 script = '''
 #!/bin/bash
 set -e
@@ -944,13 +944,7 @@ echo "  - print a reminder when room_contract.wasm is staged without"
 echo "    common/legacy_room_contracts.toml (CI fails the PR if the row is missing)"
 echo ""
 echo "  This prevents accidental key changes that break room data."
-echo "  See .claude/rules/wasm-safety.md for details."
-echo ""
-echo "  To intentionally update WASMs:"
-echo "    1. cargo make add-migration                (if chat_delegate.wasm changes)"
-echo "       cargo make add-room-contract-migration  (if room_contract.wasm changes)"
-echo "    2. cargo make sync-wasm"
-echo "    3. Stage the registry files alongside the WASMs"
+echo "  To update WASMs intentionally, follow .claude/rules/delegate-migration.md."
 '''
 
 [tasks.clippy]

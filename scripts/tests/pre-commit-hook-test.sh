@@ -32,6 +32,7 @@ check() { # <name> <expected exit> <reminder: yes|no> <staged files...>
 # shellcheck disable=SC2086  # $ROOM is two paths
 {
 check "no WASM"                            0 no  README.md
+check "unrelated WASM"                     0 no  cli/contracts/freenet_shortkey_v1.wasm
 check "room contract without its row"      0 yes $ROOM
 check "room contract with its row"         0 no  $ROOM $ROOM_ROW
 check "both WASMs, delegate row only"      0 yes $DELEGATE $ROOM $DELEGATE_ROW
