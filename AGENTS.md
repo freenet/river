@@ -114,14 +114,14 @@ Freenet share links in message text render as links to the reader's own node. `u
 
 **The publish counter `published-contract/contract-version.txt` only moves forward.** `cargo make sign-webapp` increments it. Commit the bump even when the publish reports a failure: re-using a version forked the site on 2026-08-04.
 
-Check what is live (needs `fdev` and a running node; prints a version or fails):
+Check what is live (needs `fdev` and a running node, port 7509 unless `WS_API_PORT` is set; prints a version or fails):
 
 ```bash
 scripts/live-web-version.sh
 git fetch -q origin main && git show origin/main:published-contract/contract-version.txt
 ```
 
-If the live number is higher, a publish's counter PR has not merged yet: do not publish from `main` until it has.
+If the live number is higher, a publish's counter PR has not merged yet: do not publish from `main` until it has. If it is lower, this node may just not have the newest state yet: wait and read again, and never republish because of it.
 
 ## PRs
 

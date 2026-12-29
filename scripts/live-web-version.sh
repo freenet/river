@@ -21,6 +21,8 @@ fail() {
     exit 1
 }
 
+[[ $# -eq 0 ]] || fail "takes no arguments; to ask a node on another port, set WS_API_PORT."
+
 work="$(mktemp -d)" || fail "mktemp failed."
 trap 'rm -rf "$work"' EXIT
 
@@ -29,7 +31,7 @@ timeout -k 5 70 fdev network execute get "$contract_id" --timeout 60 \
     -o "$work/state" >"$work/log" 2>&1 || {
     rc=$?
     cat "$work/log" >&2
-    fail "could not read the contract from the node (exit $rc)."
+    fail "could not read the contract from the node (exit $rc; 124 means no answer within 70 s)."
 }
 
 # The state starts with an 8-byte metadata length, then CBOR metadata:

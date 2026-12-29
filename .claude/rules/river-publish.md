@@ -176,6 +176,7 @@ The bumped counter lands through a small PR, like #686 and #701.
 # failure is not evidence the state did not land.
 scripts/live-web-version.sh                  # what the node serves now...
 cat published-contract/contract-version.txt  # ...and what you just signed
+# Live number lower? Wait and read again; do not republish ("Version policy").
 git switch -c chore/publish-counter-$(cat published-contract/contract-version.txt)
 git add published-contract/contract-version.txt
 git commit -m "chore(publish): bump webapp contract version to $(cat published-contract/contract-version.txt)"
