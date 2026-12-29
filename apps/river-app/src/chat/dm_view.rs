@@ -228,6 +228,12 @@ impl DmUi {
         self.open.is_some()
     }
 
+    /// The room and peer of each thread the rail lists, in its order.
+    pub(super) fn rail_keys(&self) -> impl Iterator<Item = (&str, &str)> {
+        let rows = self.rows.iter().take(RAIL_MAX);
+        rows.map(|r| (r.room.as_str(), r.peer_key.as_str()))
+    }
+
     /// The open thread's room and peer, as `(room key, peer uid)`.
     pub fn open_key(&self) -> Option<(&str, &str)> {
         self.open.as_ref().map(|(r, p)| (r.as_str(), p.as_str()))
@@ -801,10 +807,7 @@ fn inbox_row(t: &UnreadThread, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
-            s.chat.overview_open_dm(&room, &peer);
-            s.chat.settle_inbox_focus(tx);
-        })
+        .on_press(move |s: &mut RiverApp| s.chat.overview_open_dm(&room, &peer))
         .child(
             col()
                 .grow(1.0)
@@ -1077,7 +1080,7 @@ impl Chat {
     /// [`Chat::back_from_dm`] by Escape.
     pub(super) fn escape_dm(&mut self, tx: &mut rune::Tx) {
         self.back_from_dm();
-        self.settle_inbox_focus(tx);
+        self.focus_inbox_row(tx);
     }
 
     /// Back to the room that was open.
@@ -1347,11 +1350,12 @@ fn header(chat: &Chat, shown: &Shown<'_>, narrow: bool, p: &Palette, k: &Kit) ->
     let back = if chat.inbox_return {
         super::overview::back_button("dm-back", p)
     } else {
-        Button::new("Back")
+        let button = Button::new("Back")
             .variant(ButtonVariant::Ghost)
-            .on_press(|s: &mut RiverApp| s.chat.back_from_dm())
+            .on_press(|_: &mut RiverApp| {})
             .build(k)
-            .key("dm-back")
+            .key("dm-back");
+        super::overview::pressed(button, |s, _| s.chat.back_from_dm())
     };
     row()
         .key("dm-header")

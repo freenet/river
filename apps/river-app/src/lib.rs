@@ -3938,10 +3938,9 @@ pub fn spec() -> AppSpec<RiverApp> {
                 return true;
             }
             ev.key == rune::Key::Escape && {
-                let covered = s.chat.room_covered();
                 let acted = s.chat.escape();
-                if acted && covered {
-                    s.chat.settle_inbox_focus(tx);
+                if acted {
+                    s.chat.focus_inbox_row(tx);
                 }
                 acted
             }
@@ -4011,6 +4010,9 @@ pub fn self_install_app(
 pub const SELF_INSTALL_SIZE: (f32, f32) = (560.0, 520.0);
 
 pub fn view(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
+    // When the focused control goes away or is disabled, nothing has the keyboard. By default rune
+    // gives it to a neighbour, often a sidebar button, which the next Enter or Space presses.
+    cx.no_focus_rescue();
     // The theme of this frame: the Appearance setting, or the system's when it says so.
     chat::style::set_dark(s.chat.theme().dark(cx.system_dark()));
     let mut frame = chat::zoom::apply(&s.chat, cx, |cx| screen(s, cx));

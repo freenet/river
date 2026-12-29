@@ -622,3 +622,83 @@ fn escape_from_a_thread_to_the_room_leaves_the_keyboard_nowhere_else() {
     assert_eq!(open_room(&rt), Some(OPEN));
     assert_eq!(focused(&rt), None);
 }
+
+#[test]
+fn the_plain_back_button_leaves_the_keyboard_nowhere() {
+    let space = Key::Text(" ".into());
+    for with in [None, Some(space), Some(Key::Enter), Some(Key::Escape)] {
+        let (mut rt, peer) = thread_from_the_inbox();
+        rt.update(move |s, _| assert!(s.chat.open_dm(OPEN, &peer)));
+        settle(&mut rt);
+        assert!(!rt.state.chat.leads_to_inbox());
+        match with.clone() {
+            None => press(&mut rt, "dm-back"),
+            Some(k) => press_with(&mut rt, "dm-back", k),
+        }
+        assert_eq!(open_room(&rt), Some(OPEN), "{with:?}");
+        assert_eq!(focused(&rt), None, "{with:?}");
+    }
+}
+
+#[test]
+fn a_thread_still_sending_holds_no_keyboard_until_the_answer() {
+    let (mut rt, peer) = thread_from_the_inbox();
+    let uid = peer.clone();
+    rt.update(move |s, _| {
+        // As from the rail: the inbox then goes back to it.
+        assert!(s.chat.open_dm(OPEN, &uid));
+        s.chat.dm_write("hello");
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Enter);
+    let ticket = rt.state.chat.dm_waiting_ticket().expect("it is sending");
+    assert_eq!(focused(&rt), None, "the box is off");
+    key(&mut rt, Key::Enter);
+    key(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.chat.dm.is_open());
+    assert!(!rt.state.chat.dm_is_archived(OPEN, &peer));
+
+    chord(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("overview-row-room-00"));
+    key(&mut rt, Key::Escape);
+    assert!(rt.state.chat.dm.is_open());
+    assert_eq!(focused(&rt), None);
+    key(&mut rt, Key::Enter);
+    assert!(!rt.state.chat.dialog_open_for_test());
+    rt.update(move |s, _| {
+        s.chat.dm_sent(OPEN, &peer, ticket, Ok(()));
+    });
+    settle(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("dm-composer-field"));
+}
+
+#[test]
+fn several_threads_can_be_archived_and_brought_back_in_turn_by_keyboard() {
+    let mut rt = dm::app();
+    dm::give(&mut rt, dm::empty_rooms());
+    let mut snap = dm::conversation().snapshot(true);
+    let first: i64 = dm::peer_key().parse().unwrap();
+    for n in 1..=2 {
+        let mut t = (*snap.threads[0]).clone();
+        t.peer_key = (first + n).to_string();
+        snap.threads.push(std::sync::Arc::new(t));
+    }
+    dm::give(&mut rt, snap);
+    settle(&mut rt);
+    for (prefix, name) in [("dm-archive-", "archive"), ("dm-unarchive-", "un-archive")] {
+        if name == "un-archive" {
+            rt.update(|s, _| s.chat.dm_archived_toggle());
+            settle(&mut rt);
+        }
+        let rows = dm::keys_with(&rt, prefix);
+        assert_eq!(rows.len(), 3, "{name}");
+        // The middle one, then the last, so both the next row and the one before are used.
+        press_with(&mut rt, &rows[1], Key::Enter);
+        assert_eq!(focused(&rt).as_ref(), Some(&rows[2]), "{name}");
+        press_with(&mut rt, &rows[2], Key::Enter);
+        assert_eq!(focused(&rt).as_ref(), Some(&rows[0]), "{name}");
+        press_with(&mut rt, &rows[0], Key::Enter);
+        assert_eq!(focused(&rt), None, "{name}: none is left");
+        assert!(dm::keys_with(&rt, prefix).is_empty(), "{name}");
+    }
+}

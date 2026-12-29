@@ -311,6 +311,15 @@ impl Chat {
         true
     }
 
+    /// An archive button was pressed. That can lead back to the inbox.
+    fn dm_archive_pressed(&mut self, room: &str, peer: &str, tx: &mut rune::Tx) {
+        let was = self.overview;
+        self.dm_archive(room, peer);
+        if !was && tx.focus_visible() {
+            self.focus_inbox_row(tx);
+        }
+    }
+
     /// Take the thread out of the archive, whatever its cutoff: Un-archive, and Undo. The thread
     /// is back on the rail at once. False when archiving is off or it is not archived.
     pub fn dm_unarchive(&mut self, room: &str, peer: &str) -> bool {
@@ -392,6 +401,17 @@ pub(super) fn section_shown(dm: &DmUi, rows: usize) -> bool {
     rows > 0 || dm.archive.count() > 0 || dm.archive.undo_showing()
 }
 
+/// The thread after `this` in a list, or the one before when it is the last.
+fn beside<'a>(
+    list: impl Iterator<Item = (&'a str, &'a str)>,
+    this: (&str, &str),
+) -> Option<(String, String)> {
+    let list: Vec<_> = list.collect();
+    let i = list.iter().position(|k| *k == this)?;
+    let (room, peer) = list.get(i + 1).or_else(|| list.get(i.checked_sub(1)?))?;
+    Some(((*room).to_owned(), (*peer).to_owned()))
+}
+
 /// A row's archive button: always there, so it can be reached with the keyboard and found by
 /// touch.
 pub(super) fn row_button(
@@ -414,11 +434,14 @@ pub(super) fn row_button(
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::ARCHIVE, 15.0).color(p.text_muted));
     let button = super::overview::pressed(button, move |s, tx| {
-        let covered = s.chat.room_covered();
-        s.chat.dm_archive(&room, &peer);
-        if covered {
-            s.chat.settle_focus_after_press(tx);
+        // By keyboard, on to the next row, so several can be archived in turn.
+        let next = beside(s.chat.dm.rail_keys(), (&room, &peer));
+        if tx.focus_visible()
+            && let Some((room, peer)) = next
+        {
+            tx.focus(format!("dm-archive-{room}-{peer}"), true);
         }
+        s.chat.dm_archive_pressed(&room, &peer, tx);
     });
     match blocked {
         Some(why) => button.help(why).disabled(true).opacity(0.45),
@@ -573,7 +596,6 @@ pub(super) fn fold_out(chat: &Chat, p: &Palette) -> Vec<El> {
             );
             out.push(rune::memo(row_key, version, || {
                 let (room, peer) = (l.room.clone(), l.peer.clone());
-                let (r2, p2) = (l.room.clone(), l.peer.clone());
                 row()
                     .w_full()
                     .px(10.0)
@@ -591,25 +613,26 @@ pub(super) fn fold_out(chat: &Chat, p: &Palette) -> Vec<El> {
                                     .truncate(),
                             ),
                     )
-                    .child(
+                    .child(super::overview::pressed(
                         text_button(
                             format!("dm-unarchive-{}-{}", l.room, l.peer),
                             "Un-archive",
                             p.accent,
-                            move |s: &mut RiverApp| {
-                                s.chat.dm_unarchive(&room, &peer);
-                            },
+                            |_| {},
                         )
-                        .focusable(true)
-                        .label(format!("Un-archive conversation with {}", l.name))
-                        .on_key(move |s: &mut RiverApp, ev, _| {
-                            let enter = ev.key == rune::Key::Enter;
-                            if enter {
-                                s.chat.dm_unarchive(&r2, &p2);
+                        .label(format!("Un-archive conversation with {}", l.name)),
+                        move |s, tx| {
+                            // As the rail's archive button.
+                            let rows = listed(&s.chat);
+                            let keys = rows.iter().map(|l| (&*l.room, &*l.peer));
+                            if tx.focus_visible()
+                                && let Some((room, peer)) = beside(keys, (&room, &peer))
+                            {
+                                tx.focus(format!("dm-unarchive-{room}-{peer}"), true);
                             }
-                            enter
-                        }),
-                    )
+                            s.chat.dm_unarchive(&room, &peer);
+                        },
+                    ))
             }));
         }
     }
@@ -632,8 +655,8 @@ pub(super) fn header_action(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> 
     let press = move |s: &mut RiverApp, tx: &mut rune::Tx| {
         if archived {
             s.chat.dm_unarchive(&room, &peer);
-        } else if s.chat.dm_archive(&room, &peer) {
-            s.chat.settle_focus_after_press(tx);
+        } else {
+            s.chat.dm_archive_pressed(&room, &peer, tx);
         }
     };
     let mut action = if narrow {
@@ -654,9 +677,7 @@ pub(super) fn header_action(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> 
             .build(k)
             .key("dm-archive")
     };
-    // Not Enter, as other buttons do: while a message is being sent its box is off, rune hands the
-    // keyboard to this button, and a second Enter would archive the thread.
-    action = action.focusable(true).on_press_tx(press);
+    action = super::overview::pressed(action, press);
     action = action.help(block.unwrap_or(name));
     if block.is_some() {
         action = action.disabled(true).opacity(0.45);

@@ -316,33 +316,14 @@ impl Chat {
         (at_top && !empty).then(|| "inbox-list".to_owned())
     }
 
-    /// Give the keyboard a place once a key has opened or closed the inbox or a thread: what had
-    /// it is no longer drawn, and rune would hand it to a neighbour, such as a sidebar button.
-    pub(crate) fn settle_inbox_focus(&self, tx: &mut Tx) {
+    /// A key has led to the inbox: give the keyboard to its row ([`Chat::inbox_focus`]). Does
+    /// nothing when the inbox is not open. After a click no row takes it, so the arrows scroll.
+    pub(crate) fn focus_inbox_row(&self, tx: &mut Tx) {
         if self.overview {
             match self.inbox_focus() {
                 Some(row) => tx.focus(row, true),
                 None => tx.blur(),
             }
-            return;
-        }
-        let in_box = if self.dm.is_open() {
-            self.dm.box_focused()
-        } else {
-            self.composer.focused
-        };
-        if !in_box {
-            tx.blur();
-        }
-    }
-
-    /// [`Chat::settle_inbox_focus`] for a button, which may have been clicked: the inbox's list
-    /// then takes no focus, so the arrows scroll it.
-    pub(super) fn settle_focus_after_press(&self, tx: &mut Tx) {
-        if self.overview && !tx.focus_visible() {
-            tx.blur();
-        } else {
-            self.settle_inbox_focus(tx);
         }
     }
 
@@ -654,7 +635,9 @@ pub(super) fn back_button(key: &'static str, p: &Palette) -> El {
         .child(label("Inbox", st::SMALL_STRONG, p.text_secondary));
     pressed(button, |s, tx| {
         s.chat.back_to_inbox();
-        s.chat.settle_focus_after_press(tx);
+        if tx.focus_visible() {
+            s.chat.focus_inbox_row(tx);
+        }
     })
 }
 
@@ -686,10 +669,7 @@ fn overview_row(r: &OverviewRow, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
-            s.chat.overview_open(&key, reveal.as_deref());
-            s.chat.settle_inbox_focus(tx);
-        })
+        .on_press(move |s: &mut RiverApp| s.chat.overview_open(&key, reveal.as_deref()))
         .child(
             col()
                 .grow(1.0)
@@ -790,13 +770,9 @@ fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
+        .on_press(move |s: &mut RiverApp| {
             s.chat
-                .open_mention(&room, &message, std::time::Instant::now());
-            // Else the row unfolded or folded, and keeps the keyboard.
-            if !s.chat.overview {
-                s.chat.settle_inbox_focus(tx);
-            }
+                .open_mention(&room, &message, std::time::Instant::now())
         })
         // The dot's place is kept on a read row, so the text lines up.
         .child({

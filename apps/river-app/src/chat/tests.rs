@@ -7609,8 +7609,8 @@ mod rune_bump {
     /// only one. Opened by a key (the quick switcher, a notification) while the composer has the
     /// keyboard, the thread's box takes it and Escape gives it back to the composer; Rune's
     /// focus agrees at each step. Opened by a click on its row the composer has already lost
-    /// the keyboard to the click, so nothing is handed back and nothing has it, instead of the
-    /// sidebar control Rune would pick (`Chat::settle_inbox_focus`).
+    /// the keyboard to the click, so nothing is handed back and nothing has it
+    /// (`Cx::no_focus_rescue` in `view`).
     #[test]
     fn a_dm_thread_takes_the_keyboard_and_gives_it_back_as_documented() {
         use super::super::dm_view_tests as dm;

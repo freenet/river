@@ -215,8 +215,8 @@ impl Chat {
         if super::overview::is_chord(ev) {
             let was = self.overview;
             self.overview_chord(std::time::Instant::now());
-            if self.overview != was {
-                self.settle_inbox_focus(tx);
+            if !was {
+                self.focus_inbox_row(tx);
             }
             return true;
         }
