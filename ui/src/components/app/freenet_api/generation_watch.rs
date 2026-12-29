@@ -2135,7 +2135,7 @@ mod tests {
     /// try there, visible or hidden.
     #[test]
     fn a_fresh_page_waits_out_the_node_refresh_window() {
-        assert!(MIN_PAGE_AGE_MS > 30_000);
+        const { assert!(MIN_PAGE_AGE_MS > 30_000) };
         for base in [visible(1_000), hidden(1_000)] {
             let i = Inputs {
                 page_age_ms: 2_000,
@@ -2265,7 +2265,7 @@ mod tests {
         assert_eq!(notice(back, visible(10)), Some(Notice::Manual));
         // Away long enough: it reloads.
         let (away, _) = step(back, hidden(20));
-        assert_eq!(step(away, hidden(20 + HIDDEN_DELAY_MIN_MS)).1, true);
+        assert!(step(away, hidden(20 + HIDDEN_DELAY_MIN_MS)).1);
     }
 
     /// Review of #792: the driver re-issued the reload every tick until the
@@ -2322,10 +2322,12 @@ mod tests {
     /// whatever the socket looks like (a closing socket can look open).
     #[test]
     fn a_page_the_shell_is_replacing_never_reconnects() {
-        assert!(
-            RELOAD_STUCK_MS >= 60_000,
-            "must outlast a slow genuine reload"
-        );
+        const {
+            assert!(
+                RELOAD_STUCK_MS >= 60_000,
+                "must outlast a slow genuine reload"
+            )
+        };
         let posted = Phase::Reloading {
             started_ms: 0,
             posted_ms: Some(1_000),
@@ -2637,7 +2639,7 @@ mod tests {
         );
         let due = state.phase.due_ms().expect("a plan");
         assert!(due >= 5_007 + RETRY_DELAYS_MS[0], "backoff lost: due {due}");
-        assert_eq!(step(state.phase, visible(5_000 + COUNTDOWN_MS)).1, false);
+        assert!(!step(state.phase, visible(5_000 + COUNTDOWN_MS)).1);
     }
 
     /// Every target move re-plans, not only the first. A page that has spent

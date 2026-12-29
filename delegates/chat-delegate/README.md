@@ -133,5 +133,5 @@ See [private-rooms.md](../../.claude/rules/private-rooms.md).
 **Any change that alters `chat_delegate.wasm` changes the delegate key.**
 That covers this crate, the parts of `common/` it compiles in, and the root `Cargo.lock`.
 Without a migration entry, users lose their rooms.
-Run `cargo make add-migration` before you rebuild, and follow [delegate-migration.md](../../.claude/rules/delegate-migration.md).
+Record the published key with `cargo make add-migration`, and follow [delegate-migration.md](../../.claude/rules/delegate-migration.md).
 A new storage key also needs migration probes: see "Adding new storage keys" in [river-publish.md](../../.claude/rules/river-publish.md).

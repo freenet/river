@@ -131,8 +131,8 @@ mod tests {
         assert!(retry.contains("hasn't reached your node"), "{retry}");
         let (first, ..) = banner_text(Notice::Countdown { secs: 15 });
         assert!(first.contains("Reloading in 15s"), "{first}");
-        assert_eq!(banner_text(Notice::Reloading).1, false);
-        assert_eq!(banner_text(Notice::Reloading).2, false);
+        assert!(!banner_text(Notice::Reloading).1);
+        assert!(!banner_text(Notice::Reloading).2);
         assert!(banner_text(Notice::Manual).2);
         let (offline, not_now, reload) = banner_text(Notice::Offline);
         assert!(offline.contains("reconnect"), "{offline}");

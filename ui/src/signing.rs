@@ -654,6 +654,21 @@ pub async fn sign_encrypted_secret_with_fallback(
     .await
 }
 
+/// Sign upgrade bytes with delegate, falling back to local signing if delegate fails
+/// or has a stale key.
+pub async fn sign_upgrade_with_fallback(
+    room_key: RoomKey,
+    upgrade_bytes: Vec<u8>,
+    fallback_key: &SigningKey,
+) -> Signature {
+    delegate_sign_or_fallback(
+        sign_upgrade(room_key, upgrade_bytes.clone()),
+        &upgrade_bytes,
+        fallback_key,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,19 +1072,4 @@ mod tests {
         let removed = remove_unverifiable_messages(&mut state, &params);
         assert_eq!(removed, 0);
     }
-}
-
-/// Sign upgrade bytes with delegate, falling back to local signing if delegate fails
-/// or has a stale key.
-pub async fn sign_upgrade_with_fallback(
-    room_key: RoomKey,
-    upgrade_bytes: Vec<u8>,
-    fallback_key: &SigningKey,
-) -> Signature {
-    delegate_sign_or_fallback(
-        sign_upgrade(room_key, upgrade_bytes.clone()),
-        &upgrade_bytes,
-        fallback_key,
-    )
-    .await
 }

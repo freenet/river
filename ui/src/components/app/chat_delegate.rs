@@ -3,7 +3,6 @@ use crate::room_data::{RoomData, RoomSlot, RoomsMeta};
 use dioxus::logger::tracing::{debug, error, info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
-use freenet_scaffold::ComposableState;
 use freenet_stdlib::client_api::ClientRequest::DelegateOp;
 use freenet_stdlib::client_api::DelegateRequest;
 use freenet_stdlib::prelude::{
@@ -1317,6 +1316,7 @@ static ENSURE_SUBSCRIPTION_SENT: std::sync::LazyLock<Mutex<HashMap<RoomKey, Requ
 ///    reconnecting — yet the node-side subscription may have died while
 ///    suspended). This path does NOT route through `Connect`, so it re-arms
 ///    on its own.
+///
 /// Clearing here rather than in `ConnectionLost` covers both, including the
 /// refresh-only wake path that never emits a `ConnectionLost`.
 ///
@@ -3124,7 +3124,7 @@ mod tests {
     /// delegate write actually happens against a stored `Tombstone`.
     #[test]
     fn a_ranked_resurrection_survives_into_the_delegate_write() {
-        use crate::room_data::{MergeAuthority, MergeRanks, Rooms};
+        use crate::room_data::{MergeAuthority, Rooms};
 
         let vk = SigningKey::from_bytes(&[23u8; 32]).verifying_key();
         let local = crate::room_data::test_minimal_room_data(vk);
@@ -4254,10 +4254,12 @@ mod tests {
              burst: small enough not to pad the new-user cold-load, large enough to \
              keep the #397 anti-flash margin over RTT for delegate-bump migrators"
         );
-        assert!(
-            LOAD_IDLE_MS < LOAD_HARD_MAX_MS,
-            "idle window must stay well below the last-resort hard-max backstop"
-        );
+        const {
+            assert!(
+                LOAD_IDLE_MS < LOAD_HARD_MAX_MS,
+                "idle window must stay well below the last-resort hard-max backstop"
+            )
+        };
     }
 
     /// freenet/river#397 Codex review 5: the UNIVERSAL backstop resolves EVERY
@@ -6857,7 +6859,7 @@ mod tests {
             "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
-             (add-migration BEFORE rebuilding) and update this pin in the same commit"
+             (cargo make add-migration) and update this pin in the same commit"
         );
     }
 
@@ -8287,7 +8289,7 @@ fn now_ms() -> f64 {
 /// could be arbitrarily long. Writing early is always correct and only costs
 /// I/O, so every non-finite or negative case resolves to "write now".
 fn should_defer_cache_only_save(elapsed_ms: f64) -> bool {
-    elapsed_ms.is_finite() && elapsed_ms >= 0.0 && elapsed_ms < ROOM_SNAPSHOT_MIN_INTERVAL_MS
+    elapsed_ms.is_finite() && (0.0..ROOM_SNAPSHOT_MIN_INTERVAL_MS).contains(&elapsed_ms)
 }
 
 /// Hash of the room's UNRECOVERABLE fields — everything persisted EXCEPT the
@@ -9528,10 +9530,10 @@ pub(crate) fn entries_not_held(
             let Ok(room) = ed25519_dalek::VerifyingKey::from_bytes(&e.room_owner_vk) else {
                 return true;
             };
-            !cache
+            cache
                 .by_token
                 .get(&(room, e.recipient, e.purge_token))
-                .is_some_and(|held| held.timestamp >= e.timestamp)
+                .is_none_or(|held| held.timestamp < e.timestamp)
         })
         .collect()
 }

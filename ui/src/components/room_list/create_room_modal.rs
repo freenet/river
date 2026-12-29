@@ -163,7 +163,7 @@ pub fn CreateRoomModal() -> Element {
     });
 
     // Create, or first ask about an open room.
-    let mut submit = move |_| {
+    let submit = move |_| {
         let open =
             crate::util::open_admission::OPEN_ACTIONS_ENABLED && anyone_can_join() && !is_private();
         if open && !room_name.read().is_empty() {

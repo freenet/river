@@ -432,6 +432,7 @@ struct ArchivedEntry {
 /// - Entry's `(room, peer)` absent from `hidden` → present.
 /// - Entry's `last_inbound_ts > hidden_at_ts` → present (newer message
 ///   revived the thread, regardless of direction).
+///
 /// The comparison is INBOUND-only (issue freenet/river#526): archive means
 /// "hidden until the peer writes again". Our own outbound sends revive the
 /// thread through the unconditional `unhide_dm_thread` in `do_send` /

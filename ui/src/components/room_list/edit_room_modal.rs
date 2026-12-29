@@ -1234,7 +1234,7 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
         MAX_JOIN_DIFFICULTY_BITS,
     };
     let config_error = use_signal(|| None::<String>);
-    let mut note = use_signal(|| None::<String>);
+    let note = use_signal(|| None::<String>);
     let mut confirming = use_signal(|| None::<RaidQuestion>);
     let Some(current) = config
         .public_admission

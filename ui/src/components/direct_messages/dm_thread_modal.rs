@@ -2386,7 +2386,7 @@ mod tests {
     /// load-bearing rather than belt-and-braces.
     ///
     /// Routing it through the cutoff-gated `unhide_dm_thread_if_dm_is_newer`
-    /// - the "consistency" refactor - would make replying stop reviving
+    /// (the "consistency" refactor) would make replying stop reviving
     /// archived threads entirely, with a green suite: at that moment the
     /// thread's inbound clock is by construction at or below the cutoff.
     #[test]

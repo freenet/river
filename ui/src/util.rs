@@ -1355,7 +1355,7 @@ let id = ar"\"; // n();
         let msg = "That moment when you...\u{1F440}\u{1F440}\u{1F440}!";
         let result = truncate_str(msg, 30);
         assert_eq!(result, "That moment when you...👀");
-        assert!(!std::panic::catch_unwind(|| truncate_str(msg, 30)).is_err());
+        assert!(std::panic::catch_unwind(|| truncate_str(msg, 30)).is_ok());
     }
 
     #[test]

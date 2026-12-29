@@ -947,8 +947,10 @@ echo "  This prevents accidental key changes that break room data."
 echo "  To update WASMs intentionally, follow .claude/rules/delegate-migration.md."
 '''
 
+# build-tailwind first, for the same reason as test-ui.
 [tasks.clippy]
 description = "Run clippy on all packages"
+dependencies = ["build-tailwind"]
 command = "cargo"
 args = ["clippy", "--manifest-path", "./Cargo.toml", "--workspace", "--all-targets", "--", "-D", "warnings"]
 

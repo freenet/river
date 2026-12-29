@@ -117,6 +117,9 @@ pub fn JoinWithCodeModal(is_active: Signal<bool>) -> Element {
                     "This browser cannot scan QR codes. Paste the code instead.".to_string(),
                 ));
             });
+            // Needed in the wasm build, where the scan follows. `clippy --fix`
+            // runs on the host build, where nothing does, and would remove it.
+            #[allow(clippy::needless_return)]
             return;
         }
         #[cfg(target_arch = "wasm32")]
