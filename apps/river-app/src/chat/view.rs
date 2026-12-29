@@ -84,7 +84,6 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
         super::settings::dialog(chat, narrow, win_h, &k, &mut layer);
     }
     super::switcher::switcher_dialog(chat, &k, &mut layer);
-    super::overview::overview_dialog(chat, &k, &mut layer);
     {
         let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
         super::discover::discover_dialog(chat, win_h, &k, &mut layer);
@@ -96,7 +95,16 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let Some(room) = chat.room() else {
         return finish(screen.child(no_rooms(chat, &p)), layer);
     };
-    // A direct-message thread takes the conversation's place and the members panel's.
+    // Over whatever fills the main pane: the quick switcher opens it from any of them.
+    if let Some(uid) = &chat.member_modal {
+        super::member_modal::member_modal(chat, room, uid, &k, &mut layer);
+    }
+    // The inbox, or a direct-message thread, takes the conversation's place and the members
+    // panel's.
+    if chat.overview {
+        screen = screen.child(super::overview::page(chat, &p, &k));
+        return finish(screen, layer);
+    }
     if chat.dm.is_open() {
         screen = screen.child(super::dm_view::thread_pane(chat, narrow, &p, &k));
         return finish(screen, layer);
@@ -104,9 +112,6 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
     // The composer's field grows with the draft, and the search panel gives way to it.
     let field_h = cx.layout_with("composer-field", |r| r[3]).unwrap_or(24.0);
-    if let Some(uid) = &chat.member_modal {
-        super::member_modal::member_modal(chat, room, uid, &k, &mut layer);
-    }
     if let Some(open) = &chat.notify_dialog
         && let Some(room) = chat.rooms().iter().find(|r| &r.key == open)
     {
@@ -825,9 +830,6 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
         });
     let width = if narrow { ROOMS_NARROW_W } else { ROOMS_W };
     let mut list = col().key("room-list").gap(2.0).px(10.0).pb(10.0);
-    if !chat.rooms().is_empty() {
-        list = list.child(super::overview::entry(chat, p));
-    }
     // One Tab stop for the rooms, on the open one; Up and Down move among them without opening.
     let mut rooms = col()
         .key("room-rows")
@@ -836,7 +838,7 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
         .w_full()
         .gap(2.0);
     for room in chat.rooms() {
-        // While a direct-message thread is open, no room is the one in front.
+        // While a direct-message thread or the inbox is open, no room is the one in front.
         let selected = chat.visible_room().is_some_and(|r| r.key == room.key);
         rooms = rooms.child(room_row(room, chat.badge_of(room), selected, width, p));
     }
@@ -877,6 +879,13 @@ fn rooms(chat: &Chat, logo: Option<&Pixels>, narrow: bool, p: &Palette, k: &Kit)
         .h_full()
         .fill(p.rail)
         .child(brand)
+        // Not a room: above their heading, and always in view.
+        .children((!chat.rooms().is_empty()).then(|| {
+            row()
+                .w_full()
+                .px(10.0)
+                .child(super::overview::entry(chat, p))
+        }))
         .child(heading)
         .child(
             list.scroll(ScrollSpec {

@@ -1,4 +1,4 @@
-//! The inbox: what is recorded as a mention, when it counts as read, and the dialog, driven as a
+//! The inbox: what is recorded as a mention, when it counts as read, and the page, driven as a
 //! person drives it.
 
 use rune::{Key, KeyEvent, Mods, Runtime};
@@ -609,7 +609,52 @@ fn going_to_a_mention_in_another_room_does_not_read_the_one_at_its_end() {
     }
 }
 
-// The dialog -------------------------------------------------------------------------------
+// The page ---------------------------------------------------------------------------------
+
+#[test]
+fn what_arrives_in_the_covered_room_is_read_only_once_the_inbox_closes() {
+    let mut rt = app(rooms(OPEN, |_| {}));
+    chord(&mut rt, 'i');
+    let mut news = with(OPEN, &[("a", 1, true)]);
+    news.iter_mut().find(|r| r.key == OPEN).unwrap().unread = 1;
+    rt.update(move |s, _| show(&mut s.chat, news));
+    settle(&mut rt);
+    let unread = |rt: &Runtime<RiverApp>| rt.state.chat.room().unwrap().unread;
+    assert_eq!(rt.state.chat.room().unwrap().key, OPEN);
+    assert_eq!(unread(&rt), 1, "the inbox covers it");
+    assert_eq!(log(&rt.state.chat), [("a", false)]);
+    assert!(
+        rt.find(&format!("overview-row-{OPEN}")).is_some(),
+        "the inbox lists it"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(unread(&rt), 0);
+    assert_eq!(log(&rt.state.chat), [("a", true)]);
+}
+
+#[test]
+fn a_mention_covered_before_it_was_seen_stays_unread() {
+    let mut rt = app(rooms(OPEN, |_| {}));
+    rt.update(|s, _| show(&mut s.chat, with(OPEN, &[("a", 1, true)])));
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("msg-a").is_some(), "on screen");
+    assert_eq!(log(&rt.state.chat), [("a", false)], "for a moment");
+    chord(&mut rt, 'i');
+    // Even while the history is still held as drawn.
+    rt.update(|s, _| {
+        for now in [100.0, 101.0, 102.0] {
+            s.chat.read_mentions_on_screen(true, now);
+        }
+    });
+    settle(&mut rt);
+    assert_eq!(log(&rt.state.chat), [("a", false)]);
+}
 
 #[test]
 fn a_click_on_a_mention_goes_to_it_and_leaves_the_others() {
@@ -693,6 +738,7 @@ fn the_chord_opens_the_inbox_and_escape_gives_the_keyboard_back() {
     assert!(rt.state.chat.overview && !rt.state.chat.composer.focused);
     assert_eq!(rt.state.chat.overview_tab, Tab::Unread);
     // A held key repeats the chord.
+    rt.update(|s, _| s.chat.inbox_chord_at = Some(std::time::Instant::now()));
     chord(&mut rt, 'i');
     assert!(rt.state.chat.overview);
     press(&mut rt, "inbox-tab-mentions");

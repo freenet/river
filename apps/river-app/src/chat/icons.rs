@@ -107,6 +107,12 @@ pub static CHEVRON_DOWN: Icon = Icon {
     body: r#"<path d="M3.5 6 8 10.5 12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+pub static CHEVRON_LEFT: Icon = Icon {
+    name: "river-chevron-left",
+    view: 16.0,
+    body: r#"<path d="M10 3.5 5.5 8 10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub static CHEVRON_UP: Icon = Icon {
     name: "river-chevron-up",
     view: 16.0,

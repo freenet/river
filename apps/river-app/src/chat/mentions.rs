@@ -310,7 +310,7 @@ impl Chat {
     /// whether to look again soon.
     pub fn read_mentions_on_screen(&mut self, in_front: bool, now: f64) -> (bool, bool) {
         let covered = !in_front
-            || self.dm.is_open()
+            || self.room_covered()
             || self.modal_dialog_open()
             || self.invite_picker_open()
             || self.switcher.is_some()

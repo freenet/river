@@ -3373,9 +3373,9 @@ fn a_link_in_the_header_description_opens_the_page_not_the_dialog() {
 #[test]
 fn the_room_name_opens_the_details_from_the_keyboard() {
     let mut rt = render(connected(), WINDOW_SIZE);
-    // Tab reaches the name (after the Do not disturb row, the connection dot and the room
-    // list's one stop); Space presses it, as it does any button.
-    for _ in 0..5 {
+    // Tab reaches the name (after the Do not disturb row, the connection dot, the inbox and the
+    // room list's one stop); Space presses it, as it does any button.
+    for _ in 0..6 {
         key(&mut rt, Key::Tab);
         if rt
             .elements()
@@ -6777,7 +6777,6 @@ const KIT_DIALOGS: &[(&str, &str, &str, Option<&str>)] = &[
 /// Dialogs with nothing to press: only the X and Escape close them.
 const KIT_DIALOGS_NO_FOOTER: &[(&str, &str)] = &[
     ("chat-notification-modes", "notify"),
-    ("chat-overview", "overview"),
     ("chat-switcher", "switcher"),
     ("chat-settings", "settings"),
 ];
@@ -7610,10 +7609,8 @@ mod rune_bump {
     /// only one. Opened by a key (the quick switcher, a notification) while the composer has the
     /// keyboard, the thread's box takes it and Escape gives it back to the composer; Rune's
     /// focus agrees at each step. Opened by a click on its row the composer has already lost
-    /// the keyboard to the click, so nothing is handed back and Rune puts the keyboard on the
-    /// control it can (see the assertion: the "Change node" link when the connection is not
-    /// live, the connection pill when it is), which River's flag also reports as not the
-    /// composer.
+    /// the keyboard to the click, so nothing is handed back and nothing has it
+    /// (`Cx::no_focus_rescue` in `view`).
     #[test]
     fn a_dm_thread_takes_the_keyboard_and_gives_it_back_as_documented() {
         use super::super::dm_view_tests as dm;
@@ -7651,19 +7648,7 @@ mod rune_bump {
         settle_frames(&mut rt);
         assert!(rt.find("dm-thread").is_none());
         assert!(!rt.state.chat.composer.focused);
-        // Rune puts the keyboard on a control of the footer's connection row, and which one
-        // follows from the source: the quiet "Change node" link exists in every state but a
-        // live connection, and then the pill is the row's only control.
-        let expected = match rt.state.chat.source {
-            crate::chat::Source::Node(crate::chat::LinkStatus::Live) => "connection-pill",
-            _ => "node-change",
-        };
-        assert_eq!(
-            rune_focus(&mut rt).as_deref(),
-            Some(expected),
-            "source {:?}",
-            rt.state.chat.source
-        );
+        assert_eq!(rune_focus(&mut rt), None);
         assert_composer_focus_agrees(&mut rt, "after a click-opened thread closes");
     }
 
@@ -8022,6 +8007,27 @@ fn the_open_room_is_reported_read_up_to_its_newest_message_once() {
         s.chat
             .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
     });
+    assert_eq!(read_reports(&mut rt), ["424242".to_owned()]);
+}
+
+#[test]
+fn a_room_the_inbox_covers_is_not_reported_read_until_it_closes() {
+    let mut rt = node_rooms(|_| {});
+    read_reports(&mut rt);
+    rt.update(|s, _| assert!(s.chat.open_overview()));
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut next = room.messages.last().unwrap().clone();
+    next.key = "424242".into();
+    next.pending = None;
+    room.messages.push(next);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
+    });
+    assert!(read_reports(&mut rt).is_empty(), "nobody saw it");
+    rt.update(|s, _| s.chat.close_overview());
     assert_eq!(read_reports(&mut rt), ["424242".to_owned()]);
 }
 

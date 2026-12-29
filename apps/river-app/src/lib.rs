@@ -1960,6 +1960,26 @@ fn inbox_mentions_scene(s: &mut RiverApp) {
         .open_mention("design-crew", "gone", std::time::Instant::now());
 }
 
+/// The inbox with more unread rooms than the window holds.
+fn inbox_long_scene(s: &mut RiverApp) {
+    connect(s);
+    s.chat.edit_rooms(|rooms| {
+        let template = rooms[0].clone();
+        for i in 1..=30 {
+            let mut r = template.clone();
+            r.key = format!("extra-room-{i}");
+            r.name = format!("Extra room number {i}");
+            r.unread = i;
+            rooms.push(r);
+        }
+    });
+    for i in 1..=30 {
+        let mode = rooms::modes::NotificationMode::All;
+        s.chat.set_mode(&format!("extra-room-{i}"), mode);
+    }
+    s.chat.toggle_overview();
+}
+
 enum DiscoverScene {
     List,
     Empty,
@@ -3233,6 +3253,16 @@ pub const SCENES: &[Scene] = &[
     ("chat-overview", |s| overview_scene(s, false)),
     ("chat-overview-empty", |s| overview_scene(s, true)),
     ("chat-inbox-mentions", inbox_mentions_scene),
+    ("chat-inbox-long", inbox_long_scene),
+    ("chat-inbox-long-narrow", inbox_long_scene),
+    ("chat-inbox-light", |s| {
+        inbox_mentions_scene(s);
+        s.chat.set_theme(chat::style::Mode::Light);
+    }),
+    ("chat-inbox-opened", |s| {
+        overview_scene(s, false);
+        s.chat.overview_open("rust-help", None);
+    }),
     // Discover rooms, opened from the button beside Create room: Atlas's listed rooms with the
     // search box and tag chips; no rooms listed yet (also what an index Atlas never published
     // shows); the network failing, with Retry; still asking; and the narrow window.
@@ -3907,7 +3937,13 @@ pub fn spec() -> AppSpec<RiverApp> {
             if s.chat.history_arrow(ev, tx) {
                 return true;
             }
-            ev.key == rune::Key::Escape && s.chat.escape()
+            ev.key == rune::Key::Escape && {
+                let acted = s.chat.escape();
+                if acted {
+                    s.chat.focus_inbox_row(tx);
+                }
+                acted
+            }
         }),
         ..AppSpec::new("River", WINDOW_SIZE, RiverApp::detached, view)
     }
@@ -3974,6 +4010,9 @@ pub fn self_install_app(
 pub const SELF_INSTALL_SIZE: (f32, f32) = (560.0, 520.0);
 
 pub fn view(s: &RiverApp, cx: &mut Cx<RiverApp>) -> El {
+    // When the focused control goes away or is disabled, nothing has the keyboard. By default rune
+    // gives it to a neighbour, often a sidebar button, which the next Enter or Space presses.
+    cx.no_focus_rescue();
     // The theme of this frame: the Appearance setting, or the system's when it says so.
     chat::style::set_dark(s.chat.theme().dark(cx.system_dark()));
     let mut frame = chat::zoom::apply(&s.chat, cx, |cx| screen(s, cx));
@@ -7708,10 +7747,10 @@ mod tests {
     fn the_room_lists_entry_opens_the_overview_with_the_unread_rooms_and_not_the_muted_one() {
         let board = rune::clipboard::memory();
         let mut rt = overview_rooms(&board);
-        assert!(rt.find("overview-dialog").is_none());
+        assert!(rt.find("inbox-page").is_none());
         press(&mut rt, "overview-open");
         assert!(rt.state.chat.overview);
-        assert!(rt.find("overview-dialog").is_some());
+        assert!(rt.find("inbox-page").is_some());
         assert!(rt.find("overview-row-rust-help").is_some());
         assert!(rt.find("overview-row-design-crew").is_some());
         assert!(rt.find("overview-row-family").is_none(), "Family is muted");
@@ -7766,7 +7805,7 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_does_not_open_over_another_dialog_or_the_switcher() {
+    fn the_overview_does_not_open_under_the_switcher_which_opens_over_it() {
         let board = rune::clipboard::memory();
         let mut rt = overview_rooms(&board);
         rt.on_key = spec().on_key;
@@ -7775,11 +7814,12 @@ mod tests {
         rt.key(bare(rune::Key::Escape));
         settle(&mut rt);
         press(&mut rt, "overview-open");
-        rt.update(|s, _| {
-            s.chat.pin_chord_time(None);
-            assert!(!s.chat.switcher_chord(std::time::Instant::now()));
-        });
+        open_switcher(&mut rt);
+        assert!(rt.state.chat.switcher.is_some());
+        rt.key(bare(rune::Key::Escape));
+        settle(&mut rt);
         assert!(rt.state.chat.switcher.is_none());
+        assert!(rt.state.chat.overview, "Escape closed only the switcher");
     }
 
     #[test]
@@ -7917,28 +7957,18 @@ mod tests {
         assert_eq!(rt.state.chat.unread_total(), 0);
     }
 
-    /// The dialog takes Escape itself; no window-level handler is installed here, so this is
-    /// the dialog's own path.
     #[test]
-    fn escape_closes_the_overview_through_the_dialog() {
+    fn escape_goes_back_from_the_overview_to_the_room() {
         let board = rune::clipboard::memory();
         let mut rt = overview_rooms(&board);
+        rt.on_key = spec().on_key;
         press(&mut rt, "overview-open");
-        assert!(rt.find("overview-dialog").is_some());
+        assert!(rt.find("inbox-page").is_some());
         rt.key(bare(rune::Key::Escape));
         settle(&mut rt);
         assert!(!rt.state.chat.overview);
-        assert!(rt.find("overview-dialog").is_none());
-    }
-
-    /// The window-level Escape leaves an open overview to the dialog.
-    #[test]
-    fn the_window_level_escape_does_not_act_while_the_overview_is_open() {
-        let board = rune::clipboard::memory();
-        let mut rt = overview_rooms(&board);
-        press(&mut rt, "overview-open");
-        rt.update(|s, _| assert!(!s.chat.escape()));
-        assert!(rt.state.chat.overview);
+        assert!(rt.find("inbox-page").is_none());
+        assert!(rt.find("composer-field").is_some());
     }
 
     /// The per-frame hook that applies a staged scroll is `sync_unread`, which `spec().poll`

@@ -310,12 +310,9 @@ fn the_arrows_do_not_scroll_while_the_composer_has_focus() {
 #[test]
 fn the_arrows_do_not_scroll_behind_a_dialog() {
     type Open = fn(&mut RiverApp);
-    let dialogs: [(&str, Open); 5] = [
+    let dialogs: [(&str, Open); 4] = [
         ("Keyboard shortcuts", |s| {
             s.chat.open_shortcuts();
-        }),
-        ("Inbox", |s| {
-            s.chat.toggle_overview();
         }),
         ("Settings", |s| {
             s.chat.open_settings();

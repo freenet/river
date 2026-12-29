@@ -240,7 +240,7 @@ impl Chat {
         if !self.rooms.iter().any(|r| r.key == key) {
             return false;
         }
-        self.overview_open(key, known.then_some(message));
+        self.open_room_at(key, known.then_some(message));
         if !window_active {
             // A window that was hidden, minimised or in the background has not laid the room
             // out yet, even when it was the open room.

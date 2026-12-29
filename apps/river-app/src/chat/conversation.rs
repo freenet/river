@@ -33,7 +33,7 @@ const GUTTER: f32 = 60.0;
 const BODY_MAX_W: f32 = 604.0;
 /// The history and composer column, centred on a wide window: the web UI's
 /// `.conversation-column` (`60px + 76ch + 24px`).
-const COLUMN_MAX_W: f32 = GUTTER + BODY_MAX_W + 24.0;
+pub(super) const COLUMN_MAX_W: f32 = GUTTER + BODY_MAX_W + 24.0;
 /// The height the header's description is cut to while it is one line. Inline code and emoji
 /// make a line a little taller than plain words, so it counts as more than one line only from
 /// half as much again.
@@ -187,6 +187,9 @@ fn header(chat: &Chat, room: &Room, narrow: bool, heights: Heights, p: &Palette,
         .pl(20.0)
         .pr(12.0)
         .gap(16.0)
+        .children(chat.inbox_return.then(|| {
+            super::overview::back_button("inbox-back", p).mt(if tall { 6.0 } else { 0.0 })
+        }))
         .child(info);
     header = if tall {
         header.items_start()

@@ -370,6 +370,7 @@ fn a_chosen_room_opens_through_the_notification_click_path_and_closes_the_overvi
     assert!(s.open_message("r2", ""));
     assert_eq!(s.chat.room().unwrap().key, "r2");
     assert!(!s.chat.overview);
+    assert!(!s.chat.leads_to_inbox(), "it was not opened from the inbox");
     assert!(
         !s.open_message("gone", ""),
         "a room that has gone opens nothing"

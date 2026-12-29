@@ -544,24 +544,19 @@ mod tests {
     }
 
     #[test]
-    fn the_overview_and_the_background_dialog_do_not_open_over_each_other() {
+    fn the_overview_does_not_open_under_the_background_dialog() {
         let mut chat = chat_with(Fake::new(true));
         chat.set_rooms(crate::chat::example::data().rooms);
         chat.open_background();
         assert!(
             !chat.toggle_overview(),
-            "the overview does not open over it"
+            "the overview does not open under it"
         );
         assert!(!chat.overview);
         chat.close_background();
         assert!(chat.toggle_overview());
-        assert!(!chat.escape(), "Escape belongs to the overview's dialog");
-        assert!(
-            !chat.toggle_switcher(),
-            "the switcher does not open over it"
-        );
-        assert!(chat.switcher.is_none());
         assert!(chat.toggle_overview(), "the same call closes it");
+        assert!(!chat.overview);
     }
 
     #[test]

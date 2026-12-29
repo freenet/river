@@ -153,7 +153,9 @@ impl Chat {
     /// `tx.instant()` so Rune preserves the unpinned scroll position (Rune's `reading` branch
     /// already clears `WidthHold` for unpinned viewports).
     pub(crate) fn commit_zoom(&self, tx: &mut rune::Tx) {
-        let pinned = if self.dm.open.is_some() {
+        let pinned = if self.overview {
+            false
+        } else if self.dm.open.is_some() {
             self.dm.at_bottom
         } else {
             self.at_bottom && !self.scroll_memory.has_pending_restore()
