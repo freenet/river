@@ -374,13 +374,13 @@ impl Scanner {
             delta.facts_changed |= self.facts.deleted.insert((key, id.clone()));
         }
 
-        // The same rule the unread badge uses: no marker, or one that rolled
-        // out of the room, leaves everything unread.
-        let first_unread = room
-            .last_read_message_id
-            .as_ref()
-            .and_then(|marker| recent.messages.iter().position(|m| m.id() == *marker))
-            .map_or(0, |at| at + 1);
+        // The same rule the unread badge uses: no marker, or one that places
+        // nothing, leaves everything unread.
+        let first_unread = crate::room_data::read_marker_position(
+            &recent.messages,
+            room.last_read_message_id.as_ref(),
+        )
+        .map_or(0, |at| at + 1);
         // Whether the marker was set before the messages this scan finds came. It
         // was not on the first look, nor when a merge of another copy of the
         // room brought them together with a marker further on.

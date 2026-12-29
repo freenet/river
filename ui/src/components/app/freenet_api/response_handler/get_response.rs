@@ -564,6 +564,7 @@ pub async fn handle_get_response(
                             previous_contract_key: None,
                             rekey_merge: Default::default(),
                             own_purges: Default::default(),
+                            read_ahead: Default::default(),
                             invitation_secrets: std::collections::BTreeMap::new(),
                         }
                     });

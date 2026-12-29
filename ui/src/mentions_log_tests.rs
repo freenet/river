@@ -87,6 +87,7 @@ fn room(messages: Vec<AuthorizedMessageV1>) -> RoomData {
         previous_contract_key: None,
         rekey_merge: Default::default(),
         own_purges: Default::default(),
+        read_ahead: Default::default(),
         invitation_secrets: std::collections::BTreeMap::new(),
     }
 }
@@ -164,6 +165,20 @@ fn a_message_behind_the_read_marker_is_recorded_as_read() {
         .map(|i| (i.message.clone(), !i.is_unread()))
         .collect();
     assert_eq!(read, [(new.id(), false), (old.id(), true)]);
+}
+
+/// Backlog 1286: a marker on a message dated ahead is last in the room whatever
+/// was read, so it does not say the mentions before it were.
+#[test]
+fn a_read_marker_dated_ahead_reads_no_mention() {
+    let now = river_core::SignedTime::now().secs();
+    let (old, ahead) = (mention(now - 60), says(OWNER, now + 6 * 3600, "fast clock"));
+    let mut data = room(vec![old, ahead.clone()]);
+    data.last_read_message_id = Some(ahead.id());
+    let mut log = MentionsLog::default();
+    record(&mut Scanner::default(), &rooms(data), &mut log);
+    assert_eq!(log.items.len(), 1);
+    assert!(log.items[0].is_unread());
 }
 
 /// The user's complaint: a room read to its newest message, and a mention that

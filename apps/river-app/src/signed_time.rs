@@ -41,6 +41,17 @@ pub fn now() -> SystemTime {
 /// or hostile clock cannot pull later normal sends into the future.
 pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
 
+/// How far past this device's clock a message may claim to be and still hold a room's read marker:
+/// the web UI's `AHEAD_TOLERANCE` (`ui/src/util/send_time.rs`), so both judge a marker alike.
+pub const AHEAD_TOLERANCE: Duration = Duration::from_secs(60);
+
+/// Whether a message stamped `time` is dated ahead of `now`: it sorts after every message that
+/// arrives until its time comes, so a read marker on it says nothing about what was read.
+pub fn is_ahead(time: river_core::SignedTime, now: river_core::SignedTime) -> bool {
+    now.checked_add(AHEAD_TOLERANCE)
+        .is_some_and(|limit| time > limit)
+}
+
 /// Latest timestamp (`whole_millis(now) + SEND_FUTURE_CAP`) that may influence a send at `now`.
 pub fn send_cap(now: SystemTime) -> river_core::SignedTime {
     let now = whole_millis(now);

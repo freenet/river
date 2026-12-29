@@ -37,6 +37,16 @@
 //! web UI stored after this app read the room is not moved back: messages are compared by their
 //! place in the room's order, `(time, id)` ([`MessageOrderKey`]), found in the messages this app
 //! holds and in the slot's own copy of the room.
+//!
+//! **Never on a message dated ahead.** A message whose sender's clock runs fast is last in the room
+//! until its claimed time comes, and everything that arrives until then sorts before it. This app
+//! never puts the marker on one more than [`AHEAD_TOLERANCE`](crate::signed_time::AHEAD_TOLERANCE)
+//! ahead, and one found there (an earlier build put it there) counts as not found, here and in
+//! `LiveRoom::read_to`, as in the web UI: everything is unread until the room is read again,
+//! which puts the marker back on a message it can be trusted on. Known limits: if the room is not
+//! read before the claimed time comes, the marker counts again and covers what arrived until then;
+//! and "ahead" is by each device's own clock, so one with a wrong clock can disagree with the
+//! others about a marker and store its own.
 
 use ciborium::Value;
 use river_core::room_state::message::{MessageId, MessageOrderKey};
@@ -50,31 +60,35 @@ pub const MARKER_FIELD: &str = "last_read_message_id";
 pub type Known = Vec<MessageOrderKey>;
 
 /// Where `id` stands in the room: from the messages this app holds, else from the slot's copy.
+/// None for a message dated ahead of this device's clock: its place says nothing.
 fn place(
     id: &MessageId,
     known: &[MessageOrderKey],
     slot: &[MessageOrderKey],
 ) -> Option<MessageOrderKey> {
-    known.iter().chain(slot).find(|k| &k.id == id).cloned()
+    let now = river_core::SignedTime::now();
+    known
+        .iter()
+        .chain(slot)
+        .find(|k| &k.id == id)
+        .filter(|k| !crate::signed_time::is_ahead(k.time, now))
+        .cloned()
 }
 
 /// Whether `candidate` is strictly further along than `held`, as the web UI's
 /// `furthest_read_marker` decides it: further in the room's order wins; one that is not found
-/// loses to one that is; with neither found nothing is further (the held one stays).
+/// loses to one that is, and is never further, even than no marker.
 pub fn is_further(
     candidate: &MessageId,
     held: Option<&MessageId>,
     known: &[MessageOrderKey],
     slot: &[MessageOrderKey],
 ) -> bool {
-    let Some(held) = held else {
-        return true;
+    let Some(candidate) = place(candidate, known, slot) else {
+        return false;
     };
-    match (place(candidate, known, slot), place(held, known, slot)) {
-        (Some(c), Some(h)) => c > h,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
+    held.and_then(|held| place(held, known, slot))
+        .is_none_or(|held| candidate > held)
 }
 
 /// `current` (a stored `Present` slot, as a `GetVersionedResponse` gave it) with its read marker

@@ -474,6 +474,13 @@ pub struct Room {
     /// How far the node has the room as read. `None` when it was never read: `unread` is then 0
     /// without meaning "all read".
     pub read_to: Option<ReadTo>,
+    /// Messages (by key) dated ahead of this device's clock when the room was read from the node
+    /// ([`crate::signed_time::is_ahead`]). They come last in `messages` whatever arrives, so the
+    /// read position is never put on one: it would cover what arrives until its time comes.
+    pub ahead: std::collections::BTreeSet<String>,
+    /// Those of them seen on this device: they are read one by one, and are never in `unread`.
+    /// Kept for this session only.
+    pub seen_ahead: std::collections::BTreeSet<String>,
     /// The messages (by key) their authors deleted, as far as the room still knows.
     pub deleted: std::collections::BTreeSet<String>,
     /// Why you can't send here, if you can't: the composer says it instead of taking text.
@@ -760,17 +767,22 @@ impl Room {
 
     /// How many of the newest `unread` messages from others mention you or reply to yours:
     /// the unread count of a room in "Mentions & replies only" mode.
-    ///
-    /// The node says how many messages are unread, not which, so they are taken to be the
-    /// newest ones from others.
     pub fn unread_for_me(&self, unread: usize) -> usize {
+        self.newest_unread(unread)
+            .filter(|m| self.is_for_me(m))
+            .count()
+    }
+
+    /// The newest `unread` messages from others, newest first. The node says how many messages
+    /// are unread, not which, so they are taken to be these; one in `seen_ahead` is read.
+    pub fn newest_unread(&self, unread: usize) -> impl Iterator<Item = &Message> {
         self.messages
             .iter()
             .rev()
-            .filter(|m| m.author != self.me && m.pending.is_none())
+            .filter(|m| {
+                m.author != self.me && m.pending.is_none() && !self.seen_ahead.contains(&m.key)
+            })
             .take(unread)
-            .filter(|m| self.is_for_me(m))
-            .count()
     }
 
     /// How many messages in the room someone else wrote: the most `unread` can honestly be.
@@ -1086,6 +1098,8 @@ mod tests {
             me_full_id: 1,
             unread: 0,
             read_to: None,
+            ahead: Default::default(),
+            seen_ahead: Default::default(),
             deleted: Default::default(),
             send_block: None,
             rejoin: None,

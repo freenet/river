@@ -1105,6 +1105,194 @@ fn a_room_read_here_counts_unread_from_where_it_was_read() {
     assert_eq!(unread(&chat), 2);
 }
 
+/// Backlog 1286. Six hours in message time.
+const AHEAD: u32 = 6 * 60;
+
+/// The example rooms with the private one ending in a message `AHEAD` of the returned clock, and
+/// that room's index. Everything else in it is older than the clock.
+fn rooms_with_a_future_message() -> (Vec<super::Room>, usize, u32) {
+    let mut rooms = super::example::data().rooms;
+    let i = rooms.iter().position(|r| r.key == PRIVATE_ROOM).unwrap();
+    let now = rooms[i].messages.iter().map(|m| m.time).max().unwrap() + 10;
+    add_from_other(&mut rooms[i], "future", now + AHEAD);
+    rooms[i].ahead.insert("future".into());
+    (rooms, i, now)
+}
+
+/// A message by someone else at `time`, put where the room's order puts it.
+fn add_from_other(room: &mut super::Room, key: &str, time: u32) {
+    let mut m = room
+        .messages
+        .iter()
+        .find(|m| m.author != room.me)
+        .unwrap()
+        .clone();
+    m.id = 9_000 + room.messages.len() as u32;
+    m.key = key.into();
+    m.time = time;
+    let at = room.messages.partition_point(|x| x.time <= time);
+    room.messages.insert(at, m);
+}
+
+#[test]
+fn a_message_after_a_read_future_dated_one_counts_as_unread() {
+    let mut chat = node_chat().chat;
+    chat.set_window_front(true);
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    let newest_honest = rooms[i].messages[rooms[i].messages.len() - 2].key.clone();
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now);
+    chat.set_at_bottom(true);
+    chat.select(PRIVATE_ROOM);
+    // The node is told of the newest message that is not dated ahead.
+    let told: Vec<Action> = chat
+        .reported
+        .iter()
+        .filter(|c| c.room == PRIVATE_ROOM)
+        .map(|c| c.action.clone())
+        .collect();
+    assert_eq!(
+        told,
+        vec![Action::MarkRead {
+            up_to: newest_honest
+        }]
+    );
+    let other = rooms
+        .iter()
+        .find(|r| r.key != PRIVATE_ROOM)
+        .unwrap()
+        .key
+        .clone();
+    chat.select(&other);
+    let unread = |c: &super::Chat| {
+        let room = c.rooms().iter().find(|r| r.key == PRIVATE_ROOM).unwrap();
+        let keys: Vec<String> = room
+            .newest_unread(room.unread)
+            .map(|m| m.key.clone())
+            .collect();
+        assert_eq!(keys.len(), room.unread);
+        keys
+    };
+    // The node still counts the future one, which it was not told of: it was read here.
+    rooms[i].unread = 1;
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now + 1);
+    assert_eq!(unread(&chat), Vec::<String>::new());
+    // Arrivals sort before it, and count.
+    add_from_other(&mut rooms[i], "a1", now + 1);
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now + 1);
+    assert_eq!(unread(&chat), ["a1"]);
+    add_from_other(&mut rooms[i], "a2", now + 2);
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now + 2);
+    assert_eq!(unread(&chat), ["a2", "a1"]);
+    // Its time coming changes nothing.
+    rooms[i].ahead.clear();
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now + AHEAD + 1);
+    assert_eq!(unread(&chat), ["a2", "a1"]);
+}
+
+/// A sender's clock a few seconds fast can put a message in the next minute. The room says it is
+/// not dated ahead, so it is read and reported as any other.
+#[test]
+fn a_message_in_the_next_minute_is_reported_read_like_any_other() {
+    let mut chat = node_chat().chat;
+    chat.set_window_front(true);
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    rooms[i].messages.pop();
+    rooms[i].ahead.clear();
+    add_from_other(&mut rooms[i], "fast", now + 1);
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now);
+    chat.set_at_bottom(true);
+    chat.select(PRIVATE_ROOM);
+    let told = chat.reported.iter().rfind(|c| c.room == PRIVATE_ROOM);
+    assert_eq!(
+        told.map(|c| c.action.clone()),
+        Some(Action::MarkRead {
+            up_to: "fast".into()
+        })
+    );
+}
+
+/// The open room in a window that is away: what was missed stays counted when "Mark as read" is
+/// pressed on a future-dated message, which is last in the room whatever came after it.
+#[test]
+fn mark_as_read_on_a_future_dated_message_keeps_what_the_window_missed() {
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    let mut s = node_chat();
+    s.chat.show_node_rooms(
+        rooms.clone(),
+        Some(PRIVATE_ROOM),
+        super::LinkStatus::Live,
+        now,
+    );
+    add_from_other(&mut rooms[i], "a1", now);
+    s.chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, now);
+    s.missed = (PRIVATE_ROOM.to_owned(), 2);
+    s.mark_read_through(PRIVATE_ROOM, "future");
+    assert_eq!(s.missed.1, 2);
+    // The newest of the others does say that nothing is left.
+    s.mark_read_through(PRIVATE_ROOM, "a1");
+    assert_eq!(s.missed.1, 0);
+}
+
+/// The tolerance ends inside a minute, so a message within it and one dated ahead can share that
+/// minute, with an arrival between them.
+#[test]
+fn an_arrival_in_the_minute_of_a_future_dated_message_counts() {
+    let mut chat = node_chat().chat;
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    let at = rooms[i].messages.len() - 1;
+    rooms[i].messages[at].time = now + 1;
+    let mut fast = rooms[i].messages[at].clone();
+    fast.key = "fast".into();
+    rooms[i].messages.insert(at, fast);
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now);
+    chat.select(PRIVATE_ROOM);
+    let other = rooms.iter().find(|r| r.key != PRIVATE_ROOM).unwrap();
+    chat.select(&other.key.clone());
+    let mut arrival = rooms[i].messages[at].clone();
+    arrival.key = "a1".into();
+    rooms[i].messages.insert(at + 1, arrival);
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now + 1);
+    let room = chat.rooms().iter().find(|r| r.key == PRIVATE_ROOM).unwrap();
+    assert_eq!(room.unread, 1);
+}
+
+#[test]
+fn mark_as_read_on_a_future_dated_message_reads_only_that_one() {
+    let mut chat = node_chat().chat;
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    // The notification showed the future-dated message; `a1` arrived after it.
+    add_from_other(&mut rooms[i], "a1", now);
+    let shown = rooms[i].messages.len() - 2;
+    rooms[i].read_to = Some(super::model::ReadTo {
+        key: rooms[i].messages[shown - 1].key.clone(),
+        shown,
+    });
+    rooms[i].unread = 2;
+    let other = rooms
+        .iter()
+        .find(|r| r.key != PRIVATE_ROOM)
+        .unwrap()
+        .key
+        .clone();
+    chat.show_node_rooms(rooms.clone(), Some(&other), super::LinkStatus::Live, now);
+    let unread = |c: &super::Chat| {
+        let room = c.rooms().iter().find(|r| r.key == PRIVATE_ROOM).unwrap();
+        room.newest_unread(room.unread)
+            .map(|m| m.key.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unread(&chat), ["future", "a1"]);
+    assert!(chat.mark_read_through(PRIVATE_ROOM, "future"));
+    assert_eq!(unread(&chat), ["a1"]);
+    assert!(!chat.mark_read_through(PRIVATE_ROOM, "future"), "once");
+    // The node, not told, still counts it.
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now);
+    assert_eq!(unread(&chat), ["a1"]);
+    assert!(chat.mark_read_through(PRIVATE_ROOM, "a1"));
+    assert_eq!(unread(&chat), Vec::<String>::new());
+}
+
 #[test]
 fn no_node_rooms_says_where_rooms_come_from() {
     let rt = render(node_chat(), WINDOW_SIZE);

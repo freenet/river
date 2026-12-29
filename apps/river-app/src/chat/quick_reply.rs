@@ -167,7 +167,8 @@ impl Chat {
     /// what a notification showed was seen, and what arrived after it was not. The unread
     /// count falls to what is newer than that message (so a mention newer than it stays
     /// counted), and the read position never moves back. A message no longer in the room
-    /// marks nothing. False if nothing changed.
+    /// marks nothing, and one dated ahead of the clock marks only itself: what arrived since may
+    /// sort before it. False if nothing changed.
     pub fn mark_read_through(&mut self, key: &str, message: &str) -> bool {
         let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
             return false;
@@ -176,6 +177,19 @@ impl Chat {
             return false;
         };
         let time = room.messages[at].time;
+        if room.ahead.contains(message) {
+            let counted = room.newest_unread(room.unread).any(|m| m.key == message);
+            let new = room.seen_ahead.insert(message.to_owned());
+            room.unread -= usize::from(counted);
+            self.seen_ahead
+                .insert(key.to_owned(), room.seen_ahead.clone());
+            self.inbox
+                .mark_read(|i| i.room == key && i.message == message);
+            if new {
+                self.bump_rooms_rev();
+            }
+            return new;
+        }
         let at_time = room.messages[..=at]
             .iter()
             .filter(|m| m.time == time)

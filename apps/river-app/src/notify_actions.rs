@@ -65,7 +65,9 @@ impl RiverApp {
     /// The notification's Mark as read button: the room is read up to the message the
     /// notification showed, and what is newer stays unread. When that was the newest message,
     /// nothing is left to tell the person about in that room either, even if it is the open
-    /// one in a window that is not in front.
+    /// one in a window that is not in front. A message dated ahead of the clock is last whatever
+    /// came after it, so it never says that (what was missed stays counted), and it does not keep
+    /// the newest of the others from saying it.
     pub fn mark_read_through(&mut self, room: &str, message: &str) {
         if let Some((r, p)) = parse_dm_target(room) {
             self.chat.dm.mark_read_through(r, p, message);
@@ -78,7 +80,10 @@ impl RiverApp {
             .rooms()
             .iter()
             .find(|r| r.key == room)
-            .and_then(|r| r.messages.last())
+            .and_then(|r| {
+                let mut newest_first = r.messages.iter().rev();
+                newest_first.find(|m| !r.ahead.contains(&m.key))
+            })
             .is_some_and(|m| m.key == message);
         if newest {
             self.limiter.retain_held(|k| k != room);

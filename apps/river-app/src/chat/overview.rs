@@ -79,13 +79,7 @@ pub struct OverviewRow {
 /// The unread messages of `room` the node reports, taken as the newest ones from others
 /// (the node says how many are unread, not which), oldest first.
 fn newest_unread(room: &Room) -> Vec<&Message> {
-    let mut v: Vec<&Message> = room
-        .messages
-        .iter()
-        .rev()
-        .filter(|m| m.author != room.me && m.pending.is_none())
-        .take(room.unread)
-        .collect();
+    let mut v: Vec<&Message> = room.newest_unread(room.unread).collect();
     v.reverse();
     v
 }

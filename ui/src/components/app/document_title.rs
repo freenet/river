@@ -31,7 +31,20 @@ static TITLE_MANAGER_INITIALIZED: GlobalSignal<bool> = Global::new(|| false);
 /// Global signal tracking total unread messages across all rooms
 pub static TOTAL_UNREAD_COUNT: GlobalSignal<usize> = Global::new(|| 0);
 
-/// The newest message the reader has had on screen, as `(room owner, message)`.
+/// What the reader has had on screen at the end of a room's history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenEnd {
+    /// The room's owner key.
+    pub room: ed25519_dalek::VerifyingKey,
+    /// The newest message seen that is not dated ahead of this device's clock:
+    /// where the read marker may go. `None` when the room shows none.
+    pub settled: Option<MessageId>,
+    /// The messages seen after it, all dated ahead
+    /// ([`is_ahead`](crate::util::send_time::is_ahead)).
+    pub ahead: Vec<MessageId>,
+}
+
+/// The newest messages the reader has had on screen.
 ///
 /// The read rule: a room counts as read only while the tab is
 /// visible, the chat panel has layout, the rendered range reaches the room's
@@ -42,9 +55,10 @@ pub static TOTAL_UNREAD_COUNT: GlobalSignal<usize> = Global::new(|| 0);
 /// Separate from the marker itself so that no caller can mark from the room
 /// state alone: an arrival renders below the fold before anything reports it
 /// off screen, so marking "the latest message" from `ROOMS` would mark that
-/// arrival read.
-pub static NEWEST_SEEN: GlobalSignal<Option<(ed25519_dalek::VerifyingKey, MessageId)>> =
-    Global::new(|| None);
+/// arrival read. For the same reason it names the newest message that is not
+/// dated ahead itself, as rendered: an arrival sorts above a future-dated last
+/// row, and a reader who has scrolled up has not seen it.
+pub static NEWEST_SEEN: GlobalSignal<Option<SeenEnd>> = Global::new(|| None);
 
 thread_local! {
     /// Cache the last title to avoid redundant postMessage calls
@@ -214,7 +228,14 @@ fn count_unread_in_room_data(room_data: &crate::room_data::RoomData) -> usize {
 /// still a valid position marker, so messages read before it stay read.
 /// Only a marker entirely absent from the buffer (evicted by the bounded
 /// ring buffer) triggers the "treat everything as unread" fallback —
-/// otherwise a stale marker would silently report zero unread.
+/// otherwise a stale marker would silently report zero unread. A marker on a
+/// message dated ahead of this device's clock (stored by an older build, or by
+/// a device whose clock runs fast) gets the same fallback, for the same
+/// reason: every arrival sorts before it until its time comes. Opening the
+/// room moves it to a message that is not ([`read_marker_update`]).
+///
+/// A message dated ahead counts as unread like any other until the reader has
+/// had it on screen, which `read_ahead` remembers, not the marker.
 ///
 /// Assumes `recent.messages` is in chronological `(time, id)` order — the
 /// invariant `MessagesV1::apply_delta` maintains — so the slice after the
@@ -241,15 +262,13 @@ fn unread_candidate_messages(
     let self_member_id: Option<MemberId> = room_data.self_member_id();
     let recent = &room_data.room_state.recent_messages;
 
-    // Index just past the last-read marker. No marker — or a marker that has
-    // been evicted from the buffer entirely — starts at 0 (everything counts).
-    let start = match room_data.last_read_message_id.as_ref() {
-        None => 0,
-        Some(id) => match recent.messages.iter().position(|m| &m.id() == id) {
-            Some(idx) => idx + 1,
-            None => 0,
-        },
-    };
+    // Index just past the last-read marker, or 0 (everything counts) when it
+    // places nothing.
+    let start = crate::room_data::read_marker_position(
+        &recent.messages,
+        room_data.last_read_message_id.as_ref(),
+    )
+    .map_or(0, |at| at + 1);
 
     recent.messages[start..]
         .iter()
@@ -261,6 +280,26 @@ fn unread_candidate_messages(
                 && !recent.actions_state.deleted.contains(&m.id())
         })
         .filter(move |m| self_member_id != Some(m.message.author))
+        .filter(|m| room_data.read_ahead.is_empty() || !room_data.read_ahead.contains(&m.id()))
+}
+
+/// Whether the room's read marker is on a message dated ahead of this device's
+/// clock, for [`mention_count_fingerprint`]: the passing of time changes it,
+/// and with it where the marker stands. Such messages are last in the buffer,
+/// so only they are looked at.
+fn marker_is_ahead(room_data: &crate::room_data::RoomData) -> bool {
+    let Some(marker) = room_data.last_read_message_id.as_ref() else {
+        return false;
+    };
+    let now = crate::util::get_current_system_time().into();
+    room_data
+        .room_state
+        .recent_messages
+        .messages
+        .iter()
+        .rev()
+        .take_while(|m| crate::util::send_time::is_ahead(m.message.time, now))
+        .any(|m| &m.id() == marker)
 }
 
 /// Whether a body we could NOT read (`try_decrypt_message_content` returned
@@ -496,11 +535,13 @@ thread_local! {
 const MENTION_COUNT_CACHE_MAX: usize = 256;
 
 /// Fingerprint of every input [`compute_mention_unread_count`] reads, cheap
-/// enough (all O(1)) to compute on every call:
+/// enough (O(1), plus the few messages dated ahead) to compute on every call:
 ///
 /// * `messages.len()` and the first/last message id — any append, eviction
 ///   or replacement of the buffer changes one of them;
-/// * `last_read_message_id` — moves the tail's start;
+/// * `last_read_message_id`, and whether it is on a message dated ahead (which
+///   real time changes) — move the tail's start;
+/// * `read_ahead` — messages in the tail that are read;
 /// * every `(version, secret)` PAIR, sorted — arriving secrets change
 ///   decryptability, which is what resolves the fail-safe over-count down to
 ///   the true count. Hashing `secrets.len()` alone is NOT enough:
@@ -518,6 +559,8 @@ fn mention_count_fingerprint(room_data: &crate::room_data::RoomData) -> u64 {
     recent.messages.first().map(|m| m.id()).hash(&mut h);
     recent.messages.last().map(|m| m.id()).hash(&mut h);
     room_data.last_read_message_id.hash(&mut h);
+    marker_is_ahead(room_data).hash(&mut h);
+    room_data.read_ahead.hash(&mut h);
     let mut secrets: Vec<_> = room_data.secrets.iter().collect();
     secrets.sort_unstable_by_key(|(version, _)| **version);
     secrets.hash(&mut h);
@@ -916,8 +959,14 @@ fn mark_current_room_as_read() {
     let Some(update) = update else {
         return;
     };
-    info!("Marking room as read up to message {:?}", update.1);
+    info!("Marking room as read up to message {:?}", update.marker);
+    // Messages seen that are dated ahead are not stored, so they need no save.
+    let save = update.marker.is_some();
     apply_read_marker(update);
+    if !save {
+        update_document_title();
+        return;
+    }
 
     // Use safe_spawn_local to avoid re-entrant borrow of wasm-bindgen-futures
     crate::util::safe_spawn_local(async {
@@ -934,47 +983,96 @@ fn mark_current_room_as_read() {
 /// marker moves, given a snapshot of the rooms map, the owner key of whichever
 /// room is open (or `None`), and [`NEWEST_SEEN`].
 ///
-/// The marker moves to the seen message, and only:
+/// The marker moves to the newest seen message that is not dated ahead
+/// ([`SeenEnd::settled`]), and only:
 ///
-/// * for the CURRENT room. The return type, `Option<(VerifyingKey,
-///   MessageId)>`, structurally forecloses the old `mark_all_rooms_as_read`
+/// * for the CURRENT room. The return type, one optional [`ReadUpdate`],
+///   structurally forecloses the old `mark_all_rooms_as_read`
 ///   sweep (freenet/river#446), and a seen message from any other room (one
 ///   the reader has since left) marks nothing;
 /// * forward. A marker already at or past the seen message stays put; a marker
-///   no longer in the buffer (evicted, so everything counts as unread) moves;
-/// * to a message still in the buffer, so its position is known.
+///   no longer in the buffer (evicted, so everything counts as unread) moves,
+///   and so does one on a message dated ahead, which counts the same way;
+/// * to a message still in the buffer and not dated ahead by now, so its
+///   position means something.
+///
+/// Seen messages dated ahead are returned beside it, once each.
 ///
 /// Pure, so the boundary is testable without a Dioxus runtime.
 fn read_marker_update(
     rooms: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
     current_owner_key: Option<ed25519_dalek::VerifyingKey>,
-    seen: Option<&(ed25519_dalek::VerifyingKey, MessageId)>,
-) -> Option<(ed25519_dalek::VerifyingKey, MessageId)> {
+    seen: Option<&SeenEnd>,
+) -> Option<ReadUpdate> {
     let owner_key = current_owner_key?;
-    let (seen_room, seen_id) = seen?;
-    if *seen_room != owner_key {
+    let seen = seen?;
+    if seen.room != owner_key {
         return None;
     }
     let room_data = rooms.get(&owner_key)?;
-    let messages = &room_data.room_state.recent_messages.messages;
-    let seen_at = messages.iter().position(|m| &m.id() == seen_id)?;
-    let marker_at = room_data
-        .last_read_message_id
+    let marker = seen
+        .settled
         .as_ref()
-        .and_then(|marker| messages.iter().position(|m| &m.id() == marker));
-    if marker_at.is_some_and(|marker_at| marker_at >= seen_at) {
+        .filter(|id| marker_moves_to(room_data, id))
+        .cloned();
+    // Not checked against the buffer: an id that has left it matches nothing,
+    // and dropping it here would find it new again on every run.
+    let ahead: Vec<MessageId> = seen
+        .ahead
+        .iter()
+        .filter(|id| !room_data.read_ahead.contains(id))
+        .cloned()
+        .collect();
+    if marker.is_none() && ahead.is_empty() {
         return None;
     }
-    Some((owner_key, seen_id.clone()))
+    Some(ReadUpdate {
+        room: owner_key,
+        marker,
+        ahead,
+    })
+}
+
+/// What [`read_marker_update`] decided for one room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReadUpdate {
+    room: ed25519_dalek::VerifyingKey,
+    /// Where the read marker moves, if it does.
+    marker: Option<MessageId>,
+    /// Messages dated ahead to add to `RoomData::read_ahead`.
+    ahead: Vec<MessageId>,
+}
+
+/// Whether seeing `seen_id` moves the room's marker to it.
+fn marker_moves_to(room_data: &crate::room_data::RoomData, seen_id: &MessageId) -> bool {
+    let messages = &room_data.room_state.recent_messages.messages;
+    // The seen message is held to the marker's own rule. A device clock set back
+    // can date it ahead after it was seen: a marker moved to it would then place
+    // nothing, and the title effect would move it there again on every run.
+    let Some(seen_at) = crate::room_data::read_marker_position(messages, Some(seen_id)) else {
+        return false;
+    };
+    let marker_at =
+        crate::room_data::read_marker_position(messages, room_data.last_read_message_id.as_ref());
+    marker_at.is_none_or(|marker_at| marker_at < seen_at)
 }
 
 /// Move a room's read marker as [`read_marker_update`] decided.
-fn apply_read_marker((owner_key, id): (ed25519_dalek::VerifyingKey, MessageId)) {
+fn apply_read_marker(update: ReadUpdate) {
     ROOMS.with_mut(|rooms| {
-        if let Some(room_data) = rooms.map.get_mut(&owner_key) {
-            room_data.last_read_message_id = Some(id);
+        if let Some(room_data) = rooms.map.get_mut(&update.room) {
+            update.apply_to(room_data);
         }
     });
+}
+
+impl ReadUpdate {
+    fn apply_to(self, room_data: &mut crate::room_data::RoomData) {
+        if self.marker.is_some() {
+            room_data.last_read_message_id = self.marker;
+        }
+        room_data.read_ahead.extend(self.ahead);
+    }
 }
 
 /// The two independent outcomes of a visible->hidden `visibilitychange`.
@@ -982,7 +1080,7 @@ fn apply_read_marker((owner_key, id): (ed25519_dalek::VerifyingKey, MessageId)) 
 struct HideActions {
     /// Which room (if any) to mark read, and up to where — see
     /// [`read_marker_update`].
-    mark: Option<(ed25519_dalek::VerifyingKey, MessageId)>,
+    mark: Option<ReadUpdate>,
     /// Whether to flush pending room saves through the delegate.
     flush: bool,
 }
@@ -1004,7 +1102,7 @@ struct HideActions {
 fn hide_actions(
     rooms: &std::collections::HashMap<ed25519_dalek::VerifyingKey, crate::room_data::RoomData>,
     current_owner_key: Option<ed25519_dalek::VerifyingKey>,
-    seen: Option<&(ed25519_dalek::VerifyingKey, MessageId)>,
+    seen: Option<&SeenEnd>,
 ) -> HideActions {
     HideActions {
         mark: read_marker_update(rooms, current_owner_key, seen),
@@ -1398,6 +1496,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: std::collections::BTreeMap::new(),
         }
     }
@@ -2612,7 +2711,7 @@ mod tests {
     ///
     /// It puts unread messages in THREE non-current rooms plus the current
     /// one, and asserts the decision names only the current room. The
-    /// function's return type, `Option<(VerifyingKey, MessageId)>`,
+    /// function's return type, `Option<ReadUpdate>`,
     /// structurally forecloses the old "one entry per room" sweep — a `Vec`
     /// swap wouldn't even compile against the caller's single destructure.
     /// What this test pins is the weaker, still-real claim the type doesn't
@@ -2660,18 +2759,18 @@ mod tests {
             rooms.insert(vk, room(self_sk.clone(), vk, messages, None));
         }
 
-        let seen = (current_owner_vk, current_latest.clone());
+        let seen = seen_in(current_owner_vk, &current_latest);
         let update = hide_actions(&rooms, Some(current_owner_vk), Some(&seen)).mark;
 
         assert_eq!(
             update,
-            Some((current_owner_vk, current_latest)),
+            marks(current_owner_vk, &current_latest),
             "hiding the tab must mark the CURRENT room read up to the message \
              the reader saw, and nothing else"
         );
         for other in [other_owner_vk_a, other_owner_vk_b, other_owner_vk_c] {
             assert_ne!(
-                update.as_ref().map(|(owner, _)| *owner),
+                update.as_ref().map(|u| u.room),
                 Some(other),
                 "a room the user never opened must NOT be the one marked as \
                  read just because the tab was hidden (freenet/river#446)"
@@ -2679,9 +2778,10 @@ mod tests {
         }
         // A seen message left over from another room marks nothing: the
         // reader is not looking at that room now.
-        for stale in &other_latest {
+        for (stale_room, stale_id) in &other_latest {
+            let stale = seen_in(*stale_room, stale_id);
             assert_eq!(
-                hide_actions(&rooms, Some(current_owner_vk), Some(stale)).mark,
+                hide_actions(&rooms, Some(current_owner_vk), Some(&stale)).mark,
                 None,
                 "a seen message from a room that is not open must not mark \
                  any room read"
@@ -2709,7 +2809,7 @@ mod tests {
         let mut rooms = HashMap::new();
         rooms.insert(current_owner_vk, current_room_data);
 
-        let seen = (current_owner_vk, latest);
+        let seen = seen_in(current_owner_vk, &latest);
         let actions = hide_actions(&rooms, Some(current_owner_vk), Some(&seen));
 
         assert_eq!(
@@ -2722,6 +2822,24 @@ mod tests {
              needed marking (freenet/river#533) — a DIFFERENT room may have \
              a pending debounced save that would otherwise be lost"
         );
+    }
+
+    /// The reader has seen the room's messages up to `id`.
+    fn seen_in(room: VerifyingKey, id: &MessageId) -> SeenEnd {
+        SeenEnd {
+            room,
+            settled: Some(id.clone()),
+            ahead: Vec::new(),
+        }
+    }
+
+    /// The decision that moves `room`'s marker to `id`, and nothing else.
+    fn marks(room: VerifyingKey, id: &MessageId) -> Option<ReadUpdate> {
+        Some(ReadUpdate {
+            room,
+            marker: Some(id.clone()),
+            ahead: Vec::new(),
+        })
     }
 
     /// One room, its messages and a marker, with `self` as an observer, for
@@ -2749,18 +2867,18 @@ mod tests {
     #[test]
     fn marking_read_stops_at_the_newest_seen_message() {
         let (mut rooms, owner_vk, ids) = read_rule_room(|_| None);
-        let seen = (owner_vk, ids[1].clone());
+        let seen = seen_in(owner_vk, &ids[1]);
 
         let update = read_marker_update(&rooms, Some(owner_vk), Some(&seen));
         assert_eq!(
             update,
-            Some((owner_vk, ids[1].clone())),
+            marks(owner_vk, &ids[1]),
             "the marker must move to the message the reader saw, not to the \
              room's latest message"
         );
 
         let room_data = rooms.get_mut(&owner_vk).unwrap();
-        room_data.last_read_message_id = update.map(|(_, id)| id);
+        update.unwrap().apply_to(room_data);
         assert_eq!(
             count_unread_in_room_data(room_data),
             1,
@@ -2779,7 +2897,7 @@ mod tests {
             None,
             "nothing seen marked the room"
         );
-        let seen = (owner_vk, ids[2].clone());
+        let seen = seen_in(owner_vk, &ids[2]);
         assert_eq!(
             read_marker_update(&rooms, None, Some(&seen)),
             None,
@@ -2792,12 +2910,12 @@ mod tests {
     #[test]
     fn marking_read_never_moves_the_marker_back() {
         let (rooms, owner_vk, ids) = read_rule_room(|m| Some(m[2].id()));
-        let seen = (owner_vk, ids[0].clone());
+        let seen = seen_in(owner_vk, &ids[0]);
         assert_eq!(
             read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
             None
         );
-        let seen = (owner_vk, ids[2].clone());
+        let seen = seen_in(owner_vk, &ids[2]);
         assert_eq!(
             read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
             None,
@@ -2812,10 +2930,10 @@ mod tests {
         let (sk, vk) = keypair();
         let evicted = msg(&sk, &vk, 99).id();
         let (rooms, owner_vk, ids) = read_rule_room(|_| Some(evicted));
-        let seen = (owner_vk, ids[1].clone());
+        let seen = seen_in(owner_vk, &ids[1]);
         assert_eq!(
             read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
-            Some((owner_vk, ids[1].clone()))
+            marks(owner_vk, &ids[1])
         );
     }
 
@@ -2825,10 +2943,203 @@ mod tests {
     fn a_seen_message_no_longer_in_the_buffer_marks_nothing() {
         let (rooms, owner_vk, _) = read_rule_room(|_| None);
         let (sk, vk) = keypair();
-        let seen = (owner_vk, msg(&sk, &vk, 99).id());
+        let seen = seen_in(owner_vk, &msg(&sk, &vk, 99).id());
         assert_eq!(
             read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
             None
         );
+    }
+
+    /// Seconds since the epoch, `offset` from now.
+    fn secs_from_now(offset: i64) -> u64 {
+        let now = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        now.checked_add_signed(offset).unwrap()
+    }
+
+    fn join_at(sk: &SigningKey, owner_vk: &VerifyingKey, secs: u64) -> AuthorizedMessageV1 {
+        msg_with_body(sk, owner_vk, secs, RoomMessageBody::join_event())
+    }
+
+    /// Put `message` where the room's own order puts it.
+    fn arrive(room_data: &mut RoomData, message: AuthorizedMessageV1) {
+        crate::util::send_time::insert_in_order(
+            &mut room_data.room_state.recent_messages.messages,
+            message,
+        );
+    }
+
+    const SIX_HOURS: i64 = 6 * 60 * 60;
+
+    /// A room with two honest messages and `last`, dated six hours ahead, all
+    /// of which the reader has had on screen and the read rule has marked.
+    fn room_read_past_a_future_message(
+        last: impl FnOnce(&SigningKey, &VerifyingKey, u64) -> AuthorizedMessageV1,
+    ) -> (HashMap<VerifyingKey, RoomData>, SigningKey, VerifyingKey) {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(-500)),
+            last(&owner_sk, &owner_vk, secs_from_now(SIX_HOURS)),
+        ];
+        let seen = SeenEnd {
+            room: owner_vk,
+            settled: Some(messages[1].id()),
+            ahead: vec![messages[2].id()],
+        };
+        let mut rooms = HashMap::new();
+        rooms.insert(owner_vk, room(self_sk, owner_vk, messages, None));
+        read_marker_update(&rooms, Some(owner_vk), Some(&seen))
+            .expect("seeing the end marks the room")
+            .apply_to(rooms.get_mut(&owner_vk).unwrap());
+        assert_eq!(
+            read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+            None,
+            "the same sight again changes nothing, or the title effect would loop"
+        );
+        (rooms, owner_sk, owner_vk)
+    }
+
+    /// Backlog 1286: a join event six hours ahead is the room's last row. A
+    /// reader who has seen it must still be told of the next message, which
+    /// sorts before it.
+    #[test]
+    fn a_message_after_a_seen_future_dated_join_counts() {
+        let (mut rooms, owner_sk, owner_vk) = room_read_past_a_future_message(join_at);
+        let rd = rooms.get_mut(&owner_vk).unwrap();
+        assert_eq!(count_unread_in_room_data(rd), 0, "all of it was seen");
+
+        arrive(rd, msg(&owner_sk, &owner_vk, secs_from_now(0)));
+        assert_eq!(count_unread_in_room_data(rd), 1);
+        arrive(rd, msg(&owner_sk, &owner_vk, secs_from_now(1)));
+        assert_eq!(count_unread_in_room_data(rd), 2);
+    }
+
+    /// The same for a chat message: once seen it is not unread itself, though
+    /// the marker cannot rest on it.
+    #[test]
+    fn a_message_after_a_seen_future_dated_message_counts() {
+        let (mut rooms, owner_sk, owner_vk) = room_read_past_a_future_message(msg);
+        let rd = rooms.get_mut(&owner_vk).unwrap();
+        assert_eq!(count_unread_in_room_data(rd), 0, "all of it was seen");
+
+        arrive(rd, msg(&owner_sk, &owner_vk, secs_from_now(0)));
+        assert_eq!(count_unread_in_room_data(rd), 1);
+    }
+
+    /// A future-dated message nobody has seen is an unread message.
+    #[test]
+    fn an_unseen_future_dated_message_counts() {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(SIX_HOURS)),
+        ];
+        let marker = messages[0].id();
+        let rd = room(self_sk, owner_vk, messages, Some(marker));
+        assert_eq!(count_unread_in_room_data(&rd), 1);
+    }
+
+    /// A marker an earlier build stored on a future-dated join hides nothing:
+    /// what was read is not known, so everything counts, as for an evicted
+    /// marker, and seeing the room's end moves the marker back to where it can
+    /// be trusted. From there an arrival counts as one.
+    #[test]
+    fn a_stored_marker_on_a_future_dated_join_hides_nothing_and_is_repaired() {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(-500)),
+            join_at(&owner_sk, &owner_vk, secs_from_now(SIX_HOURS)),
+        ];
+        let (honest, join) = (messages[1].id(), messages[2].id());
+        let mut rooms = HashMap::new();
+        rooms.insert(
+            owner_vk,
+            room(self_sk, owner_vk, messages, Some(join.clone())),
+        );
+        assert_eq!(count_unread_in_room_data(&rooms[&owner_vk]), 2);
+
+        let seen = SeenEnd {
+            room: owner_vk,
+            settled: Some(honest.clone()),
+            ahead: vec![join],
+        };
+        let update = read_marker_update(&rooms, Some(owner_vk), Some(&seen)).unwrap();
+        assert_eq!(update.marker, Some(honest));
+        let rd = rooms.get_mut(&owner_vk).unwrap();
+        update.apply_to(rd);
+        assert_eq!(count_unread_in_room_data(rd), 0);
+        arrive(rd, msg(&owner_sk, &owner_vk, secs_from_now(0)));
+        assert_eq!(count_unread_in_room_data(rd), 1);
+    }
+
+    /// The device clock was set back after the reader saw the newest message, so
+    /// it is dated ahead now. The marker does not move to it, whether or not it
+    /// is there already: that would repeat on every run of the title effect.
+    #[test]
+    fn a_seen_message_the_clock_now_puts_ahead_moves_no_marker() {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(300)),
+        ];
+        let (old, newest) = (messages[0].id(), messages[1].id());
+        let seen = seen_in(owner_vk, &newest);
+        for marker in [None, Some(old), Some(newest)] {
+            let mut rooms = HashMap::new();
+            rooms.insert(
+                owner_vk,
+                room(self_sk.clone(), owner_vk, messages.clone(), marker),
+            );
+            assert_eq!(
+                read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+                None
+            );
+        }
+    }
+
+    /// A message less than the tolerance ahead is ordinary clock skew: it holds
+    /// the marker as any other does.
+    #[test]
+    fn a_marker_within_the_clock_tolerance_is_an_ordinary_marker() {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(30)),
+        ];
+        let marker = messages[1].id();
+        let rd = room(self_sk, owner_vk, messages, Some(marker));
+        assert_eq!(count_unread_in_room_data(&rd), 0);
+    }
+
+    /// The mentions memo must notice a future-dated message being read, which
+    /// changes neither the buffer nor the marker.
+    #[test]
+    fn the_mention_memo_sees_a_future_dated_mention_being_read() {
+        let (self_sk, self_vk) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let mention = mention_msg(
+            &owner_sk,
+            &owner_vk,
+            secs_from_now(SIX_HOURS),
+            MemberId::from(&self_vk),
+        );
+        let first = msg(&owner_sk, &owner_vk, secs_from_now(-600));
+        let (marker, id) = (first.id(), mention.id());
+        let mut rd = room(self_sk, owner_vk, vec![first, mention], Some(marker));
+        let mentions = |rd: &RoomData| {
+            count_unread_in_room_data_with_mode(rd, NotificationMode::MentionsAndReplies)
+        };
+        assert_eq!(mentions(&rd), 1);
+        rd.read_ahead.insert(id);
+        assert_eq!(mentions(&rd), 0);
     }
 }

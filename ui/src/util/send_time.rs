@@ -25,6 +25,20 @@ use std::time::Duration;
 /// or hostile clock cannot pull later normal sends into the future.
 pub const SEND_FUTURE_CAP: Duration = Duration::from_secs(30);
 
+/// How far past this device's clock a message may claim to be and still hold the room's read
+/// marker: the display clamp's tolerance, so ordinary clock skew is treated as no skew at all.
+pub const AHEAD_TOLERANCE: Duration =
+    Duration::from_secs(crate::components::conversation::CLOCK_SKEW_TOLERANCE_SECS.unsigned_abs());
+
+/// Whether a message stamped `time` is dated ahead of `now`: it sorts after every message that
+/// arrives until its time comes, so a read marker on it would hide them all. The read rule never
+/// puts the marker on one, and a marker found on one says nothing about what was read (see
+/// `document_title.rs`). The desktop app has the same rule in `apps/river-app/src/signed_time.rs`.
+pub fn is_ahead(time: SignedTime, now: SignedTime) -> bool {
+    now.checked_add(AHEAD_TOLERANCE)
+        .is_some_and(|limit| time > limit)
+}
+
 /// Latest timestamp (`whole_millis(now) + SEND_FUTURE_CAP`) that may influence a send at `now`.
 pub fn send_cap(now: SignedTime) -> SignedTime {
     let now = now.whole_millis();

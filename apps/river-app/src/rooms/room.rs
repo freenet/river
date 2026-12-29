@@ -848,6 +848,12 @@ impl LiveRoom {
                 .filter(|m| Some(m.message.author) != me)
                 .count()
         });
+        let clock = river_core::SignedTime::now();
+        let ahead = shown
+            .iter()
+            .filter(|m| crate::signed_time::is_ahead(m.message.time, clock))
+            .map(|m| message_key(&m.id()))
+            .collect();
         let description = state
             .configuration
             .configuration
@@ -904,6 +910,8 @@ impl LiveRoom {
             me_full_id: me.map_or(0, |me| me.0.0),
             unread,
             read_to,
+            ahead,
+            seen_ahead: Default::default(),
             deleted: state
                 .recent_messages
                 .actions_state
@@ -1011,13 +1019,16 @@ impl LiveRoom {
     /// The last message this user read and how many of `shown` are up to it, by the web UI's rule
     /// (`unread_candidate_messages` in `ui/src/components/app/document_title.rs`): it is looked
     /// for among all the room's messages, where a deleted one keeps its place, and one the room
-    /// has dropped leaves everything unread, because what the room still holds is newer.
+    /// has dropped leaves everything unread, because what the room still holds is newer. So does
+    /// one on a message dated ahead of this device's clock ([`super::read`]).
     fn read_to(&self, shown: &[&AuthorizedMessageV1]) -> Option<model::ReadTo> {
         let last = self.stored.last_read_message_id.as_ref()?;
         let all = &self.stored.room_state.recent_messages.messages;
+        let now = river_core::SignedTime::now();
         let up_to: std::collections::HashSet<RiverMessageId> = all
             .iter()
             .position(|m| m.id() == *last)
+            .filter(|at| !crate::signed_time::is_ahead(all[*at].message.time, now))
             .map(|at| all[..=at].iter().map(|m| m.id()).collect())
             .unwrap_or_default();
         Some(model::ReadTo {

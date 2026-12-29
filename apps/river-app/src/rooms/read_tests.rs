@@ -197,6 +197,28 @@ fn further_means_later_in_the_room_and_found() {
     assert!(!is_further(&gone, Some(&gone), &k, &[]));
 }
 
+/// Backlog 1286: a marker stored on a message dated ahead of the clock is last in the room whatever
+/// was read, so one on an ordinary message replaces it, and it replaces none.
+#[test]
+fn a_marker_on_a_future_dated_message_loses_to_one_that_is_not() {
+    let now = river_core::SignedTime::now().secs();
+    let mut ms = messages();
+    let mut ahead = message("future", 0).message;
+    ahead.time = river_core::SignedTime::new(now + 6 * 3600, 0).unwrap();
+    ms.push(AuthorizedMessageV1::new(ahead, &owner()));
+    let k = keys(&ms);
+    assert!(is_further(&ms[1].id(), Some(&ms[4].id()), &k, &[]));
+    assert!(!is_further(&ms[4].id(), Some(&ms[1].id()), &k, &[]));
+    assert!(!is_further(&ms[4].id(), None, &k, &[]));
+    let unmarked = slot(&ms, None);
+    assert_eq!(slot_with_marker(Some(&unmarked), &k[4], &k, None), Ok(None));
+    let stored = slot(&ms, Some(&ms[4]));
+    let out = slot_with_marker(Some(&stored), &k[3], &k, None)
+        .unwrap()
+        .expect("the marker is put back");
+    assert_eq!(marker(&out), Some(ms[3].id()));
+}
+
 /// The web UI's count of unread messages after the marker (`unread_candidate_messages` in
 /// `ui/src/components/app/document_title.rs`): from the message after the marker in the slot's
 /// own copy of the room, or all of them when the marker is not in it.
