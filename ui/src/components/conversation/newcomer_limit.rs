@@ -592,26 +592,34 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
     let line = dropped_line(allowance_now);
     let warning = would_drop.then_some(SEND_WARNING);
     rsx! {
-        div { class: "px-4 pb-1 text-xs text-text-muted",
-            "data-testid": "newcomer-limit-section",
-            for (id , text) in shown.iter() {
-                p {
-                    key: "{id}",
-                    class: "mb-1 [overflow-wrap:anywhere]",
-                    "data-testid": "newcomer-dropped-message",
-                    span { class: "font-medium", "{line}" }
-                    " \u{201C}{text}\u{201D}"
+        // The composer's own column (`.conversation-column`, centred on a wide
+        // window) and padding, so the note sits over the message box. The text
+        // size is set a level further in: `.conversation-column > *` resets a
+        // direct child's.
+        div { class: "px-3 md:px-5 pb-1 conversation-column",
+            div { class: "px-1",
+                "data-testid": "newcomer-limit-section",
+                div { class: "text-xs text-text-muted",
+                    for (id , text) in shown.iter() {
+                        p {
+                            key: "{id}",
+                            class: "mb-1 [overflow-wrap:anywhere]",
+                            "data-testid": "newcomer-dropped-message",
+                            span { class: "font-medium", "{line}" }
+                            " \u{201C}{text}\u{201D}"
+                        }
+                    }
+                    if let Some(warning) = warning {
+                        p {
+                            class: "mb-1 font-medium text-warning-text",
+                            "data-testid": "newcomer-send-warning",
+                            "{warning}"
+                        }
+                    }
+                    p { "data-testid": "newcomer-limit-note", "{note}" }
+                    p { "data-testid": "newcomer-sponsor-explainer", "{SPONSOR_EXPLAINER}" }
                 }
             }
-            if let Some(warning) = warning {
-                p {
-                    class: "mb-1 font-medium text-warning-text",
-                    "data-testid": "newcomer-send-warning",
-                    "{warning}"
-                }
-            }
-            p { "data-testid": "newcomer-limit-note", "{note}" }
-            p { "data-testid": "newcomer-sponsor-explainer", "{SPONSOR_EXPLAINER}" }
         }
     }
 }

@@ -39,6 +39,25 @@ test("a newcomer is told the limit under the composer", async ({ page }) => {
   expect(panics).toEqual([]);
 });
 
+// On a wide window the composer is a centred column, and the notice belongs over it,
+// not against the left edge of the panel.
+test("the newcomer notice lines up with the message box", async ({ page }) => {
+  await joinOpenRoom(page, "Hello from a newcomer");
+  const width = page.viewportSize()!.width;
+  // A phone keeps its own size; a desktop is also checked wide enough to centre the column.
+  for (const w of width >= 768 ? [width, 1920] : [width]) {
+    await page.setViewportSize({ width: w, height: 900 });
+    await expect(async () => {
+      const box = (await page.getByTestId("message-composer-box").boundingBox())!;
+      const notice = (await page.getByTestId("newcomer-limit-section").boundingBox())!;
+      expect(Math.abs(notice.x - box.x), `left edges at ${w}px`).toBeLessThanOrEqual(1);
+      expect(Math.abs(notice.width - box.width), `widths at ${w}px`).toBeLessThanOrEqual(1);
+    }).toPass({ timeout: 5_000 });
+  }
+  // The column must not enlarge the small print.
+  await expect(page.getByTestId("newcomer-limit-note")).toHaveCSS("font-size", "12px");
+});
+
 test("a message the cap drops is marked, not left to vanish, and never called deleted", async ({ page }) => {
   const panics = panicsOf(page);
   await joinOpenRoom(page, "My first message");
