@@ -165,6 +165,18 @@ fn key(rt: &mut Runtime<RiverApp>, key: Key) {
     settle(rt);
 }
 
+/// Press what `on` keys with the key `with`.
+fn press_with(rt: &mut Runtime<RiverApp>, on: &str, with: Key) {
+    let on = on.to_owned();
+    rt.update({
+        let on = on.clone();
+        move |_, tx| tx.focus(on, true)
+    });
+    settle(rt);
+    assert_eq!(focused(rt), Some(on));
+    key(rt, with);
+}
+
 /// Ctrl+I, pressed anew.
 fn chord(rt: &mut Runtime<RiverApp>) {
     rt.update(|s, _| s.chat.inbox_chord_at = None);
@@ -431,10 +443,26 @@ fn the_keyboard_never_lands_outside_the_page() {
     assert_eq!(open_room(&rt), Some("room-00"));
     assert_eq!(focused(&rt), None, "the row is gone");
     // The back button by keyboard: on to the next row.
-    rt.update(|_, tx| tx.focus("inbox-back", true));
-    settle(&mut rt);
-    key(&mut rt, Key::Text(" ".into()));
+    press_with(&mut rt, "inbox-back", Key::Enter);
     assert_eq!(focused(&rt).as_deref(), Some("overview-row-room-01"));
+    // And by a click: nothing has it, so the arrows scroll.
+    key(&mut rt, Key::Enter);
+    press(&mut rt, "inbox-back");
+    assert!(rt.state.chat.overview);
+    assert_eq!(focused(&rt), None);
+    // From a mention, and back to the same one.
+    press_with(&mut rt, "inbox-tab-mentions", Key::Enter);
+    assert_eq!(rt.state.chat.overview_tab, Tab::Mentions);
+    press_with(&mut rt, &mention_row(3), Key::Enter);
+    assert_eq!(open_room(&rt), Some("room-03"));
+    assert_eq!(focused(&rt), None);
+    chord(&mut rt);
+    assert_eq!(focused(&rt), Some(mention_row(3)));
+    // The entry keeps it when it is pressed by keyboard.
+    key(&mut rt, Key::Escape);
+    press_with(&mut rt, "overview-open", Key::Enter);
+    assert!(rt.state.chat.overview);
+    assert_eq!(focused(&rt).as_deref(), Some("overview-open"));
 }
 
 #[test]
@@ -525,4 +553,72 @@ fn the_composers_keyboard_survives_a_thread_the_inbox_and_the_thread_again() {
     key(&mut rt, Key::Escape);
     assert_eq!(open_room(&rt), Some(OPEN));
     assert!(rt.state.chat.composer.focused);
+}
+
+/// The inbox with one unread thread, and that thread opened from it.
+fn thread_from_the_inbox() -> (Runtime<RiverApp>, String) {
+    let mut rt = many(USUAL);
+    dm::make_peer_a_member(&mut rt);
+    dm::give(&mut rt, dm::empty_rooms());
+    dm::give(&mut rt, dm::conversation().snapshot(true));
+    let peer = dm::peer_key();
+    press(&mut rt, "overview-open");
+    press(&mut rt, &format!("overview-dm-{OPEN}-{peer}"));
+    assert!(rt.state.chat.dm.is_open() && rt.state.chat.leads_to_inbox());
+    (rt, peer)
+}
+
+#[test]
+fn every_way_back_from_a_thread_leaves_the_keyboard_in_the_inbox() {
+    type Leave = fn(&mut Runtime<RiverApp>, &str);
+    const ROW: Option<&str> = Some("overview-row-room-00");
+    let ways: [(&str, Leave, Option<&str>); 7] = [
+        ("Escape in the box", |rt, _| key(rt, Key::Escape), ROW),
+        (
+            "Escape on a button",
+            |rt, _| press_with(rt, "dm-archive", Key::Escape),
+            ROW,
+        ),
+        ("Back, clicked", |rt, _| press(rt, "dm-back"), None),
+        (
+            "Back, by keyboard",
+            |rt, _| press_with(rt, "dm-back", Key::Enter),
+            ROW,
+        ),
+        ("Archive, clicked", |rt, _| press(rt, "dm-archive"), None),
+        (
+            "Archive, by keyboard",
+            |rt, _| press_with(rt, "dm-archive", Key::Text(" ".into())),
+            ROW,
+        ),
+        (
+            "Archive on the rail",
+            |rt, peer| press_with(rt, &format!("dm-archive-{OPEN}-{peer}"), Key::Enter),
+            ROW,
+        ),
+    ];
+    for (way, leave, has_it) in ways {
+        let (mut rt, peer) = thread_from_the_inbox();
+        leave(&mut rt, &peer);
+        assert!(rt.state.chat.overview, "{way}");
+        assert_eq!(focused(&rt).as_deref(), has_it, "{way}");
+        assert_eq!(
+            rt.state.chat.dm_is_archived(OPEN, &peer),
+            way.starts_with("Archive"),
+            "{way}"
+        );
+        key(&mut rt, Key::Escape);
+        assert_eq!(open_room(&rt), Some(OPEN), "{way}");
+        assert_eq!(focused(&rt), None, "{way}");
+    }
+}
+
+#[test]
+fn escape_from_a_thread_to_the_room_leaves_the_keyboard_nowhere_else() {
+    let (mut rt, peer) = thread_from_the_inbox();
+    rt.update(move |s, _| assert!(s.chat.open_dm(OPEN, &peer)));
+    settle(&mut rt);
+    key(&mut rt, Key::Escape);
+    assert_eq!(open_room(&rt), Some(OPEN));
+    assert_eq!(focused(&rt), None);
 }

@@ -316,8 +316,8 @@ impl Chat {
         (at_top && !empty).then(|| "inbox-list".to_owned())
     }
 
-    /// Give the keyboard a place once a key has opened or closed the inbox: what had it is no
-    /// longer drawn, and rune would hand it to a neighbour, such as a sidebar button.
+    /// Give the keyboard a place once a key has opened or closed the inbox or a thread: what had
+    /// it is no longer drawn, and rune would hand it to a neighbour, such as a sidebar button.
     pub(crate) fn settle_inbox_focus(&self, tx: &mut Tx) {
         if self.overview {
             match self.inbox_focus() {
@@ -327,12 +327,22 @@ impl Chat {
             return;
         }
         let in_box = if self.dm.is_open() {
-            self.dm_block().is_none()
+            self.dm.box_focused()
         } else {
             self.composer.focused
         };
         if !in_box {
             tx.blur();
+        }
+    }
+
+    /// [`Chat::settle_inbox_focus`] for a button, which may have been clicked: the inbox's list
+    /// then takes no focus, so the arrows scroll it.
+    pub(super) fn settle_focus_after_press(&self, tx: &mut Tx) {
+        if self.overview && !tx.focus_visible() {
+            tx.blur();
+        } else {
+            self.settle_inbox_focus(tx);
         }
     }
 
@@ -575,14 +585,6 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
         .focusable(true)
         .a11y_selected(on)
         .keeps_text_selection()
-        // The keyboard stays on the entry only when it pressed it, as on a room's row.
-        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
-            s.dismiss_popup_menu(tx);
-            s.chat.open_overview();
-            if !tx.focus_visible() {
-                tx.blur();
-            }
-        })
         .child(rune::icon(&icons::BELL, 16.0).color(color))
         .child(
             label("Inbox", if on { st::ROOM_STRONG } else { st::ROOM }, color)
@@ -601,16 +603,38 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
     if total > 0 {
         r = r.child(count_badge(total, "overview-total", p));
     }
-    if on {
+    r = if on {
         r.fill(p.surface)
     } else {
         r.hover(p.row_hover)
-    }
+    };
+    // The keyboard stays on the entry only when it pressed it, as on a room's row.
+    pressed(r, |s, tx| {
+        s.dismiss_popup_menu(tx);
+        s.chat.open_overview();
+        if !tx.focus_visible() {
+            tx.blur();
+        }
+    })
+}
+
+/// `e` does `act` when it is clicked, or pressed with Space or Enter.
+pub(super) fn pressed(e: El, act: impl Fn(&mut RiverApp, &mut Tx) + Clone + 'static) -> El {
+    let enter = act.clone();
+    e.focusable(true)
+        .on_press_tx(act)
+        .on_key(move |s: &mut RiverApp, ev, tx| {
+            let is = ev.key == rune::Key::Enter && ev.mods == rune::Mods::default();
+            if is {
+                enter(s, tx);
+            }
+            is
+        })
 }
 
 /// In the header of what was opened from the inbox: back to it.
 pub(super) fn back_button(key: &'static str, p: &Palette) -> El {
-    row()
+    let button = row()
         .key(key)
         .role("button")
         .label("Back to the inbox")
@@ -624,19 +648,14 @@ pub(super) fn back_button(key: &'static str, p: &Palette) -> El {
         .gap(4.0)
         .center_y()
         .radius(8.0)
-        .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .hover(p.surface_hover)
-        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
-            s.chat.back_to_inbox();
-            if tx.focus_visible() {
-                s.chat.settle_inbox_focus(tx);
-            } else {
-                tx.blur();
-            }
-        })
         .child(rune::icon(&icons::CHEVRON_LEFT, 16.0).color(p.text_secondary))
-        .child(label("Inbox", st::SMALL_STRONG, p.text_secondary))
+        .child(label("Inbox", st::SMALL_STRONG, p.text_secondary));
+    pressed(button, |s, tx| {
+        s.chat.back_to_inbox();
+        s.chat.settle_focus_after_press(tx);
+    })
 }
 
 fn overview_row(r: &OverviewRow, p: &Palette) -> El {
@@ -807,16 +826,8 @@ fn tab_button(tab: Tab, title: &str, count: usize, current: Tab, p: &Palette) ->
         .radius(6.0)
         .hover(p.row_hover)
         .cursor(rune::Cursor::Pointer)
-        .focusable(true)
         .focus_selected(on)
         .a11y_selected(on)
-        // As the inbox's entry: a click leaves the arrows to scroll the list.
-        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
-            s.chat.show_inbox_tab(tab);
-            if !tx.focus_visible() {
-                tx.blur();
-            }
-        })
         .child(label(
             title,
             if on { st::ROOM_STRONG } else { st::ROOM },
@@ -828,7 +839,13 @@ fn tab_button(tab: Tab, title: &str, count: usize, current: Tab, p: &Palette) ->
     if count > 0 {
         t = t.child(count_badge(count, "inbox-tab-count", p));
     }
-    t
+    // As the inbox's entry: a click leaves the arrows to scroll the list.
+    pressed(t, move |s, tx| {
+        s.chat.show_inbox_tab(tab);
+        if !tx.focus_visible() {
+            tx.blur();
+        }
+    })
 }
 
 /// "5 unread in 2 rooms, 1 mention, 3 direct messages".

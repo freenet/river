@@ -3938,9 +3938,9 @@ pub fn spec() -> AppSpec<RiverApp> {
                 return true;
             }
             ev.key == rune::Key::Escape && {
-                let inbox = s.chat.overview;
+                let covered = s.chat.room_covered();
                 let acted = s.chat.escape();
-                if s.chat.overview != inbox {
+                if acted && covered {
                     s.chat.settle_inbox_focus(tx);
                 }
                 acted

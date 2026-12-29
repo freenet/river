@@ -1077,9 +1077,7 @@ impl Chat {
     /// [`Chat::back_from_dm`] by Escape.
     pub(super) fn escape_dm(&mut self, tx: &mut rune::Tx) {
         self.back_from_dm();
-        if self.overview {
-            self.settle_inbox_focus(tx);
-        }
+        self.settle_inbox_focus(tx);
     }
 
     /// Back to the room that was open.

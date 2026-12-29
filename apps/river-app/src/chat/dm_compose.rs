@@ -204,6 +204,12 @@ impl DmUi {
         self.compose_edit().focused
     }
 
+    /// Whether the open thread's box has the keyboard.
+    pub(super) fn box_focused(&self) -> bool {
+        let draft = self.open.as_ref().and_then(|k| self.compose.drafts.get(k));
+        draft.is_some_and(|d| d.focused)
+    }
+
     /// The text box of the open thread. The edit handler of the field.
     pub(super) fn compose_edit(&mut self) -> &mut rune::TextEdit {
         let open = self.open.clone();

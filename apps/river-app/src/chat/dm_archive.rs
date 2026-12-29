@@ -402,29 +402,24 @@ pub(super) fn row_button(
     p: &Palette,
 ) -> El {
     let (room, peer) = (room.to_owned(), peer.to_owned());
-    let (r2, p2) = (room.clone(), peer.clone());
     let button = row()
         .key(format!("dm-archive-{room}-{peer}"))
         .role("button")
         .label(format!("Archive conversation with {name}"))
         .help("Archive")
-        .focusable(true)
         .size(28.0, 28.0)
         .radius(6.0)
         .center()
         .hover(p.surface_hover)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut RiverApp| {
-            s.chat.dm_archive(&room, &peer);
-        })
-        .on_key(move |s: &mut RiverApp, ev, _| {
-            let enter = ev.key == rune::Key::Enter;
-            if enter {
-                s.chat.dm_archive(&r2, &p2);
-            }
-            enter
-        })
         .child(icon(&icons::ARCHIVE, 15.0).color(p.text_muted));
+    let button = super::overview::pressed(button, move |s, tx| {
+        let covered = s.chat.room_covered();
+        s.chat.dm_archive(&room, &peer);
+        if covered {
+            s.chat.settle_focus_after_press(tx);
+        }
+    });
     match blocked {
         Some(why) => button.help(why).disabled(true).opacity(0.45),
         None => button,
@@ -634,11 +629,11 @@ pub(super) fn header_action(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> 
     let archived = chat.dm_is_archived(&room, &peer);
     let name = if archived { "Un-archive" } else { "Archive" };
     let block = chat.dm_archive_block();
-    let press = move |s: &mut RiverApp| {
+    let press = move |s: &mut RiverApp, tx: &mut rune::Tx| {
         if archived {
             s.chat.dm_unarchive(&room, &peer);
-        } else {
-            s.chat.dm_archive(&room, &peer);
+        } else if s.chat.dm_archive(&room, &peer) {
+            s.chat.settle_focus_after_press(tx);
         }
     };
     let mut action = if narrow {
@@ -651,15 +646,17 @@ pub(super) fn header_action(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> 
             .center()
             .hover(p.surface_hover)
             .cursor(rune::Cursor::Pointer)
-            .on_press(press)
             .child(icon(&icons::ARCHIVE, 18.0).color(p.text_secondary))
     } else {
         Button::new(name)
             .variant(ButtonVariant::Ghost)
-            .on_press(press)
+            .on_press(|_: &mut RiverApp| {})
             .build(k)
             .key("dm-archive")
     };
+    // Not Enter, as other buttons do: while a message is being sent its box is off, rune hands the
+    // keyboard to this button, and a second Enter would archive the thread.
+    action = action.focusable(true).on_press_tx(press);
     action = action.help(block.unwrap_or(name));
     if block.is_some() {
         action = action.disabled(true).opacity(0.45);
