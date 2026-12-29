@@ -181,7 +181,9 @@ The bumped counter lands through a small PR, like #686 and #701.
 # the counter. Commit it — EVEN IF the publish reported a failure. See
 # "Version policy" below: the counter is forward-only, because a reported
 # failure is not evidence the state did not land.
-curl -s http://127.0.0.1:7509/v1/contract/web/raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/ | grep -o 'Built: [^<]*' | head -1
+scripts/live-web-version.sh                  # what the node serves now...
+cat published-contract/contract-version.txt  # ...and what you just signed
+# Live number lower? Wait and read again; do not republish ("Version policy").
 git switch -c chore/publish-counter-$(cat published-contract/contract-version.txt)
 git add published-contract/contract-version.txt
 git commit -m "chore(publish): bump webapp contract version to $(cat published-contract/contract-version.txt)"
