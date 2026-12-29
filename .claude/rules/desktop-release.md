@@ -75,7 +75,7 @@ If the WASM changed since the last UI publish, publish the UI first. The release
 
 ## Re-keying publishes
 
-A re-keying River publish needs a new desktop release ready and visible on the live update manifest first. Once its pointer records are published, every installed desktop build is read-only until the user updates (`.claude/rules/river-publish.md`, step 7): publish the desktop release, merge its signed update manifest PR in freenet/web, and wait for `apps/scripts/check-update-manifest.sh --wait <version>` to exit 0 **before** publishing the pointer records. The new release carries a desktop-only user's rooms from the earlier chat delegates and room-contract keys the registries list (`apps/river-app/src/rooms/carry.rs` and `rekey.rs`, freenet/river#889), so the registry rows the publish adds are all it needs. **Before the web publish, run the rehearsal** on the commit to be published: `apps/scripts/rekey-rehearsal.sh <work dir>` (with no commit it seeds from the build before the last change to either WASM, `chat_delegate.wasm` or `room_contract.wasm`; give older commits too, oldest first, to rehearse a skipped release). It must end with `rekey rehearsal passed`; record the command and result in the PR that bumps the desktop version.
+A re-keying River publish needs a new desktop release ready and visible on the live update manifest first. Once its pointer records are published, every installed desktop build is read-only until the user updates (`.claude/rules/river-publish.md`, step 7): publish the desktop release, merge its signed update manifest PR in freenet/web, and wait for `apps/scripts/check-update-manifest.sh --wait <version>` to exit 0 **before** publishing the pointer records. The new release carries a desktop-only user's rooms from the earlier chat delegates and room-contract keys the registries list (`apps/river-app/src/rooms/carry.rs` and `rekey.rs`, freenet/river#889), so the registry rows the publish adds are all it needs. **Before the web publish, run the rehearsal** on the commit to be published: `apps/scripts/rekey-rehearsal.sh <work dir>` (with no commit it seeds from the build before the last change to either WASM, `chat_delegate.wasm` or `room_contract.wasm`; give older commits too, oldest first, to rehearse a skipped release). It must end with `rekey rehearsal passed`; record the command and result in the re-key PR.
 
 ### Keep the gap short
 
@@ -85,14 +85,15 @@ Before the web publish:
 
 1. Put the desktop version bump and `MIN_INSTALL_VERSION` in the re-key PR, so that no second PR has to pass CI before the tag.
 2. Ask the maintainer whether the desktop release may go out without the hands-on test (step 3 of "Each release"). If not, agree when the test will happen. On 2026-12-28 the finished draft waited 24 minutes for this answer.
-3. Dry-run the pointer publish from main (command below; it writes nothing). Before the web publish it **should** pass `[provenance]`, `[node]` and `[1]`, then stop at `[2]` with "the artifact LIVE on the network hashes to", because the live site still has the old WASM. A stop anywhere earlier is a real fault: fix it now. On 2026-12-28 one in `[provenance]` was found only after the web publish.
+3. Dry-run the pointer publish (command below; it writes nothing) from a clean, current checkout of main, once the re-key PR is merged and every CI run on that commit has finished. It **should** pass `[provenance]`, `[node]` and `[1]`, then stop at `[2]` with "the artifact LIVE on the network hashes to", because the live site still has the old WASM. A stop anywhere earlier needs fixing now, not during the gap.
 
 After it:
 
 4. Merge the counter PR as soon as its four required checks are green (about 10 minutes); the Playwright shards take about 10 more and are not required. Tag the desktop release on the merged commit at once.
-5. Merge nothing else to main until the pointer records are out. The pointer publish needs every CI run on main's newest commit to be green, so each merge costs up to 26 minutes.
-6. While the desktop build runs (18 to 27 minutes) and main's CI is green, repeat the dry run. Now it must pass every check.
-7. When the draft is ready, download its assets, check them, sign the update manifest from them and open the freenet/web PR. Merge that PR only after the draft is public: the manifest names the public download URLs. Then `check-update-manifest.sh --wait` takes about 12 minutes, mostly the CDN cache window.
+5. Merge nothing else to main until the pointer records are out. The pointer publish needs every run on main's newest commit to have finished and passed, so each merge costs a full CI run: usually 20 to 26 minutes, once 45.
+6. When the draft is ready (18 to 27 minutes after the tag), download its assets, check them, sign the update manifest from them and open the freenet/web PR. Publish the draft, and only then merge that PR: the manifest names the public download URLs. Then start `check-update-manifest.sh --wait`, which takes about 12 minutes, mostly the CDN cache window.
+7. During that wait, repeat the dry run. Now it must pass every check. Do not expect that sooner: the desktop release run belongs to the tagged commit and counts as CI there, so until it has finished the script stops in `[provenance]` and names `Release desktop app`. That stop is not a fault. A riverctl tag on the same commit has the same effect.
+8. When the wait exits 0, publish the pointer records (`river-publish.md`, step 7).
 
 Done this way the gap should be about 50 minutes, plus any hands-on test.
 
