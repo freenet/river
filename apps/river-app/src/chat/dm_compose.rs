@@ -725,11 +725,11 @@ pub(super) fn composer(chat: &Chat, p: &Palette, k: &Kit) -> El {
     );
     if editable {
         input = input
-            .on_input_key(|s: &mut RiverApp, ev, _| {
+            .on_input_key(|s: &mut RiverApp, ev, tx| {
                 // Escape goes back, as it does from anywhere else in the thread; the draft stays.
                 let escape = ev.key == rune::Key::Escape;
                 if escape {
-                    s.chat.back_from_dm();
+                    s.chat.escape_dm(tx);
                 }
                 escape
             })

@@ -213,10 +213,10 @@ impl Chat {
             return true;
         }
         if super::overview::is_chord(ev) {
-            if self.overview_chord(std::time::Instant::now())
-                && let Some(row) = self.inbox_focus()
-            {
-                tx.focus(row, true);
+            let was = self.overview;
+            self.overview_chord(std::time::Instant::now());
+            if self.overview != was {
+                self.settle_inbox_focus(tx);
             }
             return true;
         }

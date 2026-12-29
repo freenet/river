@@ -801,7 +801,10 @@ fn inbox_row(t: &UnreadThread, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press(move |s: &mut RiverApp| s.chat.overview_open_dm(&room, &peer))
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut rune::Tx| {
+            s.chat.overview_open_dm(&room, &peer);
+            s.chat.settle_inbox_focus(tx);
+        })
         .child(
             col()
                 .grow(1.0)
@@ -840,6 +843,13 @@ pub struct Aside {
     peer: String,
     /// The composer had the keyboard when the thread opened.
     pub(super) restore_composer: bool,
+}
+
+impl Aside {
+    /// Its room and peer, as [`DmUi::open_key`].
+    pub(super) fn key(&self) -> (&str, &str) {
+        (&self.room, &self.peer)
+    }
 }
 
 impl Chat {
@@ -997,7 +1007,8 @@ impl Chat {
             return false;
         }
         self.remember_scroll();
-        let from_inbox = self.overview && self.overview_restore;
+        self.drop_thread_under(None);
+        let from_inbox = self.overview_restore;
         self.leave_overview();
         self.inbox_return = false;
         // A thread left for another gets what a notification reply left for it.
@@ -1058,8 +1069,16 @@ impl Chat {
     /// The thread's Back button, and Escape: to the inbox when it was opened from there, else
     /// to the room.
     pub fn back_from_dm(&mut self) {
-        if !(self.inbox_return && self.open_overview()) {
+        if !self.back_to_inbox() {
             self.close_dm();
+        }
+    }
+
+    /// [`Chat::back_from_dm`] by Escape.
+    pub(super) fn escape_dm(&mut self, tx: &mut rune::Tx) {
+        self.back_from_dm();
+        if self.overview {
+            self.settle_inbox_focus(tx);
         }
     }
 
@@ -1282,9 +1301,9 @@ pub(super) fn thread_pane(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> El
         .key("dm-thread")
         // Escape goes back, wherever focus is in the thread. Dialogs and menus live
         // in the overlay layer and take their own Escape first.
-        .on_key(|s: &mut RiverApp, ev, _| {
+        .on_key(|s: &mut RiverApp, ev, tx| {
             ev.key == rune::Key::Escape && s.chat.dm.is_open() && {
-                s.chat.back_from_dm();
+                s.chat.escape_dm(tx);
                 true
             }
         })

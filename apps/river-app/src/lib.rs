@@ -3937,7 +3937,14 @@ pub fn spec() -> AppSpec<RiverApp> {
             if s.chat.history_arrow(ev, tx) {
                 return true;
             }
-            ev.key == rune::Key::Escape && s.chat.escape()
+            ev.key == rune::Key::Escape && {
+                let inbox = s.chat.overview;
+                let acted = s.chat.escape();
+                if s.chat.overview != inbox {
+                    s.chat.settle_inbox_focus(tx);
+                }
+                acted
+            }
         }),
         ..AppSpec::new("River", WINDOW_SIZE, RiverApp::detached, view)
     }

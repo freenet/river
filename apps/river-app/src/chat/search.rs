@@ -384,7 +384,8 @@ impl Chat {
             return false;
         }
         // The panel searches the room, which the inbox or a thread covers: go back to it.
-        self.close_overview_to_room();
+        self.drop_thread_under(None);
+        self.close_overview();
         self.close_dm();
         if self.search.is_some() {
             // The one search that holds the keyboard: not both boxes at once.

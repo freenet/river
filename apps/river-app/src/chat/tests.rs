@@ -8025,6 +8025,27 @@ fn the_open_room_is_reported_read_up_to_its_newest_message_once() {
 }
 
 #[test]
+fn a_room_the_inbox_covers_is_not_reported_read_until_it_closes() {
+    let mut rt = node_rooms(|_| {});
+    read_reports(&mut rt);
+    rt.update(|s, _| assert!(s.chat.open_overview()));
+    let mut rooms = rt.state.chat.rooms().to_vec();
+    let open = rt.state.chat.room().unwrap().key.clone();
+    let room = rooms.iter_mut().find(|r| r.key == open).unwrap();
+    let mut next = room.messages.last().unwrap().clone();
+    next.key = "424242".into();
+    next.pending = None;
+    room.messages.push(next);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, super::LinkStatus::Live, 29_000_002);
+    });
+    assert!(read_reports(&mut rt).is_empty(), "nobody saw it");
+    rt.update(|s, _| s.chat.close_overview());
+    assert_eq!(read_reports(&mut rt), ["424242".to_owned()]);
+}
+
+#[test]
 fn an_open_room_other_than_the_first_is_the_only_one_reported_on_the_first_load() {
     let mut s = node_chat();
     s.chat.set_window_front(true);

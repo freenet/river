@@ -168,11 +168,16 @@ fn key(rt: &mut Runtime<RiverApp>, key: Key) {
 /// Ctrl+I, pressed anew.
 fn chord(rt: &mut Runtime<RiverApp>) {
     rt.update(|s, _| s.chat.inbox_chord_at = None);
-    held_chord(rt);
+    send_chord(rt);
 }
 
-/// Ctrl+I right after another.
+/// Ctrl+I right after another, however slow the frames between them were.
 fn held_chord(rt: &mut Runtime<RiverApp>) {
+    rt.update(|s, _| s.chat.inbox_chord_at = Some(std::time::Instant::now()));
+    send_chord(rt);
+}
+
+fn send_chord(rt: &mut Runtime<RiverApp>) {
     rt.key(KeyEvent {
         key: Key::Command('i'),
         mods: Mods {
@@ -358,5 +363,166 @@ fn the_inbox_over_a_thread_goes_back_to_it_and_nothing_in_it_is_read_meanwhile()
             chat.inbox_return
         );
         key(&mut rt, Key::Escape);
+        assert_eq!(open_room(&rt), Some(OPEN), "not the thread again");
+        assert_eq!(focused(&rt), None);
     }
+}
+
+#[test]
+fn the_chord_does_nothing_behind_a_dialog_or_the_switcher() {
+    type Open = fn(&mut super::Chat);
+    let over: [(&str, Open); 2] = [
+        ("settings", |c| {
+            c.open_settings();
+        }),
+        ("switcher", |c| {
+            c.toggle_switcher();
+        }),
+    ];
+    for (name, open) in over {
+        let mut rt = many(USUAL);
+        press(&mut rt, "overview-open");
+        rt.update(move |s, _| open(&mut s.chat));
+        settle(&mut rt);
+        chord(&mut rt);
+        assert!(rt.state.chat.overview, "{name}: the page is still there");
+        assert!(rt.state.chat.settings.open || rt.state.chat.switcher.is_some());
+    }
+}
+
+#[test]
+fn the_keyboard_never_lands_outside_the_page() {
+    // From the composer to an empty inbox: nothing to focus, so Enter does nothing.
+    let mut rt = many(USUAL);
+    rt.update(|s, _| s.mark_everything_read());
+    for tab in [Tab::Unread, Tab::Mentions] {
+        if tab == Tab::Mentions {
+            rt.update(|s, _| s.chat.inbox.load(Vec::new()));
+        }
+        press(&mut rt, "composer-field");
+        assert!(rt.state.chat.composer.focused);
+        chord(&mut rt);
+        rt.update(move |s, _| s.chat.overview_tab = tab);
+        assert_eq!(focused(&rt), None, "{tab:?}");
+        key(&mut rt, Key::Escape);
+        assert!(rt.state.chat.composer.focused, "{tab:?}");
+    }
+
+    // Back to a list left scrolled: the arrows scroll it on.
+    let mut rt = many(USUAL);
+    press(&mut rt, "overview-open");
+    rt.wheel(USUAL.0 * 0.6, USUAL.1 * 0.7, -400.0);
+    settle(&mut rt);
+    press(&mut rt, "overview-row-room-12");
+    press(&mut rt, "composer-field");
+    chord(&mut rt);
+    assert_eq!(focused(&rt), None);
+    let before = scrolled(&rt, "overview-rows");
+    key(&mut rt, Key::Down);
+    assert!(scrolled(&rt, "overview-rows") > before);
+
+    // Leaving with a row focused.
+    let mut rt = many(USUAL);
+    chord(&mut rt);
+    key(&mut rt, Key::Escape);
+    assert_eq!(focused(&rt), None, "back to how it was");
+    chord(&mut rt);
+    key(&mut rt, Key::Enter);
+    assert_eq!(open_room(&rt), Some("room-00"));
+    assert_eq!(focused(&rt), None, "the row is gone");
+    // The back button by keyboard: on to the next row.
+    rt.update(|_, tx| tx.focus("inbox-back", true));
+    settle(&mut rt);
+    key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused(&rt).as_deref(), Some("overview-row-room-01"));
+}
+
+#[test]
+fn the_arrows_scroll_after_a_click_on_a_tab() {
+    let mut rt = many(USUAL);
+    press(&mut rt, "overview-open");
+    press(&mut rt, "inbox-tab-mentions");
+    key(&mut rt, Key::Down);
+    assert!(scrolled(&rt, "inbox-mentions") > 0.0);
+}
+
+#[test]
+fn the_covered_room_comes_back_scrolled_as_it_was() {
+    let mut rt = many(SMALL);
+    rt.wheel(SMALL.0 * 0.6, SMALL.1 * 0.4, 150.0);
+    settle(&mut rt);
+    let history = format!("history-scroll-{OPEN}");
+    let before = scrolled(&rt, &history);
+    let end = rt.state.chat.history_pos.borrow().max;
+    assert!(before > 0.0 && before < end - 50.0, "{before} of {end}");
+    chord(&mut rt);
+    key(&mut rt, Key::Escape);
+    assert!((scrolled(&rt, &history) - before).abs() < 1.0);
+}
+
+#[test]
+fn the_covered_room_going_away_keeps_the_inbox_and_reads_nothing() {
+    let mut rt = many(USUAL);
+    press(&mut rt, "overview-open");
+    let rooms = many_rooms().split_off(1);
+    rt.update(move |s, _| {
+        s.chat
+            .show_node_rooms(rooms, None, LinkStatus::Live, 29_000_001);
+    });
+    settle(&mut rt);
+    assert!(rt.state.chat.overview);
+    let under = rt.state.chat.room().expect("another room");
+    assert_eq!((under.key.as_str(), under.unread), ("room-00", 2));
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.chat.room().unwrap().unread, 0);
+}
+
+#[test]
+fn searching_the_room_leaves_the_inbox() {
+    let mut rt = many(USUAL);
+    press(&mut rt, "overview-open");
+    rt.update(|s, _| assert!(s.chat.search_chord()));
+    settle(&mut rt);
+    assert_eq!(open_room(&rt), Some(OPEN));
+    assert!(rt.state.chat.search.is_some());
+}
+
+/// A thread opened from the room's composer, and the inbox over it.
+fn inbox_over_a_thread() -> (Runtime<RiverApp>, String) {
+    let mut rt = many(USUAL);
+    dm::make_peer_a_member(&mut rt);
+    dm::give(&mut rt, dm::empty_rooms());
+    dm::give(&mut rt, dm::conversation().snapshot(true));
+    let peer = dm::peer_key();
+    let uid = peer.clone();
+    press(&mut rt, "composer-field");
+    rt.update(move |s, _| assert!(s.chat.open_dm(OPEN, &uid)));
+    settle(&mut rt);
+    chord(&mut rt);
+    assert!(rt.state.chat.overview);
+    (rt, peer)
+}
+
+#[test]
+fn a_thread_archived_under_the_inbox_does_not_come_back() {
+    let (mut rt, peer) = inbox_over_a_thread();
+    rt.update(move |s, _| {
+        assert!(s.chat.dm_archive(OPEN, &peer));
+    });
+    settle(&mut rt);
+    key(&mut rt, Key::Escape);
+    assert_eq!(open_room(&rt), Some(OPEN));
+    assert!(rt.state.chat.composer.focused, "it had the keyboard before");
+}
+
+#[test]
+fn the_composers_keyboard_survives_a_thread_the_inbox_and_the_thread_again() {
+    let (mut rt, peer) = inbox_over_a_thread();
+    // As from the rail, so it does not lead back to the inbox.
+    rt.update(move |s, _| assert!(s.chat.open_dm(OPEN, &peer)));
+    settle(&mut rt);
+    assert!(rt.state.chat.dm.is_open() && !rt.state.chat.leads_to_inbox());
+    key(&mut rt, Key::Escape);
+    assert_eq!(open_room(&rt), Some(OPEN));
+    assert!(rt.state.chat.composer.focused);
 }

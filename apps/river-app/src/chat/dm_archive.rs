@@ -303,8 +303,10 @@ impl Chat {
             );
         }
         if self.dm.open_key() == Some((room, peer)) {
-            self.close_dm();
+            self.back_from_dm();
         }
+        // Nor does closing the inbox bring it back.
+        self.drop_thread_under(Some((room, peer)));
         self.dm.refresh_archive();
         true
     }

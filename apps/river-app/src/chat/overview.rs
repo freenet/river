@@ -202,8 +202,17 @@ impl Chat {
         UnreadSummary::of(&self.overview_rows())
     }
 
-    /// Open the inbox, or close it when it is open ([`Chat::open_overview`]).
+    /// Whether something is in front that the inbox must neither open nor close behind.
+    fn overview_blocked(&self) -> bool {
+        self.other_dialog_open() || self.invite_picker_open() || self.switcher.is_some()
+    }
+
+    /// Open the inbox, or close it when it is open ([`Chat::open_overview`]). False (and nothing
+    /// happens) while a dialog is up.
     pub fn toggle_overview(&mut self) -> bool {
+        if self.overview_blocked() {
+            return false;
+        }
         if self.overview {
             self.close_overview();
             return true;
@@ -212,15 +221,13 @@ impl Chat {
     }
 
     /// The chord arrived at `now`: opens or closes the inbox, unless it is a held key repeating
-    /// ([`super::switcher::CHORD_QUIET`]). True when that opened it.
-    pub fn overview_chord(&mut self, now: std::time::Instant) -> bool {
-        if !super::switcher::chord_gate(&mut self.inbox_chord_at, now) {
-            return false;
+    /// ([`super::switcher::CHORD_QUIET`]).
+    pub fn overview_chord(&mut self, now: std::time::Instant) {
+        if super::switcher::chord_gate(&mut self.inbox_chord_at, now) {
+            self.toggle_overview();
+            // Leaving the page forgot the time, which here would let a held key open it again.
+            self.inbox_chord_at = Some(now);
         }
-        let opened = self.toggle_overview() && self.overview;
-        // Leaving the page forgot the time, which here would let a held key open it again.
-        self.inbox_chord_at = Some(now);
-        opened
     }
 
     /// Open the inbox: as it was left when what is open was opened from it, else afresh, on the
@@ -230,11 +237,7 @@ impl Chat {
         if self.overview {
             return true;
         }
-        if self.other_dialog_open()
-            || self.invite_picker_open()
-            || self.switcher.is_some()
-            || self.rooms().is_empty()
-        {
+        if self.overview_blocked() || self.rooms().is_empty() {
             return false;
         }
         let resume = std::mem::take(&mut self.inbox_return);
@@ -275,14 +278,62 @@ impl Chat {
         self.stage_inbox_restore();
     }
 
-    /// What gets the keyboard when the chord opens the inbox: the mention last opened from it,
-    /// else the first row. None where that would scroll the list away from where it was left.
-    pub(super) fn inbox_focus(&self) -> Option<String> {
-        if self.overview_tab == Tab::Mentions && self.overview_last.is_some() {
-            return self.overview_last.clone();
+    /// Whether what is open was opened from the inbox.
+    #[cfg(test)]
+    pub fn leads_to_inbox(&self) -> bool {
+        self.inbox_return
+    }
+
+    /// Back to the inbox from what was opened from it, which is done with: closing the inbox then
+    /// shows the room. False when nothing was opened from it, or a dialog is up.
+    pub(super) fn back_to_inbox(&mut self) -> bool {
+        if !self.inbox_return || !self.open_overview() {
+            return false;
         }
+        self.drop_thread_under(None);
+        true
+    }
+
+    /// What gets the keyboard when the chord opens the inbox: the mention last opened from it,
+    /// else the first row. None when there is no row, or where that would scroll the list away
+    /// from where it was left.
+    pub(super) fn inbox_focus(&self) -> Option<String> {
+        let empty = match self.overview_tab {
+            Tab::Unread => self.overview_rows().is_empty() && self.unread_dms().is_empty(),
+            Tab::Mentions => {
+                let last = self.overview_last.as_ref();
+                if let Some(last) = last
+                    && self
+                        .mentions()
+                        .any(|(i, _)| mention_key(&i.room, &i.message) == *last)
+                {
+                    return Some(last.clone());
+                }
+                self.mentions().next().is_none()
+            }
+        };
         let at_top = self.scroll_memory.inbox[self.overview_tab as usize] <= 0.0;
-        at_top.then(|| "inbox-list".to_owned())
+        (at_top && !empty).then(|| "inbox-list".to_owned())
+    }
+
+    /// Give the keyboard a place once a key has opened or closed the inbox: what had it is no
+    /// longer drawn, and rune would hand it to a neighbour, such as a sidebar button.
+    pub(crate) fn settle_inbox_focus(&self, tx: &mut Tx) {
+        if self.overview {
+            match self.inbox_focus() {
+                Some(row) => tx.focus(row, true),
+                None => tx.blur(),
+            }
+            return;
+        }
+        let in_box = if self.dm.is_open() {
+            self.dm_block().is_none()
+        } else {
+            self.composer.focused
+        };
+        if !in_box {
+            tx.blur();
+        }
     }
 
     /// Stop showing the inbox, whatever the reason: the one place `overview` is cleared.
@@ -328,31 +379,40 @@ impl Chat {
         }
     }
 
-    /// Close the inbox to the open room, even if it was opened over a thread.
-    pub(super) fn close_overview_to_room(&mut self) {
-        if let Some(thread) = self.overview_under.take() {
+    /// Forget the thread the inbox was opened over (`only` that one, if given): closing the inbox
+    /// then shows the room, whose composer gets the keyboard the thread would have given it.
+    pub(super) fn drop_thread_under(&mut self, only: Option<(&str, &str)>) {
+        let under = self
+            .overview_under
+            .take_if(|t| only.is_none_or(|only| t.key() == only));
+        if let Some(thread) = under {
             self.overview_restore |= thread.restore_composer;
         }
-        self.close_overview();
     }
 
-    /// A click on a row: open that room, and scroll to `reveal` in it. Opened from the inbox, it
-    /// leads back there.
+    /// A click on a row: open that room, and scroll to `reveal` in it. It leads back to the inbox.
     pub fn overview_open(&mut self, room: &str, reveal: Option<&str>) {
         let from_inbox = self.overview;
+        if self.open_room_at(room, reveal) {
+            self.inbox_return = from_inbox;
+        }
+    }
+
+    /// Open the room keyed `room` and scroll to `reveal` in it. False when it is gone.
+    pub(super) fn open_room_at(&mut self, room: &str, reveal: Option<&str>) -> bool {
         // Computed before opening: opening a room marks it read. A thread or the inbox over the
         // room means its history is not laid out.
         let already_open = self.visible_room().is_some_and(|r| r.key == room);
         if !self.open_room(room) {
-            return;
+            return false;
         }
-        self.inbox_return = from_inbox;
         self.reveal = reveal.map(|m| Reveal {
             centre: false,
             room: room.to_owned(),
             message: m.to_owned(),
             wait: if already_open { 0 } else { 1 },
         });
+        true
     }
 
     /// A click on a mention, which is read now; the others stay as they are. Goes to the message,
@@ -567,8 +627,13 @@ pub(super) fn back_button(key: &'static str, p: &Palette) -> El {
         .focusable(true)
         .cursor(rune::Cursor::Pointer)
         .hover(p.surface_hover)
-        .on_press(|s: &mut RiverApp| {
-            s.chat.open_overview();
+        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
+            s.chat.back_to_inbox();
+            if tx.focus_visible() {
+                s.chat.settle_inbox_focus(tx);
+            } else {
+                tx.blur();
+            }
         })
         .child(rune::icon(&icons::CHEVRON_LEFT, 16.0).color(p.text_secondary))
         .child(label("Inbox", st::SMALL_STRONG, p.text_secondary))
@@ -602,7 +667,10 @@ fn overview_row(r: &OverviewRow, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press(move |s: &mut RiverApp| s.chat.overview_open(&key, reveal.as_deref()))
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
+            s.chat.overview_open(&key, reveal.as_deref());
+            s.chat.settle_inbox_focus(tx);
+        })
         .child(
             col()
                 .grow(1.0)
@@ -703,9 +771,13 @@ fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
         .cursor(rune::Cursor::Pointer)
         .focusable(true)
         .hover(p.row_hover)
-        .on_press(move |s: &mut RiverApp| {
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
             s.chat
-                .open_mention(&room, &message, std::time::Instant::now())
+                .open_mention(&room, &message, std::time::Instant::now());
+            // Else the row unfolded or folded, and keeps the keyboard.
+            if !s.chat.overview {
+                s.chat.settle_inbox_focus(tx);
+            }
         })
         // The dot's place is kept on a read row, so the text lines up.
         .child({
@@ -738,7 +810,13 @@ fn tab_button(tab: Tab, title: &str, count: usize, current: Tab, p: &Palette) ->
         .focusable(true)
         .focus_selected(on)
         .a11y_selected(on)
-        .on_press(move |s: &mut RiverApp| s.chat.show_inbox_tab(tab))
+        // As the inbox's entry: a click leaves the arrows to scroll the list.
+        .on_press_tx(move |s: &mut RiverApp, tx: &mut Tx| {
+            s.chat.show_inbox_tab(tab);
+            if !tx.focus_visible() {
+                tx.blur();
+            }
+        })
         .child(label(
             title,
             if on { st::ROOM_STRONG } else { st::ROOM },
