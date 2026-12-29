@@ -1229,6 +1229,32 @@ fn mark_as_read_on_a_future_dated_message_keeps_what_the_window_missed() {
     s.missed = (PRIVATE_ROOM.to_owned(), 2);
     s.mark_read_through(PRIVATE_ROOM, "future");
     assert_eq!(s.missed.1, 2);
+    // The newest of the others does say that nothing is left.
+    s.mark_read_through(PRIVATE_ROOM, "a1");
+    assert_eq!(s.missed.1, 0);
+}
+
+/// The tolerance ends inside a minute, so a message within it and one dated ahead can share that
+/// minute, with an arrival between them.
+#[test]
+fn an_arrival_in_the_minute_of_a_future_dated_message_counts() {
+    let mut chat = node_chat().chat;
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    let at = rooms[i].messages.len() - 1;
+    rooms[i].messages[at].time = now + 1;
+    let mut fast = rooms[i].messages[at].clone();
+    fast.key = "fast".into();
+    rooms[i].messages.insert(at, fast);
+    chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now);
+    chat.select(PRIVATE_ROOM);
+    let other = rooms.iter().find(|r| r.key != PRIVATE_ROOM).unwrap();
+    chat.select(&other.key.clone());
+    let mut arrival = rooms[i].messages[at].clone();
+    arrival.key = "a1".into();
+    rooms[i].messages.insert(at + 1, arrival);
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now + 1);
+    let room = chat.rooms().iter().find(|r| r.key == PRIVATE_ROOM).unwrap();
+    assert_eq!(room.unread, 1);
 }
 
 #[test]

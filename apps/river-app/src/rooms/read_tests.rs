@@ -209,6 +209,9 @@ fn a_marker_on_a_future_dated_message_loses_to_one_that_is_not() {
     let k = keys(&ms);
     assert!(is_further(&ms[1].id(), Some(&ms[4].id()), &k, &[]));
     assert!(!is_further(&ms[4].id(), Some(&ms[1].id()), &k, &[]));
+    assert!(!is_further(&ms[4].id(), None, &k, &[]));
+    let unmarked = slot(&ms, None);
+    assert_eq!(slot_with_marker(Some(&unmarked), &k[4], &k, None), Ok(None));
     let stored = slot(&ms, Some(&ms[4]));
     let out = slot_with_marker(Some(&stored), &k[3], &k, None)
         .unwrap()

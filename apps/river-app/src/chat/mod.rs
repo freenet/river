@@ -363,7 +363,13 @@ impl ReadMark {
             .find(|m| !room.ahead.contains(&m.key))
             // Every message is dated ahead: whatever else arrives is unread.
             .map_or(0, |m| m.time);
-        let at_time = room.messages.iter().filter(|m| m.time == time).count();
+        // One dated ahead can share the minute (the tolerance ends inside it): it is read by
+        // itself, and counted here it would stand for an arrival that sorts before it.
+        let at_time = room
+            .messages
+            .iter()
+            .filter(|m| m.time == time && !room.ahead.contains(&m.key))
+            .count();
         Some(ReadMark { time, at_time })
     }
 

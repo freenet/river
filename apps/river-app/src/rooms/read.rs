@@ -77,21 +77,18 @@ fn place(
 
 /// Whether `candidate` is strictly further along than `held`, as the web UI's
 /// `furthest_read_marker` decides it: further in the room's order wins; one that is not found
-/// loses to one that is; with neither found nothing is further (the held one stays).
+/// loses to one that is, and is never further, even than no marker.
 pub fn is_further(
     candidate: &MessageId,
     held: Option<&MessageId>,
     known: &[MessageOrderKey],
     slot: &[MessageOrderKey],
 ) -> bool {
-    let Some(held) = held else {
-        return true;
+    let Some(candidate) = place(candidate, known, slot) else {
+        return false;
     };
-    match (place(candidate, known, slot), place(held, known, slot)) {
-        (Some(c), Some(h)) => c > h,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
+    held.and_then(|held| place(held, known, slot))
+        .is_none_or(|held| candidate > held)
 }
 
 /// `current` (a stored `Present` slot, as a `GetVersionedResponse` gave it) with its read marker
