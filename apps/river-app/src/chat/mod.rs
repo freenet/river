@@ -343,6 +343,9 @@ pub enum LinkStatus {
 /// Where the user had read a room up to, kept for rooms read from the node (which this app
 /// does not write back): the time of the newest message then, and how many messages had that
 /// exact time, so messages arriving later in the same minute still count as unread.
+///
+/// Never the time of a message dated ahead of the clock, which would hide everything arriving
+/// until then: those are read one by one ([`Room::seen_ahead`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadMark {
     time: u32,
@@ -350,8 +353,17 @@ struct ReadMark {
 }
 
 impl ReadMark {
-    fn of(room: &Room) -> Option<ReadMark> {
-        let time = room.last_message()?.time;
+    /// The mark of `room` read to its end at `now`. None for a room with no messages.
+    fn of(room: &Room, now: u32) -> Option<ReadMark> {
+        room.last_message()?;
+        let time = room
+            .messages
+            .iter()
+            .rev()
+            .map(|m| m.time)
+            .find(|time| *time <= now)
+            // Every message is dated ahead: whatever else arrives is unread.
+            .unwrap_or(0);
         let at_time = room.messages.iter().filter(|m| m.time == time).count();
         Some(ReadMark { time, at_time })
     }
@@ -367,7 +379,7 @@ impl ReadMark {
             } else {
                 m.time > self.time
             };
-            if after && m.author != room.me {
+            if after && m.author != room.me && !room.seen_ahead.contains(&m.key) {
                 count += 1;
             }
         }
@@ -486,6 +498,8 @@ pub struct Chat {
     pub now: u32,
     /// Where each room was read up to on this device, by room key (rooms from the node only).
     read: HashMap<String, ReadMark>,
+    /// [`Room::seen_ahead`] by room key, kept across the node's updates of the rooms.
+    seen_ahead: HashMap<String, std::collections::BTreeSet<String>>,
     /// Whether rooms from the node have been shown yet, so the room the web UI had open opens
     /// only the first time.
     node_rooms_shown: bool,
@@ -884,7 +898,13 @@ impl Chat {
             return;
         };
         // Not a message of yours still on its way: the node does not have it yet.
-        let Some(newest) = room.messages.iter().rev().find(|m| m.pending.is_none()) else {
+        // Nor one dated ahead of the clock: the marker would hide what arrives until then.
+        let Some(newest) = room
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.pending.is_none() && m.time <= self.now)
+        else {
             return;
         };
         let (room_key, up_to) = (room.key.clone(), newest.key.clone());
@@ -1000,6 +1020,7 @@ impl Chat {
             day_zero,
             now,
             read: HashMap::new(),
+            seen_ahead: HashMap::new(),
             node_rooms_shown: false,
             issues: Default::default(),
             mode: Mode::Write,
@@ -1318,8 +1339,19 @@ impl Chat {
         self.day_zero = 0;
         self.today = now / model::MINUTES_PER_DAY;
         for room in &mut rooms {
+            if let Some(seen) = self.seen_ahead.get(&room.key) {
+                room.seen_ahead = seen.clone();
+            }
             if let Some(mark) = self.read.get(&room.key) {
                 room.unread = mark.unread(room);
+            } else if !room.seen_ahead.is_empty() {
+                // The node counted these: it is not told of them.
+                let from = room.read_to.as_ref().map_or(0, |r| r.shown);
+                let seen = room.messages[from..]
+                    .iter()
+                    .filter(|m| m.author != room.me && room.seen_ahead.contains(&m.key))
+                    .count();
+                room.unread = room.unread.saturating_sub(seen);
             }
         }
         if self.full_list {
@@ -1346,14 +1378,9 @@ impl Chat {
         // counts what it missed itself, see `RiverApp::unread`). Not while a direct-message
         // thread or the inbox covers it.
         if !self.room_covered() {
-            if let Some(room) = self.room_mut() {
-                room.unread = 0;
-            }
-            if let Some(room) = self.room()
-                && let Some(mark) = ReadMark::of(room)
-            {
-                self.read.insert(room.key.clone(), mark);
-            }
+            self.bump_rooms_rev();
+            let open = self.selected.clone();
+            self.read_to_end(&open);
         }
         self.reads_held = false;
         self.report_read();
@@ -1408,17 +1435,34 @@ impl Chat {
 
     /// Mark the room keyed `key` read, without opening it.
     pub fn mark_read(&mut self, key: &str) {
-        let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
-            return;
-        };
-        let was_unread = room.unread != 0;
-        room.unread = 0;
-        if let Some(mark) = ReadMark::of(room) {
-            self.read.insert(key.to_owned(), mark);
-        }
-        if was_unread {
+        if self.read_to_end(key) == Some(true) {
             self.bump_rooms_rev();
         }
+    }
+
+    /// Everything in the room keyed `key` is read on this device. Whether anything in it was
+    /// unread; None if there is no such room.
+    fn read_to_end(&mut self, key: &str) -> Option<bool> {
+        let now = self.now;
+        let room = self.rooms.iter_mut().find(|r| r.key == key)?;
+        let was_unread = room.unread != 0;
+        room.unread = 0;
+        room.seen_ahead = room
+            .messages
+            .iter()
+            .filter(|m| m.time > now || room.seen_ahead.contains(&m.key))
+            .map(|m| m.key.clone())
+            .collect();
+        if room.seen_ahead.is_empty() {
+            self.seen_ahead.remove(key);
+        } else {
+            self.seen_ahead
+                .insert(key.to_owned(), room.seen_ahead.clone());
+        }
+        if let Some(mark) = ReadMark::of(room, now) {
+            self.read.insert(key.to_owned(), mark);
+        }
+        Some(was_unread)
     }
 
     /// Bring the room keyed `key` to the front, as a click on its notification does: open it,
@@ -1475,14 +1519,9 @@ impl Chat {
         if key != self.selected {
             self.remember_scroll();
         }
-        let Some(room) = self.rooms.iter_mut().find(|r| r.key == key) else {
+        let Some(was_unread) = self.read_to_end(key) else {
             return;
         };
-        let was_unread = room.unread != 0;
-        room.unread = 0;
-        if let Some(mark) = ReadMark::of(room) {
-            self.read.insert(key.to_owned(), mark);
-        }
         if was_unread {
             self.bump_rooms_rev();
         }

@@ -37,6 +37,13 @@
 //! web UI stored after this app read the room is not moved back: messages are compared by their
 //! place in the room's order, `(time, id)` ([`MessageOrderKey`]), found in the messages this app
 //! holds and in the slot's own copy of the room.
+//!
+//! **Never on a message dated ahead.** A message whose sender's clock runs fast is last in the room
+//! until its claimed time comes, and everything that arrives until then sorts before it. This app
+//! never puts the marker on one more than [`AHEAD_TOLERANCE`](crate::signed_time::AHEAD_TOLERANCE)
+//! ahead, and one found there (an earlier build put it there) counts as not found, here and in
+//! `LiveRoom::read_to`, as in the web UI: everything is unread until the room is read again,
+//! which puts the marker back on a message it can be trusted on.
 
 use ciborium::Value;
 use river_core::room_state::message::{MessageId, MessageOrderKey};
@@ -50,12 +57,19 @@ pub const MARKER_FIELD: &str = "last_read_message_id";
 pub type Known = Vec<MessageOrderKey>;
 
 /// Where `id` stands in the room: from the messages this app holds, else from the slot's copy.
+/// None for a message dated ahead of this device's clock: its place says nothing.
 fn place(
     id: &MessageId,
     known: &[MessageOrderKey],
     slot: &[MessageOrderKey],
 ) -> Option<MessageOrderKey> {
-    known.iter().chain(slot).find(|k| &k.id == id).cloned()
+    let now = river_core::SignedTime::now();
+    known
+        .iter()
+        .chain(slot)
+        .find(|k| &k.id == id)
+        .filter(|k| !crate::signed_time::is_ahead(k.time, now))
+        .cloned()
 }
 
 /// Whether `candidate` is strictly further along than `held`, as the web UI's

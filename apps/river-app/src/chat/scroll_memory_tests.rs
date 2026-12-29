@@ -237,7 +237,7 @@ fn reopening_reads_the_room_exactly_as_without_the_memory() {
     assert_eq!(unread(&rt), 0, "opening the room reads it");
     assert_eq!(
         rt.state.chat.read.get(A).cloned(),
-        super::ReadMark::of(rt.state.chat.room().unwrap()),
+        super::ReadMark::of(rt.state.chat.room().unwrap(), u32::MAX),
         "the local mark is at the newest message"
     );
     assert_offset(&rt, 500.0);

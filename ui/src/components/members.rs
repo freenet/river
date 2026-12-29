@@ -2933,6 +2933,7 @@ fn build_imported_room_data(export: IdentityExport) -> crate::room_data::RoomDat
         previous_contract_key: None,
         rekey_merge: Default::default(),
         own_purges: Default::default(),
+        read_ahead: Default::default(),
         // Restore the invitation-carried room secrets so a non-owner of a
         // private room keeps the secret across a device migration
         // (freenet/river#306). Folded into the `#[serde(skip)]` `secrets` map
@@ -2989,6 +2990,7 @@ fn _room_data_swap_classification(rd: crate::room_data::RoomData) {
         previous_contract_key: _,
         rekey_merge: _,
         own_purges: _,
+        read_ahead: _, // this session only
         invitation_secrets: _,
     } = rd;
 }

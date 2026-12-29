@@ -10,6 +10,8 @@ use super::history_window::{
     INITIAL_WINDOW_ITEMS, WINDOW_ANCHOR_KEYS, WINDOW_GROWTH_ITEMS,
 };
 use super::{display_item_key, display_item_newest, DisplayItem, NewestKey};
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::components::app::document_title::SeenEnd;
 #[cfg(target_arch = "wasm32")]
 use crate::components::app::CURRENT_ROOM;
 #[cfg(target_arch = "wasm32")]
@@ -133,7 +135,11 @@ pub(super) struct ReaderPosition {
     /// The last value `note_newest_seen` published, so a repeat check (every
     /// settle, every render) schedules nothing.
     #[cfg(target_arch = "wasm32")]
-    seen_noted: std::cell::RefCell<Option<(ed25519_dalek::VerifyingKey, MessageId)>>,
+    seen_noted: std::cell::RefCell<Option<SeenEnd>>,
+    /// The end of the last render's range as the read rule sees it, `None`
+    /// while newer messages are withheld: what `note_newest_seen` publishes.
+    #[cfg(target_arch = "wasm32")]
+    range_end: std::cell::RefCell<Option<SeenEnd>>,
     /// The end hold: `Some(end)` while the view sits at the end an explicit
     /// request put it at, or a scroll settled at; `end` is where the view
     /// sits at the end, as of the last scroll event (`HeldView`). Rows changing
@@ -148,7 +154,7 @@ pub(super) struct ReaderPosition {
     /// empty range). The next render tells a change of newest message from
     /// rows changing height by it. While the range reaches the room's latest
     /// message (`!has_newer`), it is what `follow_arrival_at_end` compares an
-    /// arrival against and what `note_newest_seen` publishes.
+    /// arrival against.
     range_newest: std::cell::RefCell<Option<(ed25519_dalek::VerifyingKey, NewestKey)>>,
     /// The reading rows measured just before a patch that adds or removes
     /// rows above them (the backfill, a head swap), for
@@ -425,6 +431,10 @@ impl ReaderPosition {
     /// range, so the next render's range is never compared against it.
     pub(super) fn forget_range(&self) {
         *self.range_newest.borrow_mut() = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            *self.range_end.borrow_mut() = None;
+        }
         self.end_hold.set(None);
     }
 }
@@ -577,6 +587,12 @@ pub(super) fn resolve_rendered_range(
     if !end_hold_survives(id(&before).as_ref(), id(&shown_newest).as_ref()) {
         reader.end_hold.set(None);
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        *reader.range_end.borrow_mut() = room
+            .filter(|_| !history_window.has_newer)
+            .and_then(|room| seen_end(groups, room, chrono::Utc::now().timestamp_millis()));
+    }
     // Tell the settle handler whether a bottom-settle trim would shrink
     // anything.
     reader.window_overgrown.set(
@@ -584,6 +600,45 @@ pub(super) fn resolve_rendered_range(
             || history_window.end - history_window.start > INITIAL_WINDOW_ITEMS,
     );
     (history_window, head_removed)
+}
+
+/// The end of `groups` as the read rule sees it at `now_ms`: the newest message
+/// not dated ahead, and those after it. Within an event summary only its newest
+/// event is looked at; events are never counted as unread. `None` for no items.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(super) fn seen_end(
+    groups: &[DisplayItem],
+    room: ed25519_dalek::VerifyingKey,
+    now_ms: i64,
+) -> Option<SeenEnd> {
+    let limit = now_ms.saturating_add(crate::util::send_time::AHEAD_TOLERANCE.as_millis() as i64);
+    let mut ahead = Vec::new();
+    for item in groups.iter().rev() {
+        let newest_first: Vec<(i64, &MessageId)> = match item {
+            DisplayItem::Messages(group) => group
+                .messages
+                .iter()
+                .rev()
+                .map(|m| (m.sent_ms, &m.message_id))
+                .collect(),
+            DisplayItem::Event(summary) => vec![(summary.last_sent_ms, &summary.last_message_id)],
+        };
+        for (sent_ms, id) in newest_first {
+            if sent_ms <= limit {
+                return Some(SeenEnd {
+                    room,
+                    settled: Some(id.clone()),
+                    ahead,
+                });
+            }
+            ahead.push(id.clone());
+        }
+    }
+    (!ahead.is_empty()).then_some(SeenEnd {
+        room,
+        settled: None,
+        ahead,
+    })
 }
 
 /// Trailing delay used to spot a scroll settling on browsers with no
@@ -1010,12 +1065,7 @@ pub(super) fn note_newest_seen(reader: &ReaderPosition) {
     if reader.has_newer.get() {
         return;
     }
-    let Some(newest) = reader
-        .range_newest
-        .borrow()
-        .as_ref()
-        .map(|(room, key)| (*room, key.id.clone()))
-    else {
+    let Some(newest) = reader.range_end.borrow().clone() else {
         return;
     };
     if reader.seen_noted.borrow().as_ref() == Some(&newest) {
@@ -1368,6 +1418,29 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// Backlog 1286: the read rule gets the newest message not dated ahead, and
+    /// those dated ahead after it, so the marker never rests on one of them.
+    #[test]
+    fn the_seen_end_separates_messages_dated_ahead() {
+        let room = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key();
+        // Events one second apart from the epoch; the first is dated 0.
+        let items = events(200);
+        let id = |i: usize| display_item_newest(&items[i]).unwrap().id;
+        let tolerance = crate::util::send_time::AHEAD_TOLERANCE.as_millis() as i64;
+
+        // The newest is exactly the tolerance ahead: ordinary clock skew.
+        let end = seen_end(&items, room, 199_000 - tolerance).unwrap();
+        assert_eq!((end.settled, end.ahead), (Some(id(199)), vec![]));
+        // Two are further ahead than that, newest first.
+        let end = seen_end(&items, room, 197_000 - tolerance).unwrap();
+        assert_eq!(end.settled, Some(id(197)));
+        assert_eq!(end.ahead, vec![id(199), id(198)]);
+        // Every shown message is dated ahead: there is nowhere for a marker.
+        let end = seen_end(&items[198..], room, 197_000 - tolerance).unwrap();
+        assert_eq!((end.settled, end.ahead.len()), (None, 2));
+        assert_eq!(seen_end(&[], room, 0), None);
     }
 
     /// Opening for a jump owns the view like a request, until the jump's effect

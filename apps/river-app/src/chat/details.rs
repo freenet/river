@@ -200,6 +200,7 @@ impl Chat {
         self.drafts.remove(&key);
         // Where it was read up to is not kept: joined again, it counts unread afresh.
         self.read.remove(&key);
+        self.seen_ahead.remove(&key);
         self.inbox.forget_room(&key);
         self.forget_join_name(&key);
         match self.source {

@@ -224,6 +224,30 @@ test.describe("Unseen arrivals versus the viewport (A07)", () => {
     await expect(teamChatBadge(page), "the reader reached the newest message and the room still counts it unread").toHaveCount(0);
   });
 
+  // Backlog 1286: the room's last message claims to be six hours ahead, so every
+  // arrival sorts above it.
+  test("an arrival above a future-dated message the reader has seen counts as unread", async ({ page }) => {
+    await openRoomAtBottom(page, "Team Chat Room");
+    await fillHistory(page);
+    await callRiverTest(page, "deliverTimedMessages", 0, [
+      { text: "from a fast clock", sentSecs: 6 * 60 * 60, receivedSecs: 0 },
+    ]);
+    await readerReturnsToEnd(page);
+    await expect.poll(() => onScreen(page, "from a fast clock"), { message: "premise: the reader saw it" }).toBe(true);
+    await settle(page);
+    await selectListedRoom(page, "Public Discussion Room");
+    await expect(teamChatBadge(page), "the seen future-dated message still counts").toHaveCount(0);
+
+    await selectListedRoom(page, "Team Chat Room");
+    await readerScrollsWithoutGesture(page, 0);
+    await expectParkedAwayFromEnd(page);
+    await callRiverTest(page, "insertMessageBeforeLast", "honest arrival above it");
+    await expect(page.getByText("honest arrival above it")).toHaveCount(1);
+    expect(await onScreen(page, "honest arrival above it"), "premise: the reader has not seen it").toBe(false);
+    await selectListedRoom(page, "Public Discussion Room");
+    await expect(teamChatBadge(page), "the arrival is hidden behind the future-dated message").toHaveText("1");
+  });
+
   test("hiding the tab while scrolled up does not mark the room read", async ({ page }) => {
     await parkInTeamChat(page);
     await deliverOffscreen(page, "arrival before the tab hides");

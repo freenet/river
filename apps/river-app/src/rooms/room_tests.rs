@@ -343,6 +343,37 @@ fn the_read_position_holds_when_its_message_is_deleted_or_rolls_out() {
     assert_eq!(view(&stored), (1, Some(0)), "what is left is newer");
 }
 
+/// Backlog 1286: a marker the web UI (or an earlier build) left on a join event or message dated
+/// hours ahead does not hide what arrives before that time comes.
+#[test]
+fn a_read_position_on_a_future_dated_message_or_join_hides_nothing() {
+    let f = Fixture::new();
+    let now = river_core::SignedTime::now().secs();
+    let say = |at, body| f.message(&f.owner, at, body);
+    let text = |t: &str| RoomMessageBody::public(t.into());
+    for (ahead, body, unread) in [
+        (6 * 3600, RoomMessageBody::join_event(), 2),
+        (6 * 3600, text("from the future"), 3),
+        // Ordinary clock skew: a position like any other.
+        (30, text("a little fast"), 0),
+    ] {
+        let last = say(now + ahead, body);
+        let mut state = f.private_state();
+        state.recent_messages.messages = vec![
+            say(now - 200, text("one")),
+            say(now - 100, text("two")),
+            last.clone(),
+        ];
+        let mut stored = f.stored(state);
+        stored.last_read_message_id = Some(last.id());
+        assert_eq!(
+            LiveRoom::new(stored).view(&minutes).unread,
+            unread,
+            "{ahead}"
+        );
+    }
+}
+
 #[test]
 fn a_room_without_a_local_identity_shows_nobody_as_you() {
     let f = Fixture::new();

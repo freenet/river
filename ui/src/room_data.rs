@@ -400,6 +400,13 @@ pub struct RoomData {
     /// Persisted to delegate storage.
     #[serde(default)]
     pub last_read_message_id: Option<MessageId>,
+    /// Messages dated ahead of this device's clock that the reader has had on
+    /// screen. The marker above never rests on one (it would hide every
+    /// arrival until that time came), so they are remembered one by one and
+    /// left out of the unread count. Not persisted: after a reload such a
+    /// message counts as unread again until the room is opened.
+    #[serde(skip)]
+    pub read_ahead: std::collections::BTreeSet<MessageId>,
     /// All decrypted room secrets by version (if room is private)
     /// Maps secret_version -> decrypted 32-byte secret
     #[serde(skip)]
@@ -2606,6 +2613,24 @@ pub(crate) fn merge_room_order(
     }
 }
 
+/// Where a room's read marker stands in its messages: everything up to there
+/// has been read. `None` when it says nothing about that: there is no marker,
+/// its message has left the buffer, or its message is dated ahead of this
+/// device's clock ([`is_ahead`](crate::util::send_time::is_ahead)), so that it
+/// is last whatever was read (stored by an older build, or by a device whose
+/// clock runs fast).
+pub(crate) fn read_marker_position(
+    messages: &[river_core::room_state::message::AuthorizedMessageV1],
+    marker: Option<&MessageId>,
+) -> Option<usize> {
+    let marker = marker?;
+    let now = crate::util::get_current_system_time().into();
+    messages
+        .iter()
+        .position(|m| &m.id() == marker)
+        .filter(|at| !crate::util::send_time::is_ahead(messages[*at].message.time, now))
+}
+
 /// Of two copies' read markers for one room, the one furthest along in
 /// `messages` — the room's MERGED `recent_messages`, which is in chronological
 /// order (freenet/river#801).
@@ -2613,8 +2638,11 @@ pub(crate) fn merge_room_order(
 /// Read markers only ever move forward (`document_title::read_marker_update`),
 /// so the further one is the newer observation, whichever copy or delegate
 /// generation it came from. A marker not in the buffer (evicted, so it places
-/// nothing and the badge counts the whole buffer) loses to one that is. If
-/// neither is in it, `local` is kept, falling back to `incoming`.
+/// nothing and the badge counts the whole buffer) loses to one that is. So
+/// does one on a message dated ahead of this device's clock
+/// ([`is_ahead`](crate::util::send_time::is_ahead)): it is last in the buffer
+/// whatever was read, so it places nothing either. If neither places anything,
+/// `local` is kept, falling back to `incoming`.
 ///
 /// Known limit: a marker can also leave the buffer by being NEWER than it
 /// places, e.g. pointing at a message a ban later purged. Such a marker loses
@@ -2626,11 +2654,7 @@ pub(crate) fn furthest_read_marker(
     local: Option<MessageId>,
     incoming: Option<MessageId>,
 ) -> Option<MessageId> {
-    let position = |marker: &Option<MessageId>| {
-        marker
-            .as_ref()
-            .and_then(|id| messages.iter().position(|m| &m.id() == id))
-    };
+    let position = |marker: &Option<MessageId>| read_marker_position(messages, marker.as_ref());
     match (position(&local), position(&incoming)) {
         (Some(l), Some(i)) if i > l => incoming,
         (Some(_), _) => local,
@@ -2668,6 +2692,7 @@ pub(crate) fn test_minimal_room_data(owner_vk: VerifyingKey) -> RoomData {
         previous_contract_key: None,
         rekey_merge: Default::default(),
         own_purges: Default::default(),
+        read_ahead: Default::default(),
         invitation_secrets: BTreeMap::new(),
     }
 }
@@ -3001,6 +3026,7 @@ impl Rooms {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -3307,6 +3333,7 @@ impl Rooms {
                             e.self_nickname.clone(),
                             e.last_read_message_id.clone(),
                             e.own_purges.clone(),
+                            e.read_ahead.clone(),
                         )
                     })
                     .expect("AdoptIncoming implies the room is present");
@@ -3361,6 +3388,8 @@ impl Rooms {
                 // not the identity's: unioned, so a purge either copy recorded
                 // can still be re-published (each is keyed by its recipient).
                 room_data.own_purges.union(&existing_state.4);
+                // What this session's reader has seen, like the marker.
+                room_data.read_ahead.extend(existing_state.5);
                 // The re-key merge marker stays the adopted copy's, as in the
                 // non-adopt branch below: it comes from the newer delegate
                 // generation, which knows the contract key the device last
@@ -4026,6 +4055,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -4104,6 +4134,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -4178,6 +4209,7 @@ mod tests {
                 previous_contract_key: None,
                 rekey_merge: Default::default(),
                 own_purges: Default::default(),
+                read_ahead: Default::default(),
                 invitation_secrets: BTreeMap::new(),
             }
         };
@@ -4250,6 +4282,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         }
     }
@@ -5762,6 +5795,7 @@ mod tests {
             self_nickname: _,      // local kept when the adopted copy has none
             last_read_message_id: _, // NOT carried over: furthest of local and adopted wins (#801)
             own_purges: _,         // unioned
+            read_ahead: _,         // unioned (`#[serde(skip)]`, but nothing rebuilds it)
 
             // --- `#[serde(skip)]`: not persisted, so the local values are
             // runtime-only and are rebuilt after the merge —
@@ -7229,6 +7263,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         }
     }
@@ -7635,6 +7670,7 @@ mod tests {
                 previous_contract_key: None,
                 rekey_merge: Default::default(),
                 own_purges: Default::default(),
+                read_ahead: Default::default(),
                 invitation_secrets: BTreeMap::new(),
             }
         };
@@ -8290,6 +8326,7 @@ mod tests {
                 previous_contract_key: None,
                 rekey_merge: Default::default(),
                 own_purges: Default::default(),
+                read_ahead: Default::default(),
                 invitation_secrets: BTreeMap::new(),
             }
         };
@@ -8363,6 +8400,7 @@ mod tests {
                 previous_contract_key: None,
                 rekey_merge: Default::default(),
                 own_purges: Default::default(),
+                read_ahead: Default::default(),
                 invitation_secrets: BTreeMap::new(),
             }
         };
@@ -8603,6 +8641,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -9004,6 +9043,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -10593,6 +10633,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         }
     }
@@ -10849,6 +10890,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -11072,6 +11114,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -11191,6 +11234,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
@@ -11310,6 +11354,7 @@ mod tests {
             previous_contract_key: None,
             rekey_merge: Default::default(),
             own_purges: Default::default(),
+            read_ahead: Default::default(),
             invitation_secrets: BTreeMap::new(),
         };
 
