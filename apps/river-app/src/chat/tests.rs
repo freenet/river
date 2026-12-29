@@ -1115,6 +1115,7 @@ fn rooms_with_a_future_message() -> (Vec<super::Room>, usize, u32) {
     let i = rooms.iter().position(|r| r.key == PRIVATE_ROOM).unwrap();
     let now = rooms[i].messages.iter().map(|m| m.time).max().unwrap() + 10;
     add_from_other(&mut rooms[i], "future", now + AHEAD);
+    rooms[i].ahead.insert("future".into());
     (rooms, i, now)
 }
 
@@ -1183,8 +1184,51 @@ fn a_message_after_a_read_future_dated_one_counts_as_unread() {
     chat.show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now + 2);
     assert_eq!(unread(&chat), ["a2", "a1"]);
     // Its time coming changes nothing.
+    rooms[i].ahead.clear();
     chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now + AHEAD + 1);
     assert_eq!(unread(&chat), ["a2", "a1"]);
+}
+
+/// A sender's clock a few seconds fast can put a message in the next minute. The room says it is
+/// not dated ahead, so it is read and reported as any other.
+#[test]
+fn a_message_in_the_next_minute_is_reported_read_like_any_other() {
+    let mut chat = node_chat().chat;
+    chat.set_window_front(true);
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    rooms[i].messages.pop();
+    rooms[i].ahead.clear();
+    add_from_other(&mut rooms[i], "fast", now + 1);
+    chat.show_node_rooms(rooms, None, super::LinkStatus::Live, now);
+    chat.set_at_bottom(true);
+    chat.select(PRIVATE_ROOM);
+    let told = chat.reported.iter().rfind(|c| c.room == PRIVATE_ROOM);
+    assert_eq!(
+        told.map(|c| c.action.clone()),
+        Some(Action::MarkRead {
+            up_to: "fast".into()
+        })
+    );
+}
+
+/// The open room in a window that is away: what was missed stays counted when "Mark as read" is
+/// pressed on a future-dated message, which is last in the room whatever came after it.
+#[test]
+fn mark_as_read_on_a_future_dated_message_keeps_what_the_window_missed() {
+    let (mut rooms, i, now) = rooms_with_a_future_message();
+    let mut s = node_chat();
+    s.chat.show_node_rooms(
+        rooms.clone(),
+        Some(PRIVATE_ROOM),
+        super::LinkStatus::Live,
+        now,
+    );
+    add_from_other(&mut rooms[i], "a1", now);
+    s.chat
+        .show_node_rooms(rooms, None, super::LinkStatus::Live, now);
+    s.missed = (PRIVATE_ROOM.to_owned(), 2);
+    s.mark_read_through(PRIVATE_ROOM, "future");
+    assert_eq!(s.missed.1, 2);
 }
 
 #[test]

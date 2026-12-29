@@ -8154,6 +8154,35 @@ mod group_messages_clock_tests {
         DateTime::<Utc>::from_timestamp_millis(ms).expect("valid timestamp")
     }
 
+    /// Backlog 1286: a group is split by its claimed times, not the times drawn.
+    /// The second message is drawn at its arrival, beside the first, and is
+    /// still dated ahead.
+    #[test]
+    fn the_seen_end_splits_a_group_at_its_claimed_times() {
+        let owner = signing_key(1);
+        let alice = signing_key(2);
+        let owner_id = member_id_of(&owner);
+        let now = at(1_700_000_000_000);
+        let honest = message_at(owner_id, &alice, now);
+        let ahead = message_at(owner_id, &alice, now + chrono::Duration::hours(6));
+        let mut receive_times = ReceiveTimes::new();
+        for m in [&honest, &ahead] {
+            receive_times.insert(m.id().0 .0, now.timestamp_millis() as f64);
+        }
+        let items = group(
+            &state(vec![honest.clone(), ahead.clone()]),
+            &info(&alice, "Alice"),
+            owner_id,
+            &receive_times,
+            now,
+        );
+        assert_eq!(only_group(&items).messages.len(), 2);
+        let end = history_scroll::seen_end(&items, owner.verifying_key(), now.timestamp_millis())
+            .unwrap();
+        assert_eq!(end.settled, Some(honest.id()));
+        assert_eq!(end.ahead, vec![ahead.id()]);
+    }
+
     /// A message from a clock that runs an hour fast is pinned to when THIS
     /// client first saw it — not to "now", which moves on every render.
     ///

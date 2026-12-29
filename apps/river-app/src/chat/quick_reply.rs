@@ -177,7 +177,7 @@ impl Chat {
             return false;
         };
         let time = room.messages[at].time;
-        if time > self.now {
+        if room.ahead.contains(message) {
             let counted = room.newest_unread(room.unread).any(|m| m.key == message);
             let new = room.seen_ahead.insert(message.to_owned());
             room.unread -= usize::from(counted);

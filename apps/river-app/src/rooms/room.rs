@@ -848,6 +848,12 @@ impl LiveRoom {
                 .filter(|m| Some(m.message.author) != me)
                 .count()
         });
+        let clock = river_core::SignedTime::now();
+        let ahead = shown
+            .iter()
+            .filter(|m| crate::signed_time::is_ahead(m.message.time, clock))
+            .map(|m| message_key(&m.id()))
+            .collect();
         let description = state
             .configuration
             .configuration
@@ -904,6 +910,7 @@ impl LiveRoom {
             me_full_id: me.map_or(0, |me| me.0.0),
             unread,
             read_to,
+            ahead,
             seen_ahead: Default::default(),
             deleted: state
                 .recent_messages

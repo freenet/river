@@ -43,7 +43,10 @@
 //! never puts the marker on one more than [`AHEAD_TOLERANCE`](crate::signed_time::AHEAD_TOLERANCE)
 //! ahead, and one found there (an earlier build put it there) counts as not found, here and in
 //! `LiveRoom::read_to`, as in the web UI: everything is unread until the room is read again,
-//! which puts the marker back on a message it can be trusted on.
+//! which puts the marker back on a message it can be trusted on. Known limits: if the room is not
+//! read before the claimed time comes, the marker counts again and covers what arrived until then;
+//! and "ahead" is by each device's own clock, so one with a wrong clock can disagree with the
+//! others about a marker and store its own.
 
 use ciborium::Value;
 use river_core::room_state::message::{MessageId, MessageOrderKey};

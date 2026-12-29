@@ -4701,6 +4701,19 @@ mod tests {
         );
         assert_eq!(furthest_read_marker(buf, None, gone_b.clone()), gone_b);
         assert_eq!(furthest_read_marker(buf, None, None), None);
+
+        // On a message dated ahead of the clock: last in the buffer, but it
+        // places nothing, so an ordinary marker wins from either side.
+        let mut fast = buf[2].message.clone();
+        fast.time = river_core::SignedTime::new(river_core::SignedTime::now().secs() + 6 * 3600, 0)
+            .unwrap();
+        let fast = river_core::room_state::message::AuthorizedMessageV1::new(fast, &owner);
+        let ahead = Some(fast.id());
+        let mut buf = buf.clone();
+        buf.push(fast);
+        assert_eq!(furthest_read_marker(&buf, ahead.clone(), at(0)), at(0));
+        assert_eq!(furthest_read_marker(&buf, at(0), ahead.clone()), at(0));
+        assert_eq!(furthest_read_marker(&buf, None, ahead.clone()), ahead);
     }
 
     /// The real #801 sequence on a per-room load: the oldest generation's
@@ -4814,6 +4827,7 @@ mod tests {
 
         let (mut older, ids) = test_room_with_messages(&owner, &old_identity, 4, 4);
         older.last_read_message_id = Some(ids[3].clone());
+        older.read_ahead.insert(ids[3].clone());
         let (mut newer, _) = test_room_with_messages(&owner, &new_identity, 2, 4);
         newer.last_read_message_id = Some(ids[0].clone());
 
@@ -4842,6 +4856,7 @@ mod tests {
             "precondition: the adopt branch ran"
         );
         assert_eq!(room.last_read_message_id, Some(ids[3].clone()));
+        assert!(room.read_ahead.contains(&ids[3]), "what was seen is kept");
     }
 
     /// freenet/river#591 — one room's merge failure must not drop the others.

@@ -353,17 +353,16 @@ struct ReadMark {
 }
 
 impl ReadMark {
-    /// The mark of `room` read to its end at `now`. None for a room with no messages.
-    fn of(room: &Room, now: u32) -> Option<ReadMark> {
+    /// The mark of `room` read to its end. None for a room with no messages.
+    fn of(room: &Room) -> Option<ReadMark> {
         room.last_message()?;
         let time = room
             .messages
             .iter()
             .rev()
-            .map(|m| m.time)
-            .find(|time| *time <= now)
+            .find(|m| !room.ahead.contains(&m.key))
             // Every message is dated ahead: whatever else arrives is unread.
-            .unwrap_or(0);
+            .map_or(0, |m| m.time);
         let at_time = room.messages.iter().filter(|m| m.time == time).count();
         Some(ReadMark { time, at_time })
     }
@@ -903,7 +902,7 @@ impl Chat {
             .messages
             .iter()
             .rev()
-            .find(|m| m.pending.is_none() && m.time <= self.now)
+            .find(|m| m.pending.is_none() && !room.ahead.contains(&m.key))
         else {
             return;
         };
@@ -1443,14 +1442,13 @@ impl Chat {
     /// Everything in the room keyed `key` is read on this device. Whether anything in it was
     /// unread; None if there is no such room.
     fn read_to_end(&mut self, key: &str) -> Option<bool> {
-        let now = self.now;
         let room = self.rooms.iter_mut().find(|r| r.key == key)?;
         let was_unread = room.unread != 0;
         room.unread = 0;
         room.seen_ahead = room
             .messages
             .iter()
-            .filter(|m| m.time > now || room.seen_ahead.contains(&m.key))
+            .filter(|m| room.ahead.contains(&m.key) || room.seen_ahead.contains(&m.key))
             .map(|m| m.key.clone())
             .collect();
         if room.seen_ahead.is_empty() {
@@ -1459,7 +1457,7 @@ impl Chat {
             self.seen_ahead
                 .insert(key.to_owned(), room.seen_ahead.clone());
         }
-        if let Some(mark) = ReadMark::of(room, now) {
+        if let Some(mark) = ReadMark::of(room) {
             self.read.insert(key.to_owned(), mark);
         }
         Some(was_unread)

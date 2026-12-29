@@ -366,9 +366,14 @@ fn a_read_position_on_a_future_dated_message_or_join_hides_nothing() {
         ];
         let mut stored = f.stored(state);
         stored.last_read_message_id = Some(last.id());
+        let room = LiveRoom::new(stored).view(&minutes);
+        assert_eq!(room.unread, unread, "{ahead}");
+        // The messages it shows as dated ahead: never the join, nor one within the tolerance.
+        let shown_ahead: Vec<&String> = room.ahead.iter().collect();
+        let key = crate::rooms::room::message_key(&last.id());
         assert_eq!(
-            LiveRoom::new(stored).view(&minutes).unread,
-            unread,
+            shown_ahead,
+            if unread == 3 { vec![&key] } else { vec![] },
             "{ahead}"
         );
     }

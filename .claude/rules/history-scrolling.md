@@ -284,7 +284,11 @@ Known limitations:
 - A marker already stored on one (by an older build, or by a device with a fast
   clock) places nothing, as one that left the buffer does: the whole room
   counts as unread until its end is seen, which moves the marker back to a
-  message it can rest on. Ask `read_marker_position` (`room_data.rs`) where a
+  message it can rest on. Known limits: if the room is not opened before the
+  claimed time comes, that marker counts again and covers what arrived until
+  then; an arrival stamped earlier than a marker inside the 60 s tolerance is
+  not counted; and "ahead" is by each device's own clock, so one with a wrong
+  clock can disagree about a marker and store its own. Ask `read_marker_position` (`room_data.rs`) where a
   marker stands; do not look its id up. The desktop app follows the same rule
   (`apps/river-app/src/rooms/read.rs`).
 

@@ -993,7 +993,8 @@ fn mark_current_room_as_read() {
 /// * forward. A marker already at or past the seen message stays put; a marker
 ///   no longer in the buffer (evicted, so everything counts as unread) moves,
 ///   and so does one on a message dated ahead, which counts the same way;
-/// * to a message still in the buffer, so its position is known.
+/// * to a message still in the buffer and not dated ahead by now, so its
+///   position means something.
 ///
 /// Seen messages dated ahead are returned beside it, once each.
 ///
@@ -1045,7 +1046,10 @@ struct ReadUpdate {
 /// Whether seeing `seen_id` moves the room's marker to it.
 fn marker_moves_to(room_data: &crate::room_data::RoomData, seen_id: &MessageId) -> bool {
     let messages = &room_data.room_state.recent_messages.messages;
-    let Some(seen_at) = messages.iter().position(|m| &m.id() == seen_id) else {
+    // The seen message is held to the marker's own rule. A device clock set back
+    // can date it ahead after it was seen: a marker moved to it would then place
+    // nothing, and the title effect would move it there again on every run.
+    let Some(seen_at) = crate::room_data::read_marker_position(messages, Some(seen_id)) else {
         return false;
     };
     let marker_at =
@@ -3073,6 +3077,32 @@ mod tests {
         assert_eq!(count_unread_in_room_data(rd), 0);
         arrive(rd, msg(&owner_sk, &owner_vk, secs_from_now(0)));
         assert_eq!(count_unread_in_room_data(rd), 1);
+    }
+
+    /// The device clock was set back after the reader saw the newest message, so
+    /// it is dated ahead now. The marker does not move to it, whether or not it
+    /// is there already: that would repeat on every run of the title effect.
+    #[test]
+    fn a_seen_message_the_clock_now_puts_ahead_moves_no_marker() {
+        let (self_sk, _) = keypair();
+        let (owner_sk, owner_vk) = keypair();
+        let messages = vec![
+            msg(&owner_sk, &owner_vk, secs_from_now(-600)),
+            msg(&owner_sk, &owner_vk, secs_from_now(300)),
+        ];
+        let (old, newest) = (messages[0].id(), messages[1].id());
+        let seen = seen_in(owner_vk, &newest);
+        for marker in [None, Some(old), Some(newest)] {
+            let mut rooms = HashMap::new();
+            rooms.insert(
+                owner_vk,
+                room(self_sk.clone(), owner_vk, messages.clone(), marker),
+            );
+            assert_eq!(
+                read_marker_update(&rooms, Some(owner_vk), Some(&seen)),
+                None
+            );
+        }
     }
 
     /// A message less than the tolerance ahead is ordinary clock skew: it holds
