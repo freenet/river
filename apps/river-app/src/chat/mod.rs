@@ -45,6 +45,8 @@ mod dm_archive_tests;
 mod dm_notify_tests;
 #[cfg(test)]
 mod dm_view_tests;
+#[cfg(test)]
+mod inbox_page_tests;
 mod links;
 pub(crate) mod markdown;
 pub mod member_list;
@@ -561,7 +563,7 @@ pub struct Chat {
     flash: Option<search::Flash>,
     /// A drag that began on a reply's strip travelled past a click.
     reply_dragged: bool,
-    /// Whether the inbox is open ([`overview`]).
+    /// Whether the inbox page is open, in the conversation's place ([`overview`]).
     pub overview: bool,
     /// The inbox's tab.
     pub overview_tab: overview::Tab,
@@ -570,6 +572,15 @@ pub struct Chat {
     overview_expanded: Option<(String, String)>,
     /// The composer had the keyboard when the inbox opened: closing it gives it back.
     overview_restore: bool,
+    /// The direct-message thread the inbox was opened over: closing it goes back there.
+    overview_under: Option<dm_view::Aside>,
+    /// The mention last opened from the inbox, by its row's key: the keyboard goes back to it.
+    overview_last: Option<String>,
+    /// What is open was opened from the inbox, so its header leads back there and the inbox
+    /// comes back as it was left.
+    inbox_return: bool,
+    /// When the inbox's chord last arrived, for [`switcher::chord_gate`].
+    inbox_chord_at: Option<std::time::Instant>,
     /// The Mentions & Replies log, kept across restarts ([`mentions`]).
     pub inbox: mentions::InboxLog,
     /// A message to scroll to once the room it is in is on screen.
@@ -843,7 +854,7 @@ impl Chat {
 
     /// Tell the node the open room is read up to its newest message, as the web UI does when the
     /// newest message is on screen in a window in front: only a room from the node, only with the
-    /// history at its end, and not under a direct-message thread. Each newest message is reported
+    /// history at its end, and not covered ([`Chat::room_covered`]). Each newest message is reported
     /// once; the writer decides how often it is stored ([`crate::rooms::work`]), and never moves
     /// the position back.
     fn report_read(&mut self) {
@@ -851,7 +862,7 @@ impl Chat {
             || self.reads_held
             || !self.window_front
             || !self.at_bottom
-            || self.dm.is_open()
+            || self.room_covered()
         {
             return;
         }
@@ -1041,6 +1052,10 @@ impl Chat {
             overview_tab: Default::default(),
             overview_expanded: None,
             overview_restore: false,
+            overview_under: None,
+            overview_last: None,
+            inbox_return: false,
+            inbox_chord_at: None,
             inbox: Default::default(),
             reveal: None,
             scroll_memory: Default::default(),
@@ -1240,7 +1255,12 @@ impl Chat {
             } else {
                 self.rooms[0].key.clone()
             };
-            self.select(&key);
+            if self.overview {
+                // The inbox stays, and the room that is now under it stays unread.
+                self.switch_to(&key);
+            } else {
+                self.select(&key);
+            }
         }
         // A member who left, or a list that no longer has them, closes their dialog for good:
         // it does not come back if they reappear.
@@ -1324,8 +1344,8 @@ impl Chat {
         }
         // The open room is being read, so nothing in it is unread (a window that is away
         // counts what it missed itself, see `RiverApp::unread`). Not while a direct-message
-        // thread covers it.
-        if !self.dm.is_open() {
+        // thread or the inbox covers it.
+        if !self.room_covered() {
             if let Some(room) = self.room_mut() {
                 room.unread = 0;
             }
@@ -1466,8 +1486,15 @@ impl Chat {
         if was_unread {
             self.bump_rooms_rev();
         }
-        // Choosing a room shows its conversation, whatever thread was open.
+        // Choosing a room shows its conversation, whatever thread was open, or the inbox.
+        self.inbox_return = false;
+        self.leave_overview();
         self.leave_dm();
+        self.switch_to(key);
+    }
+
+    /// Make the room keyed `key` the open one, without marking it read.
+    fn switch_to(&mut self, key: &str) {
         if key == self.selected {
             return;
         }
@@ -1510,6 +1537,7 @@ impl Chat {
         self.stage_restore();
         self.opened_room();
     }
+
     /// Send what the composer holds to the open room. Blank text sends nothing; otherwise the
     /// composer clears (keeping focus, so the next message can be typed straight away).
     ///
@@ -1708,8 +1736,8 @@ impl Chat {
 
     /// Edit your message keyed `target` in the composer.
     pub fn start_edit(&mut self, target: &str) {
-        // Not while a direct-message thread covers the room: its composer is not on screen.
-        if self.dm.is_open() {
+        // Not while something covers the room: its composer is not on screen.
+        if self.room_covered() {
             return;
         }
         // As written, so the edit keeps the message's mentions.
@@ -1785,7 +1813,6 @@ impl Chat {
             || self.switcher.is_some()
             || self.status.open
             || self.settings.open
-            || self.overview
             || self.discover.open
             || self.shortcuts_open
             || self.link_menu.is_some()
@@ -1869,8 +1896,8 @@ impl Chat {
         }
     }
 
-    /// Up and Down scroll the open history by a line, as they scroll a web page, while nothing
-    /// has keyboard focus (`tx.focused()` is none: the window hears a key first only then) and no
+    /// Up and Down scroll the open history, or the inbox, by a line, as they scroll a web page,
+    /// while nothing has keyboard focus (`tx.focused()` is none: the window hears a key first only then) and no
     /// dialog, popup or overlay is open. A click on message text leaves nothing focused (text
     /// is selectable, so it does not take focus), and this is what the arrows do then. With the
     /// history itself focused rune scrolls it, and a field keeps its own arrows.
@@ -1889,11 +1916,7 @@ impl Chat {
         {
             return false;
         }
-        let key = if let Some((room, uid)) = self.dm.open_key() {
-            dm_view::scroll_key(room, uid)
-        } else if let Some(room) = self.room() {
-            format!("history-scroll-{}", room.key)
-        } else {
+        let Some(key) = self.front_scroll_key() else {
             return false;
         };
         let mut pos = self.history_pos.borrow_mut();
@@ -1906,6 +1929,18 @@ impl Chat {
         let target = pos.next_target(step);
         tx.scroll_to_y(key, target);
         true
+    }
+
+    /// The key of the scroll view that fills the main pane: the inbox's, the open thread's or
+    /// the open room's.
+    fn front_scroll_key(&self) -> Option<String> {
+        if self.overview {
+            Some(overview::scroll_key(self.overview_tab).to_owned())
+        } else if let Some((room, uid)) = self.dm.open_key() {
+            Some(dm_view::scroll_key(room, uid))
+        } else {
+            self.room().map(|r| scroll_memory::scroll_key(&r.key))
+        }
     }
 
     /// The scroll-offset handler of the history keyed `key`, which keeps `history_pos`.
@@ -1940,9 +1975,13 @@ impl Chat {
         if covered_by_other || self.members_overlay {
             return false;
         }
-        // Back from a direct-message thread to the room.
+        if self.overview {
+            self.close_overview();
+            return true;
+        }
+        // Back from a direct-message thread, as its Back button does.
         if self.dm.is_open() {
-            self.close_dm();
+            self.back_from_dm();
             return true;
         }
         if self.search.is_some() {
@@ -2539,8 +2578,6 @@ impl Chat {
         }
         self.close_discover();
         self.close_switcher();
-        self.overview_restore = false;
-        self.close_overview();
         self.close_shortcuts();
         self.close_dialog();
     }

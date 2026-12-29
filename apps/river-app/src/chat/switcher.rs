@@ -240,7 +240,6 @@ impl Chat {
             || self.node.form.is_some()
             || self.settings.open
             || self.status.open
-            || self.overview
             || self.discover.open
             || self.shortcuts_open
             || self.link_notice.is_some()

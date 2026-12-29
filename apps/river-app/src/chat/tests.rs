@@ -3373,9 +3373,9 @@ fn a_link_in_the_header_description_opens_the_page_not_the_dialog() {
 #[test]
 fn the_room_name_opens_the_details_from_the_keyboard() {
     let mut rt = render(connected(), WINDOW_SIZE);
-    // Tab reaches the name (after the Do not disturb row, the connection dot and the room
-    // list's one stop); Space presses it, as it does any button.
-    for _ in 0..5 {
+    // Tab reaches the name (after the Do not disturb row, the connection dot, the inbox and the
+    // room list's one stop); Space presses it, as it does any button.
+    for _ in 0..6 {
         key(&mut rt, Key::Tab);
         if rt
             .elements()
@@ -6777,7 +6777,6 @@ const KIT_DIALOGS: &[(&str, &str, &str, Option<&str>)] = &[
 /// Dialogs with nothing to press: only the X and Escape close them.
 const KIT_DIALOGS_NO_FOOTER: &[(&str, &str)] = &[
     ("chat-notification-modes", "notify"),
-    ("chat-overview", "overview"),
     ("chat-switcher", "switcher"),
     ("chat-settings", "settings"),
 ];

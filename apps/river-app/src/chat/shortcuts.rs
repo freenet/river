@@ -56,7 +56,7 @@ pub const SHORTCUTS: &[Shortcut] = &[
     s(
         GENERAL,
         "Mod+I",
-        "Open the inbox: unread messages and mentions",
+        "Open the inbox (unread messages and mentions), or go back from it",
         &['i'],
     ),
     s(GENERAL, "Mod+,", "Open the settings", &[',']),
@@ -213,7 +213,11 @@ impl Chat {
             return true;
         }
         if super::overview::is_chord(ev) {
-            self.open_overview();
+            if self.overview_chord(std::time::Instant::now())
+                && let Some(row) = self.inbox_focus()
+            {
+                tx.focus(row, true);
+            }
             return true;
         }
         false

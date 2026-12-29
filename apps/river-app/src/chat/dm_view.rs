@@ -799,6 +799,7 @@ fn inbox_row(t: &UnreadThread, p: &Palette) -> El {
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
+        .focusable(true)
         .hover(p.row_hover)
         .on_press(move |s: &mut RiverApp| s.chat.overview_open_dm(&room, &peer))
         .child(
@@ -832,6 +833,14 @@ fn inbox_row(t: &UnreadThread, p: &Palette) -> El {
 }
 
 // What the window does with it ---------------------------------------------------------------
+
+/// A thread the inbox was opened over ([`Chat::set_dm_aside`]).
+pub struct Aside {
+    room: String,
+    peer: String,
+    /// The composer had the keyboard when the thread opened.
+    pub(super) restore_composer: bool,
+}
 
 impl Chat {
     /// Take the direct-message threads of every room.
@@ -881,10 +890,32 @@ impl Chat {
         self.unread_dms().iter().map(|t| inbox_row(t, p)).collect()
     }
 
-    /// A click on a direct-message row: close the inbox and open the thread.
+    /// A click on a direct-message row of the inbox: open the thread, which leads back there.
     pub fn overview_open_dm(&mut self, room: &str, peer: &str) {
-        self.overview = false;
-        self.open_dm(room, peer);
+        self.inbox_return = self.open_dm(room, peer);
+    }
+
+    /// The inbox opens over the open thread: put the thread away, to come back to. It is then
+    /// not open, so nothing that arrives in it counts as seen.
+    pub(super) fn set_dm_aside(&mut self) -> Option<Aside> {
+        let restore_composer = self.dm.restore_focus;
+        let closed = self.leave_dm()?;
+        self.dm_box_gone(&closed);
+        self.dm.restore_focus = false;
+        Some(Aside {
+            room: closed.0,
+            peer: closed.1,
+            restore_composer,
+        })
+    }
+
+    /// Open a thread put aside again. False when it is gone.
+    pub(super) fn bring_dm_back(&mut self, thread: &Aside) -> bool {
+        let open = self.open_dm(&thread.room, &thread.peer);
+        if open {
+            self.dm.restore_focus = thread.restore_composer;
+        }
+        open
     }
 
     /// The new direct messages since the last call, for the notifications.
@@ -918,6 +949,7 @@ impl Chat {
     /// the thread's stash always reaches its draft ([`Chat::merge_stash`]). Returns the thread.
     pub(super) fn leave_dm(&mut self) -> Option<(String, String)> {
         let closed = self.dm.open.take()?;
+        self.inbox_return = false;
         self.dm.history_cache.borrow_mut().take();
         // The room's history is drawn afresh, back where it was left.
         self.stage_restore();
@@ -965,6 +997,9 @@ impl Chat {
             return false;
         }
         self.remember_scroll();
+        let from_inbox = self.overview && self.overview_restore;
+        self.leave_overview();
+        self.inbox_return = false;
         // A thread left for another gets what a notification reply left for it.
         if let Some(prev) = self.dm.open.clone()
             && (prev.0 != room || prev.1 != uid)
@@ -980,7 +1015,7 @@ impl Chat {
         let from_search = self.search.as_ref().is_some_and(|s| s.restore_composer);
         self.drop_search();
         let from_members = self.dismiss_member_search();
-        let had = self.composer.focused || from_search || from_members;
+        let had = self.composer.focused || from_search || from_members || from_inbox;
         // Switching from one thread to another keeps what the first one kept.
         self.dm.restore_focus = had || (self.dm.is_open() && self.dm.restore_focus);
         self.emoji_open = false;
@@ -1011,16 +1046,29 @@ impl Chat {
         true
     }
 
+    /// The thread `closed` left the screen: what was typed stays as its draft, and its box gives
+    /// up the keyboard.
+    fn dm_box_gone(&mut self, closed: &(String, String)) {
+        if let Some(d) = self.dm.compose.drafts_mut().get_mut(closed) {
+            d.focused = false;
+        }
+        self.dm.compose.tidy(None);
+    }
+
+    /// The thread's Back button, and Escape: to the inbox when it was opened from there, else
+    /// to the room.
+    pub fn back_from_dm(&mut self) {
+        if !(self.inbox_return && self.open_overview()) {
+            self.close_dm();
+        }
+    }
+
     /// Back to the room that was open.
     pub fn close_dm(&mut self) {
         let Some(closed) = self.leave_dm() else {
             return;
         };
-        // What was typed stays as the thread's draft; the box gives up the keyboard.
-        if let Some(d) = self.dm.compose.drafts_mut().get_mut(&closed) {
-            d.focused = false;
-        }
-        self.dm.compose.tidy(None);
+        self.dm_box_gone(&closed);
         // The room is in front again: what arrived in it meanwhile is being read now, and the
         // composer gets the keyboard back if it had it, unless a dialog or the switcher has it
         // now. (A thread that another room or a dialog closes gives nothing back: they took
@@ -1064,9 +1112,19 @@ impl Chat {
         }
     }
 
-    /// The room whose conversation is on screen: none while a direct-message thread covers it.
+    /// Whether the inbox or a direct-message thread is in the open room's place. The room is then
+    /// not being read, and its composer and members panel are not on screen.
+    pub fn room_covered(&self) -> bool {
+        self.overview || self.dm.is_open()
+    }
+
+    /// The room whose conversation is on screen: none while something covers it.
     pub fn visible_room(&self) -> Option<&super::Room> {
-        if self.dm.is_open() { None } else { self.room() }
+        if self.room_covered() {
+            None
+        } else {
+            self.room()
+        }
     }
 }
 
@@ -1222,11 +1280,11 @@ pub(super) fn thread_pane(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> El
     let hydrated = chat.dm.snapshot.hydrated;
     let mut c = col()
         .key("dm-thread")
-        // Escape goes back to the room, wherever focus is in the thread. Dialogs and menus live
+        // Escape goes back, wherever focus is in the thread. Dialogs and menus live
         // in the overlay layer and take their own Escape first.
         .on_key(|s: &mut RiverApp, ev, _| {
             ev.key == rune::Key::Escape && s.chat.dm.is_open() && {
-                s.chat.close_dm();
+                s.chat.back_from_dm();
                 true
             }
         })
@@ -1269,11 +1327,15 @@ pub(super) fn thread_pane(chat: &Chat, narrow: bool, p: &Palette, k: &Kit) -> El
 }
 
 fn header(chat: &Chat, shown: &Shown<'_>, narrow: bool, p: &Palette, k: &Kit) -> El {
-    let back = Button::new("Back")
-        .variant(ButtonVariant::Ghost)
-        .on_press(|s: &mut RiverApp| s.chat.close_dm())
-        .build(k)
-        .key("dm-back");
+    let back = if chat.inbox_return {
+        super::overview::back_button("dm-back", p)
+    } else {
+        Button::new("Back")
+            .variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut RiverApp| s.chat.back_from_dm())
+            .build(k)
+            .key("dm-back")
+    };
     row()
         .key("dm-header")
         .w_full()

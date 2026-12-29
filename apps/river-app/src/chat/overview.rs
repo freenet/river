@@ -1,4 +1,10 @@
-//! The inbox, a dialog of two tabs, opened from the room list or with Ctrl+I (Cmd+I on a Mac).
+//! The inbox, a page of two tabs in the conversation's place, opened from its entry above the
+//! room list or with Ctrl+I (Cmd+I on a Mac).
+//!
+//! It covers the open room ([`Chat::room_covered`]), which is then not being read. Ctrl+I again,
+//! or Escape, goes back to what it was opened over; choosing any room or thread leaves it. What
+//! was opened from it has a button in its header that leads back to the same tab, scrolled as it
+//! was, and so does the entry, or Ctrl+I, until something else is opened.
 //!
 //! **Unread**: every direct-message thread and every room with unread messages, each row with how
 //! many are unread, how many of them mention you or reply to one of yours, and the newest one. A
@@ -16,17 +22,16 @@
 //! freenet/river#1254).
 //!
 //! The selection is a pure function ([`rows`]) over plain rooms, tested without a window.
-//! [`Chat`] holds whether the inbox is open and acts on a choice; [`overview_dialog`] draws
-//! it.
+//! [`Chat`] holds whether the inbox is open and acts on a choice; [`page`] draws it.
 
 use rune::{El, Tx, col, el, row};
-use rune_kit::{Button, ButtonVariant, Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, ScrollBarStyle};
 
-use super::dialog_kit::DialogSpec;
+use super::conversation::COLUMN_MAX_W;
 use super::mentions::MentionItem;
 use super::model::{self, Message, Room};
 use super::style::{self as st, Palette};
-use super::view::label;
+use super::view::{HEADER_H, hline, label};
 use super::{Chat, icons};
 use crate::RiverApp;
 use crate::rooms::modes::NotificationMode;
@@ -40,6 +45,14 @@ pub enum Tab {
     #[default]
     Unread,
     Mentions,
+}
+
+/// The key of a tab's scroll view.
+pub(super) fn scroll_key(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Unread => "overview-rows",
+        Tab::Mentions => "inbox-mentions",
+    }
 }
 
 /// Whether `ev` is the chord that opens the inbox: Ctrl+I, or Cmd+I on macOS.
@@ -198,48 +211,142 @@ impl Chat {
         self.open_overview()
     }
 
-    /// Open the inbox, on the Mentions tab when only that has something new. False (and nothing
-    /// happens) while another dialog is up or there are no rooms. When it is open already nothing
-    /// changes, so a held chord does not flicker it.
+    /// The chord arrived at `now`: opens or closes the inbox, unless it is a held key repeating
+    /// ([`super::switcher::CHORD_QUIET`]). True when that opened it.
+    pub fn overview_chord(&mut self, now: std::time::Instant) -> bool {
+        if !super::switcher::chord_gate(&mut self.inbox_chord_at, now) {
+            return false;
+        }
+        let opened = self.toggle_overview() && self.overview;
+        // Leaving the page forgot the time, which here would let a held key open it again.
+        self.inbox_chord_at = Some(now);
+        opened
+    }
+
+    /// Open the inbox: as it was left when what is open was opened from it, else afresh, on the
+    /// Mentions tab when only that has something new. False (and nothing happens) while a dialog
+    /// is up or there are no rooms.
     pub fn open_overview(&mut self) -> bool {
         if self.overview {
             return true;
         }
-        if self.other_dialog_open() || self.switcher.is_some() || self.rooms().is_empty() {
+        if self.other_dialog_open()
+            || self.invite_picker_open()
+            || self.switcher.is_some()
+            || self.rooms().is_empty()
+        {
             return false;
         }
+        let resume = std::mem::take(&mut self.inbox_return);
+        self.remember_scroll();
         self.emoji_open = false;
         self.picker = None;
         self.members_overlay = false;
+        // The searches close too: the composer gets back from the inbox what they would give it.
+        let from_search = self.search.as_ref().is_some_and(|s| s.restore_composer);
         self.drop_search();
-        self.overview_restore = std::mem::take(&mut self.composer.focused);
-        self.overview_expanded = None;
-        let nothing_unread = self.overview_rows().is_empty() && self.dm_unread_counted() == 0;
-        self.overview_tab = if nothing_unread && self.unread_mentions() > 0 {
-            Tab::Mentions
-        } else {
-            Tab::Unread
-        };
+        let from_members = self.dismiss_member_search();
+        self.overview_restore =
+            std::mem::take(&mut self.composer.focused) || from_search || from_members;
+        self.overview_under = self.set_dm_aside();
+        if !resume {
+            self.overview_expanded = None;
+            self.overview_last = None;
+            self.scroll_memory.inbox = Default::default();
+            let nothing_unread = self.overview_rows().is_empty() && self.dm_unread_counted() == 0;
+            self.overview_tab = if nothing_unread && self.unread_mentions() > 0 {
+                Tab::Mentions
+            } else {
+                Tab::Unread
+            };
+        }
         self.overview = true;
+        self.stage_inbox_restore();
         true
     }
 
-    /// Close the inbox, giving the keyboard back to the composer if it had it.
+    /// Show the tab `tab`, scrolled as it was left.
+    fn show_inbox_tab(&mut self, tab: Tab) {
+        if tab == self.overview_tab {
+            return;
+        }
+        self.remember_inbox_scroll();
+        self.overview_tab = tab;
+        self.stage_inbox_restore();
+    }
+
+    /// What gets the keyboard when the chord opens the inbox: the mention last opened from it,
+    /// else the first row. None where that would scroll the list away from where it was left.
+    pub(super) fn inbox_focus(&self) -> Option<String> {
+        if self.overview_tab == Tab::Mentions && self.overview_last.is_some() {
+            return self.overview_last.clone();
+        }
+        let at_top = self.scroll_memory.inbox[self.overview_tab as usize] <= 0.0;
+        at_top.then(|| "inbox-list".to_owned())
+    }
+
+    /// Stop showing the inbox, whatever the reason: the one place `overview` is cleared.
+    pub(super) fn leave_overview(&mut self) {
+        if !self.overview {
+            return;
+        }
+        self.remember_inbox_scroll();
+        self.overview = false;
+        self.overview_restore = false;
+        self.overview_under = None;
+        self.inbox_chord_at = None;
+        // The room's history is drawn afresh, back where it was left.
+        self.stage_restore();
+    }
+
+    /// Close the inbox: back to the thread it was opened over, or to the room, whose composer
+    /// gets the keyboard back if it had it.
     pub fn close_overview(&mut self) {
-        if std::mem::take(&mut self.overview) && std::mem::take(&mut self.overview_restore) {
-            self.composer.focused = true;
+        if !self.overview {
+            return;
+        }
+        let mut restore = self.overview_restore;
+        let under = self.overview_under.take();
+        self.leave_overview();
+        if let Some(thread) = under {
+            if self.bring_dm_back(&thread) {
+                return;
+            }
+            restore |= thread.restore_composer;
+        }
+        // The room is in front again: what arrived in it meanwhile is being read now.
+        if let Some(key) = self.room().map(|r| r.key.clone()) {
+            self.mark_read(&key);
+        }
+        self.report_read();
+        if restore
+            && self.actionable().is_some()
+            && !self.modal_dialog_open()
+            && self.switcher.is_none()
+        {
+            self.focus_composer();
         }
     }
 
-    /// A click on a row: close the overview, open that room, and scroll to `reveal` in it.
+    /// Close the inbox to the open room, even if it was opened over a thread.
+    pub(super) fn close_overview_to_room(&mut self) {
+        if let Some(thread) = self.overview_under.take() {
+            self.overview_restore |= thread.restore_composer;
+        }
+        self.close_overview();
+    }
+
+    /// A click on a row: open that room, and scroll to `reveal` in it. Opened from the inbox, it
+    /// leads back there.
     pub fn overview_open(&mut self, room: &str, reveal: Option<&str>) {
-        self.overview = false;
-        // Computed before opening: opening a room marks it read. A thread over the room means
-        // its history is not laid out.
+        let from_inbox = self.overview;
+        // Computed before opening: opening a room marks it read. A thread or the inbox over the
+        // room means its history is not laid out.
         let already_open = self.visible_room().is_some_and(|r| r.key == room);
         if !self.open_room(room) {
             return;
         }
+        self.inbox_return = from_inbox;
         self.reveal = reveal.map(|m| Reveal {
             centre: false,
             room: room.to_owned(),
@@ -258,6 +365,7 @@ impl Chat {
             .iter()
             .any(|r| r.key == room && r.message_by_key(message).is_some());
         if held {
+            self.overview_last = Some(mention_key(room, message));
             self.overview_open(room, Some(message));
             if let Some(r) = &mut self.reveal {
                 r.centre = true;
@@ -381,8 +489,8 @@ fn mentions_badge(n: usize, text: String, key: &'static str, p: &Palette) -> Opt
     })
 }
 
-/// The room list's entry that opens the inbox, with the unread mentions and the total unread
-/// beside it.
+/// The entry above the room list that opens the inbox, with the unread mentions and the total
+/// unread beside it. Drawn as the selected room is while the inbox is open.
 pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
     let total = chat.unread_total() + chat.dm_unread_counted();
     let mentions = chat.unread_mentions();
@@ -391,6 +499,8 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
         1 => "Inbox, 1 unread mention".to_owned(),
         n => format!("Inbox, {n} unread mentions"),
     };
+    let on = chat.overview;
+    let color = if on { p.text } else { p.text_secondary };
     let mut r = row()
         .key("overview-open")
         .role("button")
@@ -402,13 +512,20 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut RiverApp| {
-            s.chat.toggle_overview();
+        .focusable(true)
+        .a11y_selected(on)
+        .keeps_text_selection()
+        // The keyboard stays on the entry only when it pressed it, as on a room's row.
+        .on_press_tx(|s: &mut RiverApp, tx: &mut Tx| {
+            s.dismiss_popup_menu(tx);
+            s.chat.open_overview();
+            if !tx.focus_visible() {
+                tx.blur();
+            }
         })
-        .hover(p.row_hover)
-        .child(rune::icon(&icons::BELL, 16.0).color(p.text_secondary))
+        .child(rune::icon(&icons::BELL, 16.0).color(color))
         .child(
-            label("Inbox", st::ROOM, p.text_secondary)
+            label("Inbox", if on { st::ROOM_STRONG } else { st::ROOM }, color)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
@@ -424,7 +541,37 @@ pub(super) fn entry(chat: &Chat, p: &Palette) -> El {
     if total > 0 {
         r = r.child(count_badge(total, "overview-total", p));
     }
-    r
+    if on {
+        r.fill(p.surface)
+    } else {
+        r.hover(p.row_hover)
+    }
+}
+
+/// In the header of what was opened from the inbox: back to it.
+pub(super) fn back_button(key: &'static str, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label("Back to the inbox")
+        .help(format!(
+            "Back to the inbox ({})",
+            super::shortcuts::shown("Mod+I", cfg!(target_os = "macos"))
+        ))
+        .h(32.0)
+        .pl(6.0)
+        .pr(10.0)
+        .gap(4.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.surface_hover)
+        .on_press(|s: &mut RiverApp| {
+            s.chat.open_overview();
+        })
+        .child(rune::icon(&icons::CHEVRON_LEFT, 16.0).color(p.text_secondary))
+        .child(label("Inbox", st::SMALL_STRONG, p.text_secondary))
 }
 
 fn overview_row(r: &OverviewRow, p: &Palette) -> El {
@@ -453,6 +600,7 @@ fn overview_row(r: &OverviewRow, p: &Palette) -> El {
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
+        .focusable(true)
         .hover(p.row_hover)
         .on_press(move |s: &mut RiverApp| s.chat.overview_open(&key, reveal.as_deref()))
         .child(
@@ -472,6 +620,10 @@ fn overview_row(r: &OverviewRow, p: &Palette) -> El {
         line = line.child(b);
     }
     line.child(count_badge(r.unread, "overview-count", p))
+}
+
+fn mention_key(room: &str, message: &str) -> String {
+    format!("inbox-mention-{room}-{message}")
 }
 
 fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
@@ -533,7 +685,7 @@ fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
         ));
     }
     row()
-        .key(format!("inbox-mention-{}-{}", i.room, i.message))
+        .key(mention_key(&i.room, &i.message))
         .role("button")
         .label(format!(
             "{}{} {what} in {}: {}",
@@ -549,6 +701,7 @@ fn mention_row(chat: &Chat, i: &MentionItem, r: &Room, p: &Palette) -> El {
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
+        .focusable(true)
         .hover(p.row_hover)
         .on_press(move |s: &mut RiverApp| {
             s.chat
@@ -582,8 +735,10 @@ fn tab_button(tab: Tab, title: &str, count: usize, current: Tab, p: &Palette) ->
         .radius(6.0)
         .hover(p.row_hover)
         .cursor(rune::Cursor::Pointer)
+        .focusable(true)
         .focus_selected(on)
-        .on_press(move |s: &mut RiverApp| s.chat.overview_tab = tab)
+        .a11y_selected(on)
+        .on_press(move |s: &mut RiverApp| s.chat.show_inbox_tab(tab))
         .child(label(
             title,
             if on { st::ROOM_STRONG } else { st::ROOM },
@@ -620,16 +775,12 @@ fn summary_text(sum: UnreadSummary, rooms: usize, dms: usize) -> String {
     text
 }
 
-/// The inbox as a dialog, when open.
-pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
-    if !chat.overview {
-        return;
-    }
-    let p = st::palette();
+/// The inbox's page, in the conversation's place.
+pub(super) fn page(chat: &Chat, p: &Palette, k: &Kit) -> El {
     let tab = chat.overview_tab;
     let rows = chat.overview_rows();
     // Drawn by the direct messages' own module: this one never reads a thread.
-    let dms = chat.unread_dm_rows(&p);
+    let dms = chat.unread_dm_rows(p);
     let sum = UnreadSummary::of(&rows);
     let dm_count = chat.dm_unread_counted();
     let no_dms = dms.is_empty();
@@ -638,28 +789,34 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
         .key("inbox-tabs")
         .role("tablist")
         .label("Inbox")
+        .focus_group()
         .gap(4.0)
         .child(tab_button(
             Tab::Unread,
             "Unread",
             sum.total + dm_count,
             tab,
-            &p,
+            p,
         ))
         .child(tab_button(
             Tab::Mentions,
             "Mentions",
             unread_mentions,
             tab,
-            &p,
+            p,
         ));
-    let mut list = col().w_full().gap(2.0);
+    // One Tab stop, as the room list: Up and Down move among the rows, Enter opens one.
+    let mut list = col()
+        .key("inbox-list")
+        .role("list")
+        .focus_group()
+        .w_full()
+        .gap(2.0);
     let (summary, mark, note) = match tab {
         Tab::Unread => {
-            list = list.key("overview-rows");
             list = list.children(dms);
             for r in &rows {
-                list = list.child(overview_row(r, &p));
+                list = list.child(overview_row(r, p));
             }
             let mark = Button::new("Mark all read")
                 .variant(ButtonVariant::Ghost)
@@ -674,12 +831,11 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             )
         }
         Tab::Mentions => {
-            list = list.key("inbox-mentions");
             let (mut any, mut any_unread) = (false, false);
             for (i, r) in chat.mentions() {
                 any = true;
                 any_unread |= !i.read;
-                list = list.child(mention_row(chat, i, r, &p));
+                list = list.child(mention_row(chat, i, r, p));
             }
             let mark = Button::new("Mark all read")
                 .variant(ButtonVariant::Ghost)
@@ -703,38 +859,64 @@ pub(super) fn overview_dialog(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
             )
         }
     };
+    // The same width as the conversation's column, so a line stays short enough to read.
+    let column = |e: El| e.w_full().max_w(COLUMN_MAX_W).self_center().px(12.0);
     let header = row()
-        .key("overview-header")
+        .key("inbox-header")
         .w_full()
-        .gap(12.0)
+        .min_h(HEADER_H)
+        .px(20.0)
         .center_y()
         .child(
-            label(summary, st::BODY, p.text_secondary)
-                .key("overview-summary")
+            col()
                 .grow(1.0)
-                .min_w(0.0),
-        )
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label("Inbox", st::HEADER, p.text).key("inbox-title"))
+                .child(
+                    label(summary, st::SMALL, p.text_muted)
+                        .key("overview-summary")
+                        .truncate(),
+                ),
+        );
+    let bar = column(row())
+        .key("inbox-bar")
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .child(tabs)
+        .child(rune::spacer())
         .child(mark);
-    DialogSpec::new("overview", "Inbox", |s: &mut RiverApp| {
-        s.chat.close_overview()
-    })
-    .body_key("overview-body")
-    .width(560.0)
-    .child(tabs)
-    .child(header)
-    .child(
-        list.scroll(rune::ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_bar(k),
-    )
-    .child(
+    let key = scroll_key(tab);
+    let content = column(col()).pt(4.0).pb(24.0).gap(16.0).child(list).child(
         label(note, st::SMALL, p.text_muted)
             .wrap()
             .w_full()
+            .px(12.0)
             .key("overview-note"),
-    )
-    .build(k, layer);
+    );
+    col()
+        .key("inbox-page")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(header)
+        .child(hline(p))
+        .child(bar)
+        .child(
+            col()
+                .key(key)
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(content)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .on_scroll_offset(chat.history_probe(key.to_owned()))
+                .pr(ScrollBarStyle::from_kit(k).strip())
+                .scroll_bar(k),
+        )
 }
 
 #[cfg(test)]
