@@ -1414,7 +1414,7 @@ mod tests {
             WalkDecision::Run,
             "an unreadable counter walks"
         );
-        assert!(SILENT_WALK_EVERY_N_LOADS < WALK_EVERY_N_LOADS);
+        const { assert!(SILENT_WALK_EVERY_N_LOADS < WALK_EVERY_N_LOADS) };
         assert_eq!(
             walk_cadence(&all_absent_status(), &[]),
             Some(WALK_EVERY_N_LOADS)

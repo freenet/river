@@ -269,8 +269,8 @@ v0.1.22 while crates.io marched on — publishing used to be a laptop-only
 
 ```bash
 # 1. Bump the version in cli/Cargo.toml (via a normal PR), and — if the
-#    common/ crate (river-core) also changed — bump [workspace.package] version
-#    and riverctl's `river-core = { version = "..." }` requirement to match.
+#    common/ crate (river-core) also changed — bump river-core too, as Step 2 of
+#    the checklist says (which files, and before the WASM rebuild).
 #    Merge to main. (CI's check-cli-wasm guards the embedded room_contract.wasm.)
 
 # 2. From main, tag with the riverctl version and push the tag:

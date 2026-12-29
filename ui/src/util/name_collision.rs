@@ -1010,6 +1010,8 @@ mod tests {
     }
 
     /// A fold result that counts how often two are compared.
+    // Its `eq` only adds the count, so equal values still hash the same.
+    #[allow(clippy::derived_hash_with_manual_eq)]
     #[derive(Hash)]
     struct Counted(String);
     impl PartialEq for Counted {
@@ -1557,7 +1559,7 @@ mod tests {
                     // Braces inside string and char literals (`"map(|e|{"`,
                     // `'}'`, `r#"{"#`) are not counted, or the item would end
                     // in the wrong place. Delimiters are ASCII, so bytes do.
-                    let b = rest[o..].as_bytes();
+                    let b = &rest.as_bytes()[o..];
                     let (mut i, mut depth, mut end) = (0, 0usize, rest.len());
                     while i < b.len() {
                         match b[i] {

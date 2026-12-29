@@ -595,7 +595,7 @@ mod tests {
                 include_str!("../../../scripts/local-republish.sh"),
             ),
         ] {
-            for line in text.lines().filter(|l| {
+            if let Some(line) = text.lines().find(|l| {
                 l.contains("no-default-features")
                     && !l.trim_start().starts_with('#')
                     && !l.trim_start().starts_with("cargo test")

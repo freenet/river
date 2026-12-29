@@ -228,8 +228,8 @@ mod tests {
             let start_line = src[..open].matches('\n').count() + 1;
             let mut depth = 0i32;
             let mut end = None;
-            for i in open..bytes.len() {
-                match bytes[i] {
+            for (i, b) in bytes.iter().enumerate().skip(open) {
+                match b {
                     b'(' => depth += 1,
                     b')' => {
                         depth -= 1;

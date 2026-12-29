@@ -8,8 +8,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 
 # Any rustc works: an intentional rebuild re-keys the contract and delegate
-# whatever compiler builds it, and `cargo make add-migration` records the old
-# keys first. Record the compiler used so the PR can say which one it was.
+# whatever compiler builds it, and `cargo make add-migration` and `cargo make
+# add-room-contract-migration` record the published keys, before or after this
+# runs. Record the compiler used so the PR can say which one it was.
 USING=$(rustc --version | awk '{print $2}')
 
 echo "Building room-contract and chat-delegate WASMs with rustc $USING..."

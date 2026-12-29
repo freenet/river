@@ -124,7 +124,7 @@ pub fn RoomNameField(config: Configuration, is_owner: bool) -> Element {
                     touched.set(true);
                 },
                 onchange: {
-                    let mut save_room_name = save_room_name.clone();
+                    let mut save_room_name = save_room_name;
                     let initial = initial.clone();
                     move |evt: dioxus_core::Event<FormData>| {
                         let value = evt.value().to_string();

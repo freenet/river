@@ -1764,11 +1764,13 @@ mod notify_gate_tests {
         // against the constant this test passes for ANY cap, including no cap
         // at all — it stayed green under a mutation that raised the cap to
         // `usize::MAX`.
-        assert!(
-            MAX_ENABLE_PROMPT_REARMS <= 2,
-            "more than a couple of automatic re-asks per session is a nag; the \
-             manual button is the unbounded path"
-        );
+        const {
+            assert!(
+                MAX_ENABLE_PROMPT_REARMS <= 2,
+                "more than a couple of automatic re-asks per session is a nag; the \
+                 manual button is the unbounded path"
+            )
+        };
         assert!(
             status_rearms_auto_prompt(NotificationStatus::Undecided, 0),
             "the first re-arm must be allowed, or an unanswered prompt is final \

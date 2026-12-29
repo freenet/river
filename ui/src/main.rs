@@ -1,4 +1,13 @@
 #![allow(non_snake_case)]
+// Clippy and the unit tests build for the host, where the code called only from
+// `cfg(target_arch = "wasm32")` blocks looks dead. The wasm build still warns.
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+// Size and shape limits that components and test tables pass on purpose.
+#![allow(
+    clippy::large_enum_variant,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
 
 use dioxus::prelude::*;
 

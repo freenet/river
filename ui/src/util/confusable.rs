@@ -465,9 +465,7 @@ impl ImpersonationChecker {
     /// themselves to a moderator's name IS now flagged, and that is correct —
     /// the name is not theirs.
     pub fn check(&self, id: MemberId, display_name: &str) -> Option<ImpersonationWarning> {
-        let Some(folds) = self.candidate_folds(display_name) else {
-            return None;
-        };
+        let folds = self.candidate_folds(display_name)?;
         if let Some(hit) = self.tier_one_for(id, &folds) {
             return Some(hit);
         }
@@ -1449,7 +1447,7 @@ fn fold_letterlike(cp: u32) -> Option<char> {
         0x2102 | 0x212D => 'C',
         0x2107 => 'E',
         0x210A => 'g',
-        0x210B | 0x210C | 0x210D => 'H',
+        0x210B..=0x210D => 'H',
         0x210E | 0x210F => 'h',
         0x2110 | 0x2111 => 'I',
         0x2112 => 'L',
@@ -1457,7 +1455,7 @@ fn fold_letterlike(cp: u32) -> Option<char> {
         0x2115 => 'N',
         0x2119 => 'P',
         0x211A => 'Q',
-        0x211B | 0x211C | 0x211D => 'R',
+        0x211B..=0x211D => 'R',
         0x2124 | 0x2128 => 'Z',
         0x212C => 'B',
         0x212F | 0x2130 => 'E',
@@ -2206,29 +2204,28 @@ mod tests {
     /// member gets an impersonation badge on day one.
     #[test]
     fn near_miss_rows_that_would_accuse_a_real_member() {
-        for (deputy, member) in [("Ivvor", "Ivvor2")] {
-            let checker = ImpersonationChecker::new(vec![ProtectedName::new(
-                ProtectedRole::Deputy,
-                deputy,
-                mid(1),
-            )]);
-            assert_eq!(
-                checker.check_identical(mid(2), member),
-                None,
-                "{member:?} must stay CLEAN at tier 1 against the moderator \
-                 {deputy:?} — it is a real member of the Freenet Official room"
-            );
-            let near = checker
-                .check(mid(2), member)
-                .expect("...but it IS a tier-2 near miss");
-            assert_eq!(
-                near.tier,
-                ConfusableTier::NearMiss,
-                "{member:?} is one edit from {deputy:?}. If this UI ever renders \
-                 tier 2, this real member is badged as an impostor on day one — \
-                 that is the cost of the change, decide it deliberately"
-            );
-        }
+        let (deputy, member) = ("Ivvor", "Ivvor2");
+        let checker = ImpersonationChecker::new(vec![ProtectedName::new(
+            ProtectedRole::Deputy,
+            deputy,
+            mid(1),
+        )]);
+        assert_eq!(
+            checker.check_identical(mid(2), member),
+            None,
+            "{member:?} must stay CLEAN at tier 1 against the moderator \
+             {deputy:?} — it is a real member of the Freenet Official room"
+        );
+        let near = checker
+            .check(mid(2), member)
+            .expect("...but it IS a tier-2 near miss");
+        assert_eq!(
+            near.tier,
+            ConfusableTier::NearMiss,
+            "{member:?} is one edit from {deputy:?}. If this UI ever renders \
+             tier 2, this real member is badged as an impostor on day one — \
+             that is the cost of the change, decide it deliberately"
+        );
     }
 
     /// The fold must not depend on which normalisation form the person's

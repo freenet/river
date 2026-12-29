@@ -897,12 +897,14 @@ mod tests {
         let owner_vk = owner_sk.verifying_key();
         let owner_id = MemberId::from(&owner_vk);
         let mut state = ChatRoomStateV1::default();
-        let mut config = Configuration::default();
-        config.display = RoomDisplayMetadata {
-            name: seal(room_name),
-            description: None,
+        let config = Configuration {
+            display: RoomDisplayMetadata {
+                name: seal(room_name),
+                description: None,
+            },
+            owner_member_id: owner_id,
+            ..Default::default()
         };
-        config.owner_member_id = owner_id;
         state.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
         let mut member_sks = Vec::new();
         for i in 0..members {
@@ -1332,7 +1334,7 @@ mod tests {
                     }
                     assert!(!matches!(
                         plan(requested, just, connected, Yes, &Preview::Unavailable),
-                        Plan::Send { .. }
+                        Plan::Send
                     ));
                     assert_eq!(
                         plan(requested, just, connected, Busy, &Preview::Loading),

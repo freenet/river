@@ -4436,8 +4436,10 @@ mod tests {
         let mut gen0 = DelegateSim::default();
         gen0.store
             .insert(ROOMS_STORAGE_KEY.to_vec(), rooms_blob_with(room_a, 3));
-        let mut gen2 = DelegateSim::default();
-        gen2.silent = true;
+        let gen2 = DelegateSim {
+            silent: true,
+            ..Default::default()
+        };
         let channel = MockChannel::default()
             .with_delegate(&pred_key(0), gen0)
             .with_delegate(&pred_key(1), DelegateSim::default())
@@ -5312,8 +5314,10 @@ mod tests {
         let mut gen0 = DelegateSim::default();
         gen0.store
             .insert(ROOMS_STORAGE_KEY.to_vec(), rooms_blob_with(vk(1), 3));
-        let mut successor = DelegateSim::default();
-        successor.silent = true; // marker reads time out
+        let successor = DelegateSim {
+            silent: true, // marker reads time out
+            ..Default::default()
+        };
         let channel = MockChannel::default()
             .with_delegate(&pred_key(0), gen0)
             .with_delegate(&pred_key(1), DelegateSim::default())
@@ -7430,11 +7434,13 @@ mod tests {
             .with_delegate(&pred_key(0), gen0)
             .with_delegate(&pred_key(1), DelegateSim::default())
             .with_delegate(&pred_key(2), DelegateSim::default())
-            .with_delegate(&successor_key(), {
-                let mut succ = DelegateSim::default();
-                succ.silent_get_keys = vec![SHORT_INDEX_KEY.to_vec()];
-                succ
-            });
+            .with_delegate(
+                &successor_key(),
+                DelegateSim {
+                    silent_get_keys: vec![SHORT_INDEX_KEY.to_vec()],
+                    ..Default::default()
+                },
+            );
         let prior: ShortIndexRecord = vec![([9u8; 32], [8u8; 32])];
         let mut bytes = Vec::new();
         ciborium::into_writer(&prior, &mut bytes).unwrap();

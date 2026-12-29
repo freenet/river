@@ -2648,7 +2648,7 @@ pub(crate) fn test_minimal_room_data(owner_vk: VerifyingKey) -> RoomData {
     let params_bytes = to_cbor_vec(&params);
     let contract_key = ContractKey::from_params_and_code(
         Parameters::from(params_bytes),
-        &ContractCode::from(ROOM_CONTRACT_WASM),
+        ContractCode::from(ROOM_CONTRACT_WASM),
     );
     RoomData {
         owner_vk,
@@ -7615,7 +7615,7 @@ mod tests {
             let params_bytes = to_cbor_vec(&params);
             let contract_key = ContractKey::from_params_and_code(
                 Parameters::from(params_bytes),
-                &ContractCode::from(ROOM_CONTRACT_WASM),
+                ContractCode::from(ROOM_CONTRACT_WASM),
             );
             RoomData {
                 owner_vk,
@@ -7719,7 +7719,7 @@ mod tests {
         rooms.room_order = vec![keys[2]];
         let ordered = rooms.ordered_room_keys();
         assert_eq!(ordered[0], keys[2]);
-        let mut rest = vec![keys[0], keys[1]];
+        let mut rest = [keys[0], keys[1]];
         rest.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         assert_eq!(&ordered[1..], &rest[..]);
     }
@@ -8270,7 +8270,7 @@ mod tests {
             let params_bytes = to_cbor_vec(&params);
             let contract_key = ContractKey::from_params_and_code(
                 Parameters::from(params_bytes),
-                &ContractCode::from(ROOM_CONTRACT_WASM),
+                ContractCode::from(ROOM_CONTRACT_WASM),
             );
             RoomData {
                 owner_vk,
@@ -8343,7 +8343,7 @@ mod tests {
             let params_bytes = to_cbor_vec(&params);
             let contract_key = ContractKey::from_params_and_code(
                 Parameters::from(params_bytes),
-                &ContractCode::from(ROOM_CONTRACT_WASM),
+                ContractCode::from(ROOM_CONTRACT_WASM),
             );
             RoomData {
                 owner_vk,
@@ -8582,7 +8582,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         let room = RoomData {
@@ -8983,7 +8983,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         let mut room = RoomData {
@@ -10568,7 +10568,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         RoomData {
@@ -10828,7 +10828,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         let room = RoomData {
@@ -11049,7 +11049,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         let mut room = RoomData {
@@ -11159,7 +11159,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         // The cache (`self_member_info`) is AHEAD of room_state, at version 5
@@ -11287,7 +11287,7 @@ mod tests {
         let params_bytes = to_cbor_vec(&params);
         let contract_key = ContractKey::from_params_and_code(
             Parameters::from(params_bytes),
-            &ContractCode::from(ROOM_CONTRACT_WASM),
+            ContractCode::from(ROOM_CONTRACT_WASM),
         );
 
         let room = RoomData {
@@ -11340,7 +11340,7 @@ mod tests {
         let older_key = |tag: &[u8]| {
             ContractKey::from_params_and_code(
                 Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
-                &ContractCode::from(tag.to_vec()),
+                ContractCode::from(tag.to_vec()),
             )
         };
         let load = |room: RoomData| {
@@ -11415,7 +11415,7 @@ mod tests {
         let owner_vk = owner_sk.verifying_key();
         let ancient = ContractKey::from_params_and_code(
             Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
-            &ContractCode::from(b"ancient".to_vec()),
+            ContractCode::from(b"ancient".to_vec()),
         );
         let current = make_rejoin_test_room(&owner_sk, &owner_sk, false);
         let mut old_copy = current.clone();
@@ -11457,7 +11457,7 @@ mod tests {
         let key = |tag: &[u8]| {
             ContractKey::from_params_and_code(
                 Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
-                &ContractCode::from(tag.to_vec()),
+                ContractCode::from(tag.to_vec()),
             )
         };
         let (stale, owed) = (key(b"stale"), key(b"owed"));
@@ -11492,7 +11492,7 @@ mod tests {
         let key = |tag: &[u8]| {
             ContractKey::from_params_and_code(
                 Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
-                &ContractCode::from(tag.to_vec()),
+                ContractCode::from(tag.to_vec()),
             )
         };
         let (k1, k2) = (key(b"k1"), key(b"k2"));
@@ -11591,7 +11591,7 @@ mod tests {
         let mut unregistered = make_rejoin_test_room(&owner_sk, &owner_sk, false);
         unregistered.previous_contract_key = Some(ContractKey::from_params_and_code(
             Parameters::from(to_cbor_vec(&ChatRoomParametersV1 { owner: owner_vk })),
-            &ContractCode::from(b"a development build".to_vec()),
+            ContractCode::from(b"a development build".to_vec()),
         ));
         assert!(load(unregistered).map[&owner_vk]
             .rekey_merge

@@ -2931,7 +2931,6 @@ pub fn Conversation() -> Element {
                     let description_can_toggle =
                         description_expanded || *description_overflows.read();
                     let toggle_description = {
-                        let room_key = room_key;
                         let toggle_gen = description_toggle_gen.clone();
                         move || {
                             toggle_gen.set(toggle_gen.get().wrapping_add(1));

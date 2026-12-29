@@ -2614,8 +2614,10 @@ mod tests {
 
         // Configure a tiny room (cap = 1) and seed it with one existing
         // member so adding the invitee would push to 2 > cap.
-        let mut config = Configuration::default();
-        config.max_members = 1;
+        let config = Configuration {
+            max_members: 1,
+            ..Default::default()
+        };
         let auth_config = AuthorizedConfigurationV1::new(config, &owner_sk);
 
         let existing_sk = SigningKey::generate(&mut rng);
@@ -2687,8 +2689,10 @@ mod tests {
         let owner_vk = owner_sk.verifying_key();
         let invitee_vk = invitee_sk.verifying_key();
 
-        let mut config = Configuration::default();
-        config.max_members = 1;
+        let config = Configuration {
+            max_members: 1,
+            ..Default::default()
+        };
         let auth_config = AuthorizedConfigurationV1::new(config, &owner_sk);
 
         let existing_sk = SigningKey::generate(&mut rng);
@@ -2979,8 +2983,9 @@ mod tests {
     /// freenet/river#367 — the `held_key_is_member` predicate that gates the
     /// re-accept short-circuit. It must report "already a member" for:
     /// * the owner (always a member of their own room), and
-    /// * a held `self_vk` that is in the member list,
-    /// and must NOT report a fresh, non-member key (the case a genuine new
+    /// * a held `self_vk` that is in the member list.
+    ///
+    /// It must NOT report a fresh, non-member key (the case a genuine new
     /// join hits). This is the same shape as the accept-time guard's
     /// `vk_is_room_member`; if the two ever diverge, the structural backstop
     /// would stop matching the rooms the entry-level guard catches.

@@ -1385,11 +1385,14 @@ mod tests {
 
     fn state_with(mode: PrivacyMode) -> ChatRoomStateV1 {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
-        let mut config = Configuration::default();
-        config.privacy_mode = mode;
-        let mut state = ChatRoomStateV1::default();
-        state.configuration = AuthorizedConfigurationV1::new(config, &sk);
-        state
+        let config = Configuration {
+            privacy_mode: mode,
+            ..Default::default()
+        };
+        ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(config, &sk),
+            ..Default::default()
+        }
     }
 
     #[test]

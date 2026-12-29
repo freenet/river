@@ -1612,7 +1612,7 @@ mod tests {
             self_vk: None,
             contract_key: ContractKey::from_params_and_code(
                 Parameters::from(params),
-                &ContractCode::from(ROOM_CONTRACT_WASM),
+                ContractCode::from(ROOM_CONTRACT_WASM),
             ),
             last_read_message_id: None,
             secrets: HashMap::new(),
