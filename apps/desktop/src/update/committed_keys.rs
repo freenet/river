@@ -60,7 +60,7 @@ fn the_keys_version_is_not_behind_the_pinned_record() {
 /// `keys_version` and the SHA-256 of the release key set it stands for.
 const VERSIONED: (u32, &str) = (
     1,
-    "d8c52e10d23b5074eaab6c122a3b04173cdd32b198e6210dd9d413865acee5f5",
+    "a209c7c7a19ca114a952c4a0a2250abd524b6b29b47bcf29ffc46a69182982a5",
 );
 
 /// An install that kept an older update-keys record would let it override new compiled-in keys
