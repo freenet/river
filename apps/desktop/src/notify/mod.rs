@@ -405,6 +405,7 @@ fn perform(handle: &AppHandle<RiverApp>, room: String, message: String, intent: 
                 s.open_message(&room, &message);
                 if crate::tray::show_seq_is(seq) {
                     window.open();
+                    crate::keep_floating::after_show();
                 }
             });
         }
@@ -415,6 +416,7 @@ fn perform(handle: &AppHandle<RiverApp>, room: String, message: String, intent: 
                 s.open_room_to_reply(&room);
                 if crate::tray::show_seq_is(seq) {
                     window.open();
+                    crate::keep_floating::after_show();
                 }
             });
         }

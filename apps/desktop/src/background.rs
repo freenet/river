@@ -81,6 +81,15 @@ pub fn should_tell(action: Close, told: bool) -> bool {
     action == Close::Hide && !told
 }
 
+/// `App::on_close_request`: the person asked to close the window, and it is still on screen (by
+/// `on_close` an X11 window is already unmapped). Always lets the close go on.
+pub fn on_close_request(_: &mut RiverApp, _: &mut Tx) -> rune::CloseResponse {
+    if close_action(tray_up(), CLOSE_TO_TRAY.load(Ordering::Acquire)) == Close::Hide {
+        crate::keep_floating::before_hide();
+    }
+    rune::CloseResponse::Close
+}
+
 /// `App::on_close`: the window is closing. River keeps running (the app is built to) unless
 /// there is no tray to bring it back from, or the person asked for closing to quit.
 pub fn on_close(s: &mut RiverApp, tx: &mut Tx) {

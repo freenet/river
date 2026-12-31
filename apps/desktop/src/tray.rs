@@ -292,6 +292,7 @@ pub(crate) fn open_serialized(handle: &AppHandle<RiverApp>, token: Option<String
             Some(token) => window.activate(token),
             None => window.open(),
         }
+        crate::keep_floating::after_show();
     });
 }
 
@@ -544,13 +545,16 @@ impl Window for AppHandle<RiverApp> {
         self.is_visible()
     }
     fn hide(&self) {
+        crate::keep_floating::before_hide();
         AppHandle::hide(self);
     }
     fn open(&self) {
         AppHandle::open(self);
+        crate::keep_floating::after_show();
     }
     fn activate(&self, token: String) {
         AppHandle::activate(self, token);
+        crate::keep_floating::after_show();
     }
 }
 
@@ -614,7 +618,7 @@ fn is_wayland_env(wayland_display: Option<&str>, wayland_socket: Option<&str>) -
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn is_wayland() -> bool {
+pub(crate) fn is_wayland() -> bool {
     is_wayland_env(
         std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
         std::env::var("WAYLAND_SOCKET").ok().as_deref(),
@@ -2029,6 +2033,46 @@ mod tests {
             on_close_body.contains("crate::tray::cancel_wayland_remap()"),
             "close-to-tray must cancel any pending Wayland remap inside on_close"
         );
+    }
+
+    /// A floating window comes back floating only if every hide notes how it was placed first and
+    /// every show restores it (`keep_floating`).
+    #[test]
+    fn every_hide_and_show_goes_through_keep_floating() {
+        let squeeze = |src: &str| src.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tray = squeeze(include_str!("tray.rs"));
+        let tray = tray.split_once("mod tests {").expect("tests").0;
+        for (path, count) in [
+            ("keep_floating::before_hide(); AppHandle::hide(self);", 1),
+            (
+                "AppHandle::open(self); crate::keep_floating::after_show();",
+                1,
+            ),
+            (
+                "AppHandle::activate(self, token); crate::keep_floating::after_show();",
+                1,
+            ),
+            // `open_serialized`.
+            (
+                "None => window.open(), } crate::keep_floating::after_show();",
+                1,
+            ),
+        ] {
+            assert_eq!(tray.matches(path).count(), count, "{path}");
+        }
+        let notify = squeeze(include_str!("notify/mod.rs"));
+        assert_eq!(
+            notify
+                .matches("window.open(); crate::keep_floating::after_show();")
+                .count(),
+            2
+        );
+        // Before the close unmaps an X11 window, so not in `on_close`.
+        assert!(
+            include_str!("main.rs").contains(".on_close_request(background::on_close_request)")
+        );
+        let background = squeeze(include_str!("background.rs"));
+        assert!(background.contains("== Close::Hide { crate::keep_floating::before_hide(); }"));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

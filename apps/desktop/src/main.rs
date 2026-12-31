@@ -31,6 +31,14 @@ mod host;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod hyprland;
 mod install;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod keep_floating;
+/// Windows and macOS hide a window without destroying it, so it comes back as it was.
+#[cfg(any(windows, target_os = "macos"))]
+mod keep_floating {
+    pub(crate) fn before_hide() {}
+    pub(crate) fn after_show() {}
+}
 mod log;
 mod notify;
 mod release;
@@ -307,6 +315,7 @@ fn main() {
     // for closing to quit. Started at login, there is no window until the tray asks for one.
     let mut app = app
         .keep_running()
+        .on_close_request(background::on_close_request)
         .on_close(background::on_close)
         .on_window(move |window| {
             badge.attach(window);

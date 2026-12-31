@@ -16,6 +16,22 @@ pub fn attach(window: &rune::WindowHandle) {
     *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(window.clone());
 }
 
+/// The X11 id of the window Rune made, which hiding and showing it keeps. None on Wayland. Call on
+/// the UI thread.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn x11_window() -> Option<u32> {
+    use rune::raw_window_handle::RawWindowHandle;
+    let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    window
+        .with_raw_handle(|h| match h.as_raw() {
+            RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok(),
+            RawWindowHandle::Xcb(w) => Some(w.window.get()),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
 /// Keep where the window is now for the next start. Call on the UI thread. Where Rune cannot say
 /// (Wayland hides window positions) or the window is full screen, nothing changes.
 pub fn save_now() {

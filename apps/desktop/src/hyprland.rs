@@ -21,10 +21,12 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::compositor::{Outcome, SendError, connect_checked, loggable};
+use crate::compositor::{Frame, Geometry, Outcome, Seen, SendError, connect_checked, loggable};
 
 /// Hyprland's answer to a dispatch is a word or a line of error text.
 const MAX_REPLY: u64 = 4 * 1024;
+/// Its window list is about 1 KiB a window.
+const MAX_LIST: u64 = 4 * 1024 * 1024;
 
 /// Hyprland's request socket paths for an instance, newest layout first: under
 /// `$XDG_RUNTIME_DIR/hypr` since 0.40, under `/tmp/hypr` before. None without an instance
@@ -61,16 +63,47 @@ pub(crate) fn focus_requests(pid: u32) -> [String; 2] {
     ]
 }
 
-/// Focus the window of `pid`, sending each request through `send` until one answers `ok`.
+/// The requests that float the window of process `pid` and give it `geometry`, in the order to
+/// try them: Lua, then hyprlang. Each is one batch, which Hyprland runs without drawing a frame
+/// in between. The size goes first: resizing keeps the centre, so it would undo the position.
+pub(crate) fn float_requests(pid: u32, geometry: Geometry) -> [String; 2] {
+    let mut lua = vec![format!(
+        "dispatch hl.dsp.window.float({{ action = 'enable', window = 'pid:{pid}' }})"
+    )];
+    let mut hyprlang = vec![format!("dispatch setfloating pid:{pid}")];
+    if let Some((w, h)) = geometry.size {
+        lua.push(format!(
+            "dispatch hl.dsp.window.resize({{ x = {w}, y = {h}, window = 'pid:{pid}' }})"
+        ));
+        hyprlang.push(format!(
+            "dispatch resizewindowpixel exact {w} {h},pid:{pid}"
+        ));
+    }
+    if let Some((x, y)) = geometry.position {
+        lua.push(format!(
+            "dispatch hl.dsp.window.move({{ x = {x}, y = {y}, window = 'pid:{pid}' }})"
+        ));
+        hyprlang.push(format!("dispatch movewindowpixel exact {x} {y},pid:{pid}"));
+    }
+    [lua, hyprlang].map(|requests| format!("[[BATCH]]{}", requests.join(";")))
+}
+
+/// Whether every dispatch of a request answered `ok` (a batch's answers come blank lines apart).
+fn all_ok(reply: &str) -> bool {
+    let mut words = reply.split_whitespace().peekable();
+    words.peek().is_some() && words.all(|w| w == "ok")
+}
+
+/// Send each request through `send` until one answers `ok`.
 /// Stops at the first transport error: the other form goes to the same socket.
-pub(crate) fn focus_with(
-    pid: u32,
+fn first_ok(
+    requests: [String; 2],
     mut send: impl FnMut(&str) -> Result<String, SendError>,
 ) -> Outcome {
     let mut replies = Vec::new();
-    for request in focus_requests(pid) {
+    for request in requests {
         match send(&request) {
-            Ok(reply) if reply.trim() == "ok" => return Outcome::Focused,
+            Ok(reply) if all_ok(&reply) => return Outcome::Focused,
             Ok(reply) => replies.push(loggable(&reply)),
             Err(SendError::NoAnswer(e)) => {
                 replies.push(e.to_string());
@@ -89,6 +122,48 @@ pub(crate) fn focus_with(
     Outcome::Refused(replies.join(" / "))
 }
 
+/// Focus the window of `pid`, through `send`.
+pub(crate) fn focus_with(pid: u32, send: impl FnMut(&str) -> Result<String, SendError>) -> Outcome {
+    first_ok(focus_requests(pid), send)
+}
+
+/// The mapped window of `pid` in Hyprland's `j/clients` and `j/monitors` answers. None when it
+/// has none, or when the first answer is not what is expected. A window on no known monitor (0.53
+/// lists none, in broken JSON, while no real one is connected) has an empty `screen`.
+fn find_window(clients: &str, monitors: &str, pid: u32) -> Option<Seen> {
+    let clients: Vec<serde_json::Value> = serde_json::from_str(clients).ok()?;
+    let monitors: Vec<serde_json::Value> = serde_json::from_str(monitors).unwrap_or_default();
+    let window = clients
+        .iter()
+        .find(|c| c["pid"].as_u64() == Some(pid.into()) && c["mapped"].as_bool() == Some(true))?;
+    let pair = |key: &str| Some((window[key][0].as_i64()?, window[key][1].as_i64()?));
+    let ((x, y), (w, h)) = (pair("at")?, pair("size")?);
+    let screen = monitors
+        .iter()
+        .find(|m| m["id"] == window["monitor"])
+        .map(|m| {
+            ["name", "x", "y", "width", "height", "scale", "transform"]
+                .map(|key| m[key].to_string())
+                .join(" ")
+        })
+        .unwrap_or_default();
+    Some(Seen {
+        // `stableId` is never used again, but older releases have only the address.
+        id: window
+            .get("stableId")
+            .unwrap_or(&window["address"])
+            .to_string(),
+        floating: window["floating"].as_bool()?,
+        // A number since 0.42, a boolean before.
+        fills_screen: !matches!(
+            window["fullscreen"],
+            serde_json::Value::Null | serde_json::Value::Bool(false)
+        ) && window["fullscreen"].as_i64() != Some(0),
+        frame: Frame { x, y, w, h },
+        screen,
+    })
+}
+
 /// The socket of the Hyprland this process runs under, if it does.
 pub(crate) fn socket() -> Option<PathBuf> {
     socket_paths(
@@ -100,14 +175,19 @@ pub(crate) fn socket() -> Option<PathBuf> {
 }
 
 /// One request and its answer: Hyprland reads the request, writes the answer and closes.
-fn request(socket: &Path, expected_server: i32, body: &str) -> Result<String, SendError> {
-    let mut stream = connect_checked(socket, expected_server)?;
+fn request(
+    socket: &Path,
+    expected_server: i32,
+    body: &str,
+    max_reply: u64,
+) -> Result<String, SendError> {
+    let mut stream = connect_checked(socket, Some(expected_server))?;
     stream
         .write_all(body.as_bytes())
         .map_err(SendError::NotSent)?;
     let mut reply = Vec::new();
     stream
-        .take(MAX_REPLY)
+        .take(max_reply)
         .read_to_end(&mut reply)
         .map_err(SendError::NoAnswer)?;
     Ok(String::from_utf8_lossy(&reply).into_owned())
@@ -119,7 +199,24 @@ fn request(socket: &Path, expected_server: i32, body: &str) -> Result<String, Se
 /// backlog is full, when the desktop is frozen anyway.
 pub(crate) fn focus_own_window(socket: &Path, display_server: i32) -> Outcome {
     focus_with(std::process::id(), |body| {
-        request(socket, display_server, body)
+        request(socket, display_server, body, MAX_REPLY)
+    })
+}
+
+/// This process's mapped window, if it has one. Blocking, as [`focus_own_window`] is.
+pub(crate) fn own_window(socket: &Path, display_server: i32) -> Result<Option<Seen>, SendError> {
+    let ask = |body| request(socket, display_server, body, MAX_LIST);
+    Ok(find_window(
+        &ask("j/clients")?,
+        &ask("j/monitors")?,
+        std::process::id(),
+    ))
+}
+
+/// Float this process's window and give it `geometry`. Blocking, as [`focus_own_window`] is.
+pub(crate) fn float_own_window(socket: &Path, display_server: i32, geometry: Geometry) -> Outcome {
+    first_ok(float_requests(std::process::id(), geometry), |body| {
+        request(socket, display_server, body, MAX_REPLY)
     })
 }
 
@@ -243,6 +340,85 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    #[test]
+    fn floating_sets_the_size_before_the_position_in_one_batch() {
+        let geometry = Geometry {
+            size: Some((700, 500)),
+            position: Some((-50, 77)),
+        };
+        assert_eq!(
+            float_requests(7, geometry),
+            [
+                "[[BATCH]]dispatch hl.dsp.window.float({ action = 'enable', window = 'pid:7' });\
+                 dispatch hl.dsp.window.resize({ x = 700, y = 500, window = 'pid:7' });\
+                 dispatch hl.dsp.window.move({ x = -50, y = 77, window = 'pid:7' })",
+                "[[BATCH]]dispatch setfloating pid:7;\
+                 dispatch resizewindowpixel exact 700 500,pid:7;\
+                 dispatch movewindowpixel exact -50 77,pid:7",
+            ]
+        );
+        assert_eq!(
+            float_requests(7, Geometry::default())[1],
+            "[[BATCH]]dispatch setfloating pid:7"
+        );
+    }
+
+    #[test]
+    fn a_batch_succeeds_only_when_every_dispatch_does() {
+        assert!(all_ok("ok"));
+        assert!(all_ok("ok\n\n\nok\n\n\nok"));
+        assert!(!all_ok("ok\n\n\nInvalid dispatcher"));
+        assert!(!all_ok(""));
+    }
+
+    #[test]
+    fn our_window_is_read_from_the_client_list() {
+        // Trimmed from Hyprland 0.57.2.
+        let clients = r#"[
+            {"address":"0x1","mapped":true,"at":[0,0],"size":[9,9],"floating":false,"monitor":0,
+             "pid":5,"fullscreen":0,"stableId":"18000001"},
+            {"address":"0x2","mapped":false,"at":[0,0],"size":[9,9],"floating":false,"monitor":0,
+             "pid":187,"fullscreen":0,"stableId":"18000002"},
+            {"address":"0x3","mapped":true,"at":[123,77],"size":[700,500],"floating":true,
+             "monitor":1,"pid":187,"fullscreen":0,"stableId":"18000003"}]"#;
+        let monitors = r#"[
+            {"id":0,"name":"DP-1","x":0,"y":0,"width":1400,"height":900,"scale":1,"transform":0},
+            {"id":1,"name":"DP-2","x":1400,"y":0,"width":1280,"height":800,"scale":1.5,
+             "transform":0}]"#;
+        let window = find_window(clients, monitors, 187).unwrap();
+        assert_eq!(
+            window,
+            Seen {
+                id: "\"18000003\"".into(),
+                floating: true,
+                fills_screen: false,
+                frame: Frame {
+                    x: 123,
+                    y: 77,
+                    w: 700,
+                    h: 500
+                },
+                screen: "\"DP-2\" 1400 0 1280 800 1.5 0".into(),
+            }
+        );
+        assert_eq!(find_window(clients, monitors, 6), None);
+        assert_eq!(find_window("unknown request", monitors, 187), None);
+        for full in ["1", "2", "true"] {
+            let clients = clients.replace("\"fullscreen\":0", &format!("\"fullscreen\":{full}"));
+            assert!(find_window(&clients, monitors, 187).unwrap().fills_screen);
+        }
+    }
+
+    #[test]
+    fn an_older_hyprland_without_monitors_or_stable_ids_is_read_too() {
+        let clients = r#"[{"address":"0x64f1a255bd60","mapped":true,"at":[123,77],
+            "size":[700,500],"floating":true,"monitor":-1,"pid":71,"fullscreen":false}]"#;
+        let window = find_window(clients, "]", 71).unwrap();
+        assert_eq!(window.id, "\"0x64f1a255bd60\"");
+        assert!(window.floating && !window.fills_screen);
+        assert_eq!(window.screen, "");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_that_takes_the_request_but_never_answers_is_unknown() {
@@ -291,7 +467,8 @@ mod tests {
             request(
                 &path,
                 std::process::id() as i32,
-                "dispatch focuswindow pid:1"
+                "dispatch focuswindow pid:1",
+                MAX_REPLY,
             )
             .ok()
             .as_deref(),
