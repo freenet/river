@@ -564,7 +564,7 @@ fn message_delta(messages: Vec<AuthorizedMessageV1>) -> UpdateData<'static> {
 }
 
 #[test]
-fn a_message_that_arrives_has_a_delay_and_history_has_none() {
+fn a_message_the_node_sends_has_a_delay_and_history_has_none() {
     let mut rooms = Rooms::default();
     let a = TestRoom::new(1, "A", 1, &["stored"]);
     rooms.replace(loaded(vec![a.stored()]));
@@ -575,9 +575,18 @@ fn a_message_that_arrives_has_a_delay_and_history_has_none() {
         cbor(&state)
     };
     // The first whole state from the network: what it adds was sent while the app was closed.
-    rooms.merge_bytes(&a.id(), &add(ago(900), "while closed"));
-    // Later ones bring messages as they arrive, or what a dropped connection held up.
-    rooms.merge_bytes(&a.id(), &add(ago(300), "by state"));
+    let first = UpdateData::State(add(ago(900), "while closed").into());
+    rooms.apply_update(&a.id(), &first);
+    let by_state = UpdateData::State(add(ago(300), "by state").into());
+    rooms.apply_update(&a.id(), &by_state);
+    let by_both = UpdateData::StateAndDelta {
+        state: add(ago(200), "by state and delta").into(),
+        delta: StateDelta::from(vec![]),
+    };
+    rooms.apply_update(&a.id(), &by_both);
+    // The answer to a read (after a reconnect, or when the window comes to the front): the
+    // message may have waited in the node since soon after it was sent.
+    rooms.merge_bytes(&a.id(), &add(ago(150), "by a read"));
     rooms.apply_update(
         &a.id(),
         &message_delta(vec![
@@ -598,9 +607,24 @@ fn a_message_that_arrives_has_a_delay_and_history_has_none() {
     assert_eq!(delay_of(&rooms, &a, "stored"), None);
     assert_eq!(delay_of(&rooms, &a, "while closed"), None);
     assert!(about(delay_of(&rooms, &a, "by state"), 300));
+    assert!(about(delay_of(&rooms, &a, "by state and delta"), 200));
+    assert_eq!(delay_of(&rooms, &a, "by a read"), None);
     assert!(about(delay_of(&rooms, &a, "by delta"), 120));
     assert_eq!(delay_of(&rooms, &a, "fast clock"), None);
     assert_eq!(delay_of(&rooms, &a, "by the store"), None);
+}
+
+#[test]
+fn after_a_first_read_a_state_the_node_sends_is_news() {
+    let mut rooms = Rooms::default();
+    let a = TestRoom::new(1, "A", 1, &["stored"]);
+    rooms.replace(loaded(vec![a.stored()]));
+    rooms.merge_bytes(&a.id(), &cbor(&a.state));
+    let mut state = a.state.clone();
+    let m = message(&a.owner, ago(9), "news");
+    state.recent_messages.messages.push(m);
+    rooms.apply_update(&a.id(), &UpdateData::State(cbor(&state).into()));
+    assert!(about(delay_of(&rooms, &a, "news"), 9));
 }
 
 #[test]
@@ -614,8 +638,8 @@ fn a_delta_before_the_first_whole_state_is_an_arrival_and_that_state_is_not() {
     let old = message(&a.owner, ago(900), "old");
     state.recent_messages.messages.extend([old, live]);
     // One that can't be read is not that state.
-    rooms.merge_bytes(&a.id(), b"not cbor");
-    rooms.merge_bytes(&a.id(), &cbor(&state));
+    rooms.apply_update(&a.id(), &UpdateData::State(b"not cbor".to_vec().into()));
+    rooms.apply_update(&a.id(), &UpdateData::State(cbor(&state).into()));
     assert!(about(delay_of(&rooms, &a, "live"), 5));
     assert_eq!(delay_of(&rooms, &a, "old"), None);
 }
@@ -633,50 +657,50 @@ fn a_room_left_and_joined_again_or_moved_starts_with_history() {
         let mut state = room.state.clone();
         let m = message(&room.owner, ago(900), "history");
         state.recent_messages.messages.extend([m, arrived.clone()]);
-        cbor(&state)
+        UpdateData::State(cbor(&state).into())
     };
 
     // Moved to a new contract: what is known stays known.
     let moved = TestRoom::new(1, "A", 2, &["a1"]);
     rooms.replace(loaded(vec![moved.stored(), b.stored()]));
-    rooms.merge_bytes(&moved.id(), &with_history(&moved));
+    rooms.apply_update(&moved.id(), &with_history(&moved));
     assert!(about(delay_of(&rooms, &moved, "arrived"), 120));
     assert_eq!(delay_of(&rooms, &moved, "history"), None);
 
     // Left, then joined again.
     rooms.replace(loaded(vec![b.stored()]));
     rooms.replace(loaded(vec![a.stored(), b.stored()]));
-    rooms.merge_bytes(&a.id(), &with_history(&a));
+    rooms.apply_update(&a.id(), &with_history(&a));
     assert_eq!(delay_of(&rooms, &a, "history"), None);
     assert_eq!(delay_of(&rooms, &a, "arrived"), None);
 }
 
 #[test]
 fn a_message_sent_from_here_has_no_delay_and_one_from_your_other_device_does() {
-    let mut rooms = Rooms::default();
-    let a = TestRoom::new(1, "A", 1, &["a1"]);
-    rooms.replace(loaded(vec![a.stored()]));
-    rooms.merge_bytes(&a.id(), &cbor(&a.state));
-    assert!(
-        rooms
-            .outbox
-            .command(&LiveRoom::new(a.stored()), say("from here"))
-    );
-    assert_eq!(delay_of(&rooms, &a, "from here"), None);
-    let vk = a.vk();
-    let sent = rooms.outbox.view(shown(&rooms, &a), &local_minutes);
-    assert!(sent.messages.last().unwrap().pending.is_some());
-    // The network brings it back before the node has answered.
-    let ours = rooms.outbox.messages_of(&vk);
-    assert_eq!(ours.len(), 1);
-    rooms.apply_update(&a.id(), &message_delta(ours));
-    rooms.apply_update(
-        &a.id(),
-        &message_delta(vec![message(&a.owner, ago(7), "from the phone")]),
-    );
-    assert!(rooms.outbox.is_empty(), "taken");
-    assert_eq!(delay_of(&rooms, &a, "from here"), None);
-    assert!(about(delay_of(&rooms, &a, "from the phone"), 7));
+    for whole_state in [false, true] {
+        let mut rooms = Rooms::default();
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        rooms.replace(loaded(vec![a.stored()]));
+        rooms.merge_bytes(&a.id(), &cbor(&a.state));
+        let room = LiveRoom::new(a.stored());
+        assert!(rooms.outbox.command(&room, say("from here")));
+        assert_eq!(delay_of(&rooms, &a, "from here"), None);
+        // The network brings it back before the node has answered.
+        let mut both = rooms.outbox.messages_of(&a.vk());
+        assert_eq!(both.len(), 1);
+        both.push(message(&a.owner, ago(7), "from the phone"));
+        let update = if whole_state {
+            let mut state = a.state.clone();
+            state.recent_messages.messages.extend(both);
+            UpdateData::State(cbor(&state).into())
+        } else {
+            message_delta(both)
+        };
+        rooms.apply_update(&a.id(), &update);
+        assert!(rooms.outbox.is_empty(), "taken");
+        assert_eq!(delay_of(&rooms, &a, "from here"), None);
+        assert!(about(delay_of(&rooms, &a, "from the phone"), 7));
+    }
 }
 
 // Against a fake node -------------------------------------------------------------------------
@@ -11375,6 +11399,32 @@ mod rekey_state {
         // A NotFound does.
         assert!(rooms.seed_if_rekeyed(&current).is_some());
         assert!(rooms.outbox.work.busy());
+    }
+
+    /// The first whole state under the current key holds what the move folded in from earlier
+    /// ones: history, though the room was followed under its earlier key until then.
+    #[test]
+    fn a_room_moved_while_followed_starts_with_history_under_its_current_key() {
+        let (mut rooms, mut room, earlier) = rekeyed(3);
+        let current = contract_key(&room.vk());
+        rooms.seed_if_rekeyed(current.id());
+        rooms.merge_bytes(earlier.id(), &cbor(&room.state));
+        let now = Instant::now();
+        drive(&mut rooms, now, Ok(()));
+        assert_eq!(rooms.seed_ends(&pace(), now), vec![*current.id()]);
+        let mut arrive = |rooms: &mut Rooms, secs, text: &str| {
+            let m = message(&room.owner, ago(secs), text);
+            room.state.recent_messages.messages.push(m);
+            let state = UpdateData::State(cbor(&room.state).into());
+            rooms.apply_update(current.id(), &state);
+            delay_of(rooms, &room, text)
+        };
+        assert_eq!(arrive(&mut rooms, 900, "folded in"), None);
+        assert!(about(arrive(&mut rooms, 7, "news"), 7));
+        // An earlier key folded in later is history again.
+        let owner = room.vk();
+        rooms.start_seed(owner, vec![*earlier.id()]);
+        assert!(!shown(&rooms, &room).arrivals.synced);
     }
 
     #[test]

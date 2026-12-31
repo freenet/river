@@ -15,8 +15,8 @@ const KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Arrivals {
-    /// The room's whole state has come from the network. What that first one brings is history,
-    /// sent long before this app asked for it.
+    /// The room's whole state has come from the network, so a later one the node sends is news.
+    /// What the first one brings is history.
     pub(super) synced: bool,
     /// Milliseconds since 1970 by this computer's clock. The first arrival stands.
     at: HashMap<MessageId, i64>,

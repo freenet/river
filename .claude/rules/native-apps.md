@@ -54,7 +54,7 @@ A page of two tabs in the conversation's place, opened from its entry above the 
 
 ## Message delay
 
-Hovering a room message's time says how long it took to arrive, as in the web UI (`receive_times.rs`). `src/rooms/arrivals.rs` keeps each message's first arrival on its `LiveRoom`, in memory only. A room's first whole state from the network is history and records nothing; later states and every delta do, a catch-up after a reconnect included. What this app sent is not an arrival. Direct messages show no delay, as in the web UI.
+Hovering a room message's time says how long it took to arrive, as in the web UI (`receive_times.rs`). `src/rooms/arrivals.rs` keeps each message's first arrival on its `LiveRoom`, in memory only. Only what the node sends unasked (`apply_update`) is an arrival, and there a room's first whole state is history too. The answer to a read (`merge_bytes`: at the start, after a reconnect or a sleep, when the window comes to the front) never is: the message may have waited in the node, and the time would say how long this computer was away. What this app sent is not an arrival. Direct messages show no delay, as in the web UI.
 
 ## Avatar colours
 
