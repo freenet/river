@@ -365,7 +365,7 @@ jobs:
       # max(Last-Modified, latest pre-rollover poll).
       - name: Update manifest visibility gate checks
         run: |
-          shellcheck scripts/check-update-manifest.sh scripts/check-update-manifest-ci.sh
+          shellcheck scripts/check-update-manifest.sh scripts/check-update-manifest-ci.sh scripts/test-update-keys.sh
           scripts/check-update-manifest-ci.sh
 
       # The Linux install script (desktop/packaging/install.sh, served from
