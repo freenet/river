@@ -8,7 +8,9 @@
 # <version> may be MAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH, or river-desktop-vMAJOR.MINOR.PATCH.
 #
 # Exit codes:
-#   0  Live manifest.json + manifest.json.sig verify under apps/desktop/update-pubkey.hex,
+#   0  Live manifest.json verifies under apps/desktop/update-keyset.hex or
+#      update-recovery-keyset.hex (manifest.json.sigset, what installed copies check) and under
+#      update-pubkey.hex (manifest.json.sig, what copies older than freenet/river#1161 check),
 #      match <version> in canonical form on the expected channel, are not expired, list all three
 #      desktop platforms (linux-x86_64, macos-universal, windows-x86_64) with reachable HTTP 200
 #      artifacts of the declared Content-Length (status and size only, not SHA-256), and have aged
@@ -20,6 +22,9 @@
 # Environment overrides (for tests):
 #   RIVER_MANIFEST_URL         Base directory URL (default: https://freenet.org/river/update/stable)
 #   RIVER_UPDATE_PUBKEY_FILE   Hex Ed25519 pubkey file (default: apps/desktop/update-pubkey.hex)
+#   RIVER_UPDATE_KEYSET_FILE   Hex release key set (default: apps/desktop/update-keyset.hex)
+#   RIVER_UPDATE_RECOVERY_KEYSET_FILE  Hex recovery key set (default: apps/desktop/update-recovery-keyset.hex)
+#   RIVER_UPDATE_TOOL          A built update_tool (default: build it with cargo)
 #   RIVER_UPDATE_CHANNEL       Expected channel (default: stable)
 #   RIVER_ALLOW_LOOPBACK_HTTP  Set to 1 to permit http://127.0.0.1 and http://localhost in tests
 set -euo pipefail
@@ -28,6 +33,9 @@ apps_dir="$(cd "$(dirname "$0")/.." && pwd)"
 manifest_base="${RIVER_MANIFEST_URL:-https://freenet.org/river/update/stable}"
 manifest_base="${manifest_base%/}"
 pubkey_file="${RIVER_UPDATE_PUBKEY_FILE:-$apps_dir/desktop/update-pubkey.hex}"
+keyset_file="${RIVER_UPDATE_KEYSET_FILE:-$apps_dir/desktop/update-keyset.hex}"
+recovery_keyset_file="${RIVER_UPDATE_RECOVERY_KEYSET_FILE:-$apps_dir/desktop/update-recovery-keyset.hex}"
+update_tool="${RIVER_UPDATE_TOOL:-}"
 channel="${RIVER_UPDATE_CHANNEL:-stable}"
 allow_loopback_http="${RIVER_ALLOW_LOOPBACK_HTTP:-0}"
 
@@ -42,7 +50,7 @@ Usage: apps/scripts/check-update-manifest.sh [--wait] [--timeout <secs>] [--inte
 
 Verify that the live signed River desktop update manifest serves <version>, all three platform
 artifacts are reachable with matching sizes, and the HTTP Cache-Control max-age window since
-Last-Modified has elapsed. Requires python3 and OpenSSL 3.0+.
+Last-Modified has elapsed. Requires python3, OpenSSL 3.0+ and cargo (or RIVER_UPDATE_TOOL).
 USAGE
 }
 
@@ -126,6 +134,22 @@ if [[ ! "$pubkey_hex" =~ ^[0-9a-f]{64}$ ]]; then
     exit 2
 fi
 
+# OpenSSL before 3.5 cannot check ML-DSA, so the signature set is checked by the app's own code.
+if [[ -z "$update_tool" ]]; then
+    (cd "$apps_dir" && cargo build --locked --quiet -p river-desktop --example update_tool) || {
+        echo "check-update-manifest: could not build update_tool" >&2
+        exit 2
+    }
+    target_dir="${CARGO_TARGET_DIR:-$apps_dir/target}"
+    update_tool="$target_dir/debug/examples/update_tool"
+fi
+for f in "$keyset_file" "$recovery_keyset_file"; do
+    "$update_tool" check-keyset "$f" || {
+        echo "check-update-manifest: invalid key set in $f" >&2
+        exit 2
+    }
+done
+
 exec python3 -I -u - \
     "$manifest_base" \
     "$pubkey_hex" \
@@ -135,7 +159,10 @@ exec python3 -I -u - \
     "$allow_loopback_http" \
     "$wait_mode" \
     "$timeout_secs" \
-    "$interval_secs" <<'PY'
+    "$interval_secs" \
+    "$update_tool" \
+    "$keyset_file" \
+    "$recovery_keyset_file" <<'PY'
 import email.utils
 import http.client
 import json
@@ -157,7 +184,10 @@ import urllib.request
     wait_mode_raw,
     timeout_raw,
     interval_raw,
-) = sys.argv[1:10]
+    update_tool,
+    keyset_file,
+    recovery_keyset_file,
+) = sys.argv[1:13]
 
 allow_loopback_http = allow_loopback_raw == "1"
 wait_mode = wait_mode_raw == "1"
@@ -167,6 +197,7 @@ interval_secs = int(interval_raw)
 SIGN_DOMAIN = b"river-update-manifest-v1\n"
 MAX_MANIFEST_BYTES = 64 * 1024
 SIGNATURE_BYTES = 64
+MAX_SIGSET_BYTES = 256 * 1024
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
 MAX_FUTURE_SKEW_SECS = 24 * 60 * 60
 MAX_REDIRECTS = 3
@@ -530,6 +561,27 @@ def verify_ed25519(manifest_bytes, sig_bytes, observed_ref_ts):
         raise CheckFailure("live manifest signature did not verify", observed_at=observed_ref_ts)
 
 
+def verify_sigset(manifest_bytes, sigset_bytes, observed_ref_ts):
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, data in (("manifest", manifest_bytes), ("sigset", sigset_bytes)):
+            with open(f"{tmp}/{name}", "wb") as f:
+                f.write(data)
+        res = subprocess.run(
+            [
+                update_tool, "verify", "--keyset", keyset_file,
+                "--recovery-keyset", recovery_keyset_file,
+                "--manifest", f"{tmp}/manifest", "--sigset", f"{tmp}/sigset",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+    if res.returncode != 0:
+        raise CheckFailure(
+            f"live manifest.json.sigset did not verify ({res.stderr.strip()}); installed copies "
+            "would refuse this update",
+            observed_at=observed_ref_ts,
+        )
+
+
 def parse_no_dups(pairs):
     obj = {}
     for k, v in pairs:
@@ -755,9 +807,11 @@ def compute_now_ref(json_headers, sig_headers, local_now, require_dates):
     return min(now_candidates)
 
 
-def check_cache_freshness(json_headers, sig_headers, local_now, min_deployed_at=None):
+def check_cache_freshness(
+    json_headers, sig_headers, local_now, min_deployed_at=None, sig_name="manifest.json.sig"
+):
     ttl_json = parse_cache_ttl(json_headers, "manifest.json")
-    ttl_sig = parse_cache_ttl(sig_headers, "manifest.json.sig")
+    ttl_sig = parse_cache_ttl(sig_headers, sig_name)
     cache_ttl = max(ttl_json, ttl_sig)
 
     require_dates = cache_ttl > 0
@@ -766,7 +820,7 @@ def check_cache_freshness(json_headers, sig_headers, local_now, min_deployed_at=
         json_headers, "Last-Modified", "manifest.json", require_dates, pick="max"
     )
     lm_sig = parse_http_date(
-        sig_headers, "Last-Modified", "manifest.json.sig", require_dates, pick="max"
+        sig_headers, "Last-Modified", sig_name, require_dates, pick="max"
     )
 
     lm_candidates = [x for x in (lm_json, lm_sig) if x is not None]
@@ -850,11 +904,25 @@ def check_once(deadline_mono=None, min_deployed_at=None):
         max_bytes=SIGNATURE_BYTES,
         deadline_mono=deadline_mono,
     )
+    sigset_headers, sigset_bytes = http_request(
+        f"{manifest_base}/manifest.json.sigset",
+        "GET",
+        max_bytes=MAX_SIGSET_BYTES,
+        deadline_mono=deadline_mono,
+    )
     local_now = int(time.time())
     observed_ref = compute_observed_ref(json_headers, sig_headers, local_now)
     verify_ed25519(manifest_bytes, sig_bytes, observed_ref)
     manifest = parse_and_validate_manifest(manifest_bytes, local_now, observed_ref)
+    verify_sigset(manifest_bytes, sigset_bytes, observed_ref)
     verify_artifacts_reachable(manifest["artifacts"], deadline_mono=deadline_mono)
+    check_cache_freshness(
+        json_headers,
+        sigset_headers,
+        local_now,
+        min_deployed_at=min_deployed_at,
+        sig_name="manifest.json.sigset",
+    )
     cache_ttl, elapsed = check_cache_freshness(
         json_headers, sig_headers, local_now, min_deployed_at=min_deployed_at
     )

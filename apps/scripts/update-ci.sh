@@ -9,6 +9,8 @@
 #   - a current manifest gives exit 10;
 #   - a tampered artifact, an unsigned manifest, a manifest signed by another key, and an
 #     older (replayed) manifest each give exit 1 and leave the installed binary byte-identical;
+#   - a manifest with only one of its two signatures right is refused, the recovery keys are
+#     accepted, and the update-keys record they sign replaces or withdraws the release keys;
 #   - a release-style build (no key) reports the placeholder and exits 12.
 # The full run with a real window, swap, rollback and confirmation is scripts/update-e2e.sh
 # (manual: it needs Xvfb and two builds). The tests that prove the rest are in
@@ -22,12 +24,16 @@ cleanup() { [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null; rm -rf "$w
 trap cleanup EXIT
 
 cargo build --locked -p river-desktop --example update_tool
-tool="$PWD/target/debug/examples/update_tool"
-"$tool" keygen "$work/priv" > "$work/pub"
-"$tool" keygen "$work/other" > /dev/null
-export RIVER_UPDATE_PUBKEY_HEX="$(cat "$work/pub")"
+target="${CARGO_TARGET_DIR:-$PWD/target}"
+tool="$target/debug/examples/update_tool"
+. scripts/test-update-keys.sh
+make_update_keys "$tool" "$work/keys"
+make_update_keys "$tool" "$work/other"
+RIVER_UPDATE_KEYSET_HEX="$(cat "$work/keys/keyset")"
+RIVER_UPDATE_RECOVERY_KEYSET_HEX="$(cat "$work/keys/recovery-keyset")"
+export RIVER_UPDATE_KEYSET_HEX RIVER_UPDATE_RECOVERY_KEYSET_HEX
 cargo build --locked -p river-desktop --features test-hooks
-unset RIVER_UPDATE_PUBKEY_HEX
+unset RIVER_UPDATE_KEYSET_HEX RIVER_UPDATE_RECOVERY_KEYSET_HEX
 
 port=""
 for candidate in 40400 40401 40402 40403; do
@@ -42,7 +48,7 @@ server_pid=$!
 for _ in $(seq 50); do curl -fs "http://127.0.0.1:$port/" > /dev/null && break; sleep 0.1; done
 
 install="$work/install/river"
-cp target/debug/river "$install"
+cp "$target/debug/river" "$install"
 before="$(sha256sum "$install" | cut -d' ' -f1)"
 current="$("$install" --version | awk '{print $2}')"
 # Not HOME: cargo and rustup live there.
@@ -51,11 +57,16 @@ export RIVER_UPDATE_MANIFEST_URL="http://127.0.0.1:$port/manifest.json"
 arch="linux-$(uname -m)"
 fails=0
 
-publish() { # version sequence [key]
-    local version="$1" seq="$2" key="${3:-$work/priv}"
+signers() { # keys dir: the release-key options of sign and resign
+    echo --key "$1/priv" --pq-seed "$1/pq" --keyset "$1/keyset"
+}
+# shellcheck disable=SC2046 # the options are words, and $work has no spaces
+publish() { # version sequence [signing options]
+    local version="$1" seq="$2" by="${3:-$(signers "$work/keys")}"
     rm -rf "$work/pkg"; mkdir -p "$work/pkg/River"; cp "$install" "$work/pkg/River/river"
     tar -czf "$work/www/art.tar.gz" -C "$work/pkg" River
-    "$tool" sign --key "$key" --version "$version" --sequence "$seq" --out "$work/www" \
+    # shellcheck disable=SC2086
+    "$tool" sign $by --version "$version" --sequence "$seq" --out "$work/www" \
         --artifact "$arch=http://127.0.0.1:$port/art.tar.gz=$work/www/art.tar.gz" > /dev/null
 }
 run() { set +e; "$install" --self-update > "$work/out.log" 2>&1; code=$?; set -e; echo "$code"; }
@@ -72,11 +83,45 @@ fresh_state; publish 99.0.0 1000
 python3 -I -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[-20]^=0xff; open(p,"wb").write(b)' "$work/www/art.tar.gz"
 check "tampered artifact refused" "$(run)" 1; untouched "tampered artifact"
 
-fresh_state; publish 99.0.0 1000; rm "$work/www/manifest.json.sig"
+fresh_state; publish 99.0.0 1000; rm "$work/www/manifest.json.sigset"
 check "unsigned manifest refused" "$(run)" 1; untouched "unsigned"
 
-fresh_state; publish 99.0.0 1000 "$work/other"
+fresh_state; publish 99.0.0 1000 "$(signers "$work/other")"
 check "manifest signed by another key refused" "$(run)" 1; untouched "wrong key"
+
+# One of the two signatures by the wrong key, however right the other is.
+"$tool" keyset --pubkey "$(cat "$work/other/pub")" --pq-seed "$work/keys/pq" > "$work/mixed-ed"
+"$tool" keyset --pubkey "$(cat "$work/keys/pub")" --pq-seed "$work/other/pq" > "$work/mixed-pq"
+fresh_state; publish 99.0.0 1000 "--key $work/other/priv --pq-seed $work/keys/pq --keyset $work/mixed-ed"
+check "wrong Ed25519 signature refused" "$(run)" 1; untouched "wrong Ed25519"
+fresh_state; publish 99.0.0 1000 "--key $work/keys/priv --pq-seed $work/other/pq --keyset $work/mixed-pq"
+check "wrong ML-DSA signature refused" "$(run)" 1; untouched "wrong ML-DSA"
+
+# The recovery keys sign without the release keys, and can replace or withdraw those.
+recovery="--recovery-seed $work/keys/recovery --keyset $work/keys/recovery-keyset"
+record() { # the options that say what the record does
+    "$tool" sign-record --recovery-seed "$work/keys/recovery" --recovery-keyset "$work/keys/recovery-keyset" \
+        --out "$work/www/manifest.json.keys" "$@" > /dev/null
+}
+fresh_state; publish "$current" 1000 "$recovery"
+check "recovery keys accepted" "$(run)" 10
+fresh_state; publish "$current" 1000 "$(signers "$work/other")"
+check "new release keys refused before the record" "$(run)" 1
+# keys_version in update-authority.toml is 1 or more: installs would ignore this record.
+if record --version 1 --withdraw 2> /dev/null || [[ -e "$work/www/manifest.json.keys" ]]; then
+    echo "FAIL signed a record that installs ignore"; fails=$((fails+1))
+else echo "ok   a record that installs would ignore is not signed"; fi
+record --version 1000 --keyset "$work/other/keyset"
+check "new release keys accepted after the record" "$(run)" 10
+rm "$work/www/manifest.json.keys"; publish "$current" 1000
+check "old release keys refused after the record, even once it is gone" "$(run)" 1
+record --version 1001 --withdraw; publish "$current" 1000 "$(signers "$work/other")"
+check "withdrawn release keys refused" "$(run)" 1
+grep -q "withdrawn" "$work/out.log" && echo "ok   withdrawn: said why" \
+    || { echo "FAIL withdrawn: no reason"; fails=$((fails+1)); }
+publish "$current" 1000 "$recovery"
+check "recovery keys accepted after the withdrawal" "$(run)" 10
+rm "$work/www/manifest.json.keys"
 
 fresh_state; publish "$current" 2000
 check "newer sequence accepted" "$(run)" 10
@@ -88,25 +133,25 @@ check "replayed older manifest refused" "$(run)" 1; untouched "replay"
 # re-signed. The automatic re-sign refuses an expired one; --allow-expired is the manual path.
 fresh_state; rm -rf "$work/pkg"; mkdir -p "$work/pkg/River"; cp "$install" "$work/pkg/River/river"
 tar -czf "$work/www/art.tar.gz" -C "$work/pkg" River
-"$tool" sign --key "$work/priv" --version 99.0.0 --released-at "$(( $(date +%s) - 40*86400 ))" \
+"$tool" sign $(signers "$work/keys") --version 99.0.0 --released-at "$(( $(date +%s) - 40*86400 ))" \
     --expires-in-days 30 --sequence 3000 --out "$work/www" \
     --artifact "$arch=http://127.0.0.1:$port/art.tar.gz=$work/www/art.tar.gz" > /dev/null
 check "expired manifest refused" "$(run)" 1; untouched "expired"
 grep -q "expired" "$work/out.log" && echo "ok   expired manifest: says it expired" \
     || { echo "FAIL expired manifest: no mention of expiry"; sed 's/^/     | /' "$work/out.log"; fails=$((fails+1)); }
 set +e
-"$tool" resign --key "$work/other" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+"$tool" resign $(signers "$work/other") --manifest "$work/www/manifest.json" --sigset "$work/www/manifest.json.sigset" --sig "$work/www/manifest.json.sig" \
     --out "$work/resign-other" > "$work/out.log" 2>&1; code=$?
 set -e
 check "resign refuses a manifest another key signed" "$([[ $code -ne 0 && ! -e $work/resign-other ]] && echo refused)" refused
 set +e
-"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+"$tool" resign $(signers "$work/keys") --manifest "$work/www/manifest.json" --sigset "$work/www/manifest.json.sigset" --sig "$work/www/manifest.json.sig" \
     --out "$work/resign-expired" > "$work/out.log" 2>&1; code=$?
 set -e
 check "resign refuses an expired manifest without --allow-expired" "$([[ $code -ne 0 && ! -e $work/resign-expired ]] && echo refused)" refused
-"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+"$tool" resign $(signers "$work/keys") --manifest "$work/www/manifest.json" --sigset "$work/www/manifest.json.sigset" --sig "$work/www/manifest.json.sig" \
     --out "$work/resigned" --allow-expired > /dev/null
-cp "$work/resigned/manifest.json" "$work/resigned/manifest.json.sig" "$work/www/"
+cp "$work/resigned/manifest.json" "$work/resigned/manifest.json.sigset" "$work/www/"
 check "re-signed manifest: same version and sequence" \
     "$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["version"], m["sequence"])' "$work/www/manifest.json")" "99.0.0 3000"
 # Offered again: the client accepts the re-signed manifest and downloads and verifies the
@@ -123,35 +168,40 @@ untouched "re-signed"
 # resign's own refusals: an expiry that would not move later, and a sequence more than a day
 # ahead of this clock (installs would refuse what it signs).
 refuses() { # name, the reason it must give, then the resign arguments after --key
-    set +e; "$tool" resign --key "$work/priv" "${@:3}" > "$work/out.log" 2>&1; local c=$?; set -e
+    set +e; "$tool" resign $(signers "$work/keys") "${@:3}" > "$work/out.log" 2>&1; local c=$?; set -e
     check "$1" "$([[ $c -ne 0 ]] && grep -q "$2" "$work/out.log" && echo refused)" refused
 }
 refuses "resign refuses an expiry that would not move later" "not be later" \
-    --manifest "$work/resigned/manifest.json" --sig "$work/resigned/manifest.json.sig" \
+    --manifest "$work/resigned/manifest.json" --sigset "$work/resigned/manifest.json.sigset" --sig "$work/resigned/manifest.json.sig" \
     --out "$work/resign-shorter" --expires-in-days 0
-"$tool" sign --key "$work/priv" --version 99.0.0 --sequence "$(( $(date +%s) + 3*86400 ))" --expires-in-days 1 --out "$work/ahead" \
+"$tool" sign $(signers "$work/keys") --version 99.0.0 --sequence "$(( $(date +%s) + 3*86400 ))" --expires-in-days 1 --out "$work/ahead" \
     --artifact "$arch=http://127.0.0.1:$port/art.tar.gz=$work/www/art.tar.gz" > /dev/null
 refuses "resign refuses a sequence more than a day ahead of the clock" "ahead of this computer" \
-    --manifest "$work/ahead/manifest.json" --sig "$work/ahead/manifest.json.sig" --out "$work/resign-ahead"
+    --manifest "$work/ahead/manifest.json" --sigset "$work/ahead/manifest.json.sigset" --sig "$work/ahead/manifest.json.sig" --out "$work/resign-ahead"
 
 # A client that already accepted a manifest takes its re-signed copy too: the same sequence is
 # not a replay.
 fresh_state; publish "$current" 4000
 check "before the re-sign: accepted" "$(run)" 10
-"$tool" resign --key "$work/priv" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" \
+"$tool" resign $(signers "$work/keys") --manifest "$work/www/manifest.json" --sigset "$work/www/manifest.json.sigset" --sig "$work/www/manifest.json.sig" \
     --out "$work/resigned2" --expires-in-days 60 > /dev/null
-cp "$work/resigned2/manifest.json" "$work/resigned2/manifest.json.sig" "$work/www/"
+cp "$work/resigned2/manifest.json" "$work/resigned2/manifest.json.sigset" "$work/www/"
 check "after the re-sign, same client: accepted, not a replay" "$(run)" 10
 
-# A build with no key (what a release build is without RIVER_UPDATE_PUBKEY_HEX) says so.
+# A build with no keys (what a release build is without RIVER_UPDATE_KEYSET_HEX) says so.
 # Empty variables (an undefined workflow variable expands to "") count as unset.
-RIVER_UPDATE_PUBKEY_HEX= RIVER_UPDATE_MIN_VERSION= RIVER_UPDATE_MIN_SEQUENCE= \
+RIVER_UPDATE_KEYSET_HEX= RIVER_UPDATE_RECOVERY_KEYSET_HEX= RIVER_UPDATE_MIN_VERSION= RIVER_UPDATE_MIN_SEQUENCE= \
     cargo build --locked -p river-desktop > /dev/null 2>&1
-set +e; ./target/debug/river --update-status > "$work/out.log" 2>&1; code=$?; set -e
-check "a build without an update key reports the placeholder" "$code" 12
-# A key that is set and malformed is a build error, not a silent placeholder.
-set +e; RIVER_UPDATE_PUBKEY_HEX=nothex cargo build --locked -p river-desktop > "$work/out.log" 2>&1; code=$?; set -e
-check "a malformed RIVER_UPDATE_PUBKEY_HEX fails the build" "$([[ $code -ne 0 ]] && grep -q "not 64 hex digits" "$work/out.log" && echo failed)" failed
+set +e; "$target/debug/river" --update-status > "$work/out.log" 2>&1; code=$?; set -e
+check "a build without update keys says so" "$code" 12
+# A key set that is malformed, or the variable older workflows set, is a build error.
+refused_build() { # what, the reason it must give, VAR=value
+    set +e; env "$3" cargo build --locked -p river-desktop > "$work/out.log" 2>&1; code=$?; set -e
+    check "$1 fails the build" "$([[ $code -ne 0 ]] && grep -q "$2" "$work/out.log" && echo failed)" failed
+}
+refused_build "a malformed key set" "is not hex" RIVER_UPDATE_KEYSET_HEX=nothex
+refused_build "half a key set" "has no" "RIVER_UPDATE_RECOVERY_KEYSET_HEX=$(head -c $((2 * (6 + 32))) "$work/keys/keyset")"
+refused_build "RIVER_UPDATE_PUBKEY_HEX" "no longer read" "RIVER_UPDATE_PUBKEY_HEX=$(cat "$work/keys/pub")"
 cargo build --locked -p river-desktop > /dev/null 2>&1
 
 [[ $fails -eq 0 ]] && echo "update CI: PASS" || { echo "update CI: $fails FAILED"; exit 1; }

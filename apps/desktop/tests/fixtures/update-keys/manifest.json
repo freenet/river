@@ -1,0 +1,1 @@
+{"format":1,"channel":"fixture","version":"0.0.0","sequence":1,"released_at":1,"expires_at":86401,"min_supported":"0.0.0","notes":"Test fixture. Not a release.","artifacts":{"linux-x86_64":{"url":"https://example.invalid/River-0.0.0-linux-x86_64.tar.gz","sha256":"5c55d47a440d08cae146bc6058faa9e0693b0b87dd24986f6b8b7faea14e752e","size":18}}}

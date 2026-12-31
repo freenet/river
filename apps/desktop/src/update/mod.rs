@@ -3,15 +3,16 @@
 //!
 //! # Trust
 //!
-//! The only thing trusted is the update-signing public key: [`pubkey`], compiled in, until the
-//! update-key record (below) names another. The server (any host, any redirect, a hijacked DNS
-//! name) can only offer bytes that either verify against that key or are refused. In order,
-//! before the installed binary is touched:
+//! The only things trusted are two sets of public keys compiled in ([`CompiledKeys`]): the
+//! release keys, until a record (below) names others, and the offline recovery keys. One whole
+//! set must have signed, with both Ed25519 and ML-DSA-87, so forging an update takes breaking
+//! both; [`keys`] says why there are two of each. The server (any host, any redirect, a hijacked
+//! DNS name) can only offer bytes that either verify against those keys or are refused. In
+//! order, before the installed binary is touched:
 //!
-//! 0. The key must not be the placeholder: every entry point refuses it ([`manifest::verify_and_parse`]
-//!    and [`Updater::check`]), so an unconfigured build cannot update whatever the server says.
-//!    A key named by the record is never the placeholder either (see [`keyrecord::usable_key`]).
-//! 1. The manifest's ed25519 signature ([`manifest::verify_and_parse`]), then its rules: channel,
+//! 0. The build must have keys: every entry point refuses one that has none
+//!    ([`Updater::has_keys`]), so an unconfigured build cannot update whatever the server says.
+//! 1. The manifest's signatures ([`manifest::verify_and_parse`]), then its rules: channel,
 //!    expiry, sequence replay, version rollback ([`manifest::evaluate`]).
 //! 2. The artifact's exact size and SHA-256, both from the signed manifest, while it downloads
 //!    into River's own data directory ([`Updater::download`]).
@@ -23,9 +24,27 @@
 //!    before it first runs. Then the binary must run and report the manifest's version
 //!    ([`platform::Installer::prepare`]).
 //!
-//! # The update-key record (key rotation and revocation, freenet/river#927)
+//! # The two records (key rotation and revocation, freenet/river#927 and #1161)
 //!
-//! If the signing key leaks, an attacker who can also serve files from the update address could
+//! | | Pointer record ([`keyrecord`]) | Update-keys record ([`keys::KeysRecord`]) |
+//! |---|---|---|
+//! | Read from | the Freenet node | `manifest.json.keys`, beside the manifest |
+//! | Signed by | the authority key: Ed25519 alone | the recovery keys: Ed25519 and ML-DSA-87 |
+//! | Can | replace the Ed25519 release key, or withdraw the release keys | replace the whole release key set, or withdraw it |
+//!
+//! Both carry a version on one shared line, and so does the build (`keys_version`): a record
+//! older than the build's keys counts for nothing, and the newer record decides the Ed25519 key
+//! ([`Updater::release_keys`]). Neither touches the recovery keys, so a manifest they sign is
+//! accepted even after a withdrawal, a forged one included. Replacing the Ed25519 key alone
+//! already shuts out a thief who holds both release keys, because he then has only half a set,
+//! and that record does not depend on freenet.org. What it cannot do is replace a broken or
+//! leaked ML-DSA key against someone who can also forge Ed25519; that takes the second record.
+//! Whoever controls the update address can hide the second record from an install that has not
+//! seen it yet, but one that has keeps it. (Pointer records with room for these signatures are
+//! freenet/freenet-migrate#56; the second record can then be read from the node too.)
+//!
+//! The rest of this section is about the pointer record; "key" in it means the Ed25519 release
+//! key. If the signing key leaks, an attacker who can also serve files from the update address could
 //! offer a build the key signed. So a build that can reach the Freenet node it already requires
 //! reads a small record before each check, and trusts the key that record names.
 //!
@@ -46,7 +65,7 @@
 //! | What the node gave | Effect |
 //! |---|---|
 //! | Verified record above the kept/pinned one, naming a usable key | That key is trusted from now on; the record is kept. |
-//! | Verified tombstone above the kept/pinned one | No key is trusted: every check, download and apply is refused ([`keyrecord::WITHDRAWN`]). Only a record with a higher version, signed by the authority key, lifts it. |
+//! | Verified tombstone above the kept/pinned one | No key is trusted: every check, download and apply is refused ([`keys::WITHDRAWN`]) unless the recovery keys signed the manifest. Only a record with a higher version, signed by the authority key, lifts it. |
 //! | Older record, or the kept one again | Ignored: the kept record stands. A node holding no copy yet can serve an older record, so this is routine. |
 //! | Competing record at the kept version | The lower key wins, as on the network; the higher is ignored. |
 //! | Record signed by another key, for another app id, malformed, or naming a weak, non-canonical or all-zero key | Ignored. All zero is the tombstone encoding, so it withdraws; it is never adopted as a key. |
@@ -73,11 +92,13 @@
 //!
 //! It is independent of freenet.org: whoever controls the update address cannot change or
 //! silence it. To publish a rotation or a withdrawal, see `update-authority.toml`. The state
-//! file's schema is 2 so that a build from before the record, which would drop `key_record` when
-//! it rewrote the file, instead treats the file as written by a newer build and leaves it alone.
+//! file's schema is 2, or 3 once it holds an update-keys record, so that a build from before
+//! either record, which would drop it when it rewrote the file, instead treats the file as
+//! written by a newer build and leaves it alone. Such an older build can then not update itself
+//! either (it cannot note a download): the way on is to install a current build by hand.
 //!
-//! The private key never touches the app or this repository. `examples/update_tool.rs`
-//! generates a pair and signs manifests; the key is Ian's.
+//! The private keys never touch the app or this repository. `examples/update_tool.rs`
+//! generates them and signs manifests and records; they are Ian's.
 //!
 //! # Swap and rollback
 //!
@@ -110,8 +131,13 @@
 
 #[cfg(windows)]
 pub(crate) mod authenticode;
+#[cfg(test)]
+mod committed_keys;
 pub mod host;
 pub mod keyrecord;
+pub mod keys;
+#[cfg(test)]
+mod legacy_sig;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -139,14 +165,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::release::{Version, parse_version};
+use freenet_crypto::VerifyingKeySet;
+use keys::{KeysRecord, TrustedKeys};
 use manifest::{Offer, Refusal, Trust, Verdict};
-pub use manifest::{PLACEHOLDER_PUBKEY, is_placeholder};
 pub use platform::{Installer, Support};
 use state::{Probation, Staged};
 
 use river_app::KeyRecord;
 
-/// Where the manifest lives (the signature is at the same address plus `.sig`). The freenet/web
+/// Where the manifest lives. Its signature set is at the same address plus `.sigset`, and the
+/// update-keys record, when there is one, at the same address plus `.keys`. The freenet/web
 /// repository serves `hugo-site/static/river/update/stable/` there through GitHub Pages: HTTPS,
 /// no redirect, cached for about ten minutes, and a deploy publishes the manifest and its
 /// signature together. Overridden by `RIVER_UPDATE_MANIFEST_URL` in debug and `test-hooks`
@@ -154,53 +182,48 @@ use river_app::KeyRecord;
 pub const MANIFEST_URL: &str = "https://freenet.org/river/update/stable/manifest.json";
 pub const CHANNEL: &str = "stable";
 
-const fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+/// The two key sets compiled in, as `build.rs` decoded them from `RIVER_UPDATE_KEYSET_HEX` and
+/// `RIVER_UPDATE_RECOVERY_KEYSET_HEX` (it fails the build if either is malformed). Empty when
+/// unset: that build trusts nobody and cannot update itself. The release workflow looks for
+/// these exact bytes in a binary it cannot run.
+static RELEASE_KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/update-keyset.bin"));
+static RECOVERY_KEYS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/update-recovery-keyset.bin"));
+
+/// The key sets a build carries (see [`keys`]).
+#[derive(Clone, Debug, Default)]
+pub struct CompiledKeys {
+    /// `keys_version` in `update-authority.toml`: a record counts only above this.
+    pub version: u32,
+    pub release: Option<VerifyingKeySet>,
+    pub recovery: Option<VerifyingKeySet>,
 }
 
-const fn decode_pubkey_hex(hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    let mut i = 0;
-    while i < 32 {
-        let Some(hi) = decode_hex_nibble(bytes[i * 2]) else {
-            return None;
+impl CompiledKeys {
+    /// The ones in this build. Each is read on its own, so a fault in one leaves the other.
+    pub fn shipped() -> CompiledKeys {
+        let read = |name: &str, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return None;
+            }
+            keys::parse_key_set(bytes)
+                .inspect_err(|e| river_app::diag!("River: the {name} update keys: {e}"))
+                .ok()
         };
-        let Some(lo) = decode_hex_nibble(bytes[i * 2 + 1]) else {
-            return None;
-        };
-        out[i] = (hi << 4) | lo;
-        i += 1;
+        CompiledKeys {
+            version: keys::shipped_keys_version(),
+            release: read("release", RELEASE_KEYS),
+            recovery: read("recovery", RECOVERY_KEYS),
+        }
     }
-    Some(out)
+
+    /// Neither set: an unconfigured build, which cannot update itself.
+    pub fn is_empty(&self) -> bool {
+        self.release.is_none() && self.recovery.is_none()
+    }
 }
 
-/// Decoded at compile time into a contiguous 32-byte `.rodata` static so cross-compiled builds
-/// (such as macOS x86_64 on an arm64 runner) can verify the exact 32 key bytes in the binary
-/// without colliding with the ASCII hex copy in `update-authority.toml`.
-#[used]
-static COMPILED_PUBKEY: [u8; 32] = match option_env!("RIVER_UPDATE_PUBKEY_HEX") {
-    Some(hex) => match decode_pubkey_hex(hex) {
-        Some(key) => key,
-        None => PLACEHOLDER_PUBKEY,
-    },
-    None => PLACEHOLDER_PUBKEY,
-};
-
-/// The key this build trusts: `RIVER_UPDATE_PUBKEY_HEX` at build time (64 hex digits, checked
-/// by `build.rs`, which fails the build if it is set and malformed), else the placeholder,
-/// which nothing verifies against.
-pub fn pubkey() -> [u8; 32] {
-    COMPILED_PUBKEY
-}
+const NO_KEYS: &str = "this build of River has no update key, so it cannot update itself";
 
 /// The floors this build starts with: the oldest version and sequence it will accept from a
 /// manifest, from `RIVER_UPDATE_MIN_VERSION` and `RIVER_UPDATE_MIN_SEQUENCE` at build time
@@ -232,7 +255,7 @@ const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub struct Config {
     pub manifest_url: String,
-    pub pubkey: [u8; 32],
+    pub keys: CompiledKeys,
     pub data_dir: PathBuf,
     pub running: Version,
     pub channel: String,
@@ -245,7 +268,8 @@ pub struct Config {
     /// How long to wait before fetching the manifest again when its signature does not verify
     /// (a CDN can serve a new manifest beside an old signature for a moment).
     pub retry_delay: Duration,
-    /// Who may name a replacement update key, and where; `None` keeps `pubkey` for good.
+    /// Who signs the pointer record that replaces the Ed25519 key, and where it is; `None`
+    /// reads no such record.
     pub key_authority: Option<keyrecord::Authority>,
 }
 
@@ -270,7 +294,7 @@ pub enum CheckResult {
 /// A manifest that verified, kept for the download that follows the check.
 struct Checked {
     manifest: Vec<u8>,
-    signature: Vec<u8>,
+    sigset: Vec<u8>,
     sequence: u64,
     offer: Offer,
 }
@@ -296,6 +320,9 @@ pub struct Updater {
     /// Test hook: runs between the manifest fetch and the state update of a check.
     #[cfg(test)]
     after_fetch: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs before a served update-keys record is kept.
+    #[cfg(test)]
+    before_keep: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 fn remember(slot: &Mutex<Option<String>>, installer: &dyn Installer) {
@@ -323,6 +350,8 @@ impl Updater {
             install_sha: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_fetch: Mutex::new(None),
+            #[cfg(test)]
+            before_keep: Mutex::new(None),
         }
     }
 
@@ -364,21 +393,93 @@ impl Updater {
             .ok_or_else(|| "River has no update for this platform".to_string())
     }
 
-    /// The key manifests must verify against under `st`: the one the highest-version update-key
-    /// record this install has accepted names, else the compiled-in one. Every verification
-    /// (check, download, and the second look at apply time) asks here, so a build staged under
-    /// a key revoked since is refused. Errs when the record withdrew the key, and when there
-    /// is no record and the compiled-in key is the placeholder.
-    fn key(&self, st: &state::State) -> Result<[u8; 32], String> {
-        match keyrecord::effective(self.cfg.key_authority.as_ref(), st.key_record.as_deref()) {
-            keyrecord::Effective::Withdrawn => Err(keyrecord::WITHDRAWN.into()),
-            keyrecord::Effective::Damaged => Err(keyrecord::DAMAGED.into()),
-            keyrecord::Effective::Key(key) => Ok(key),
-            keyrecord::Effective::Compiled if is_placeholder(&self.cfg.pubkey) => {
-                Err("this build of River has no update key, so it cannot update itself".into())
-            }
-            keyrecord::Effective::Compiled => Ok(self.cfg.pubkey),
+    /// Whether this build can verify an update at all.
+    pub fn has_keys(&self) -> bool {
+        !self.cfg.keys.is_empty()
+    }
+
+    /// The key sets manifests are judged by under `st`. Every verification (check, download,
+    /// and the second look at apply time) asks here, so a build staged under a key revoked
+    /// since is refused. The recovery set is always the compiled-in one; see
+    /// [`release_keys`](Self::release_keys) for the other. Errs when this build has neither.
+    fn keys(&self, st: &state::State) -> Result<TrustedKeys, String> {
+        if !self.has_keys() {
+            return Err(NO_KEYS.into());
         }
+        Ok(TrustedKeys {
+            release: self.release_keys(st),
+            recovery: self.cfg.keys.recovery.clone(),
+        })
+    }
+
+    /// The release key set under `st`, or why none is trusted: the one the update-keys record
+    /// names, else the compiled-in one; then the pointer record, if it is at least as new,
+    /// replaces the Ed25519 key in it or withdraws it. The pointer record is signed with
+    /// Ed25519 alone, so it never supplies a whole set, and cannot undo a withdrawal by the
+    /// update-keys record.
+    fn release_keys(&self, st: &state::State) -> Result<VerifyingKeySet, String> {
+        let (version, set) = match self.kept_keys_record(st) {
+            Some(r) => (r.version, r.keys.ok_or(keys::WITHDRAWN)),
+            None => (
+                self.cfg.keys.version,
+                self.cfg.keys.release.clone().ok_or(NO_KEYS),
+            ),
+        };
+        let authority = self.cfg.key_authority.as_ref();
+        let kept = st.key_record.as_deref();
+        match keyrecord::effective(authority, kept) {
+            keyrecord::Effective::Damaged => return Err(keyrecord::DAMAGED.into()),
+            _ if keyrecord::version(authority, kept).is_none_or(|v| v < version) => {}
+            keyrecord::Effective::Compiled => {}
+            keyrecord::Effective::Withdrawn => return Err(keys::WITHDRAWN.into()),
+            keyrecord::Effective::Key(key) => return keys::with_ed25519(&set?, &key),
+        }
+        Ok(set?)
+    }
+
+    /// The update-keys record in force: the kept one, judged again, if it is newer than the
+    /// keys compiled into this build. One that no longer verifies counts as none, as deleting
+    /// the file would: each check reads the published record again.
+    fn kept_keys_record(&self, st: &state::State) -> Option<KeysRecord> {
+        let bytes = hex::decode(st.keys_record.as_deref()?).ok()?;
+        self.open_keys_record(&bytes)
+    }
+
+    /// The update-keys record in `bytes`, if the recovery keys signed it and it is newer than
+    /// this build.
+    fn open_keys_record(&self, bytes: &[u8]) -> Option<KeysRecord> {
+        KeysRecord::open(bytes, self.cfg.keys.recovery.as_ref()?)
+            .ok()
+            .filter(|r| r.version > self.cfg.keys.version)
+    }
+
+    /// Read the update-keys record published beside the manifest and keep it if it is newer
+    /// than the one kept. There is normally none, and no failure to read it stops a check.
+    fn take_keys_record(&self) -> Result<(), String> {
+        let url = format!("{}.keys", self.cfg.manifest_url);
+        let Ok(bytes) = self.net.get_small(&url, keys::MAX_RECORD_BYTES) else {
+            return Ok(());
+        };
+        let Some(served) = self.open_keys_record(&bytes) else {
+            return Ok(());
+        };
+        let newer = |st: &state::State| {
+            self.kept_keys_record(st)
+                .is_none_or(|kept| served.version > kept.version)
+        };
+        if !newer(&state::try_load(&self.cfg.data_dir)?) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.before_keep.lock().unwrap().as_ref() {
+            hook();
+        }
+        // Judged again under the state lock, as in `take_key_record`.
+        state::modify(&self.cfg.data_dir, |st| {
+            if newer(st) {
+                st.keys_record = Some(hex::encode(&bytes));
+            }
+        })
     }
 
     /// Where the update-key record is, for the node fetch that comes before each check.
@@ -471,39 +572,50 @@ impl Updater {
 
     fn fetch_verified(
         &self,
-        key: &[u8; 32],
+        keys: &TrustedKeys,
     ) -> Result<(Vec<u8>, Vec<u8>, manifest::Manifest), String> {
         let url = &self.cfg.manifest_url;
         let fetch = || -> Result<(Vec<u8>, Vec<u8>), String> {
             let manifest = self.net.get_small(url, manifest::MAX_MANIFEST_BYTES)?;
-            let signature = self
+            let sigset = self
                 .net
-                .get_small(&format!("{url}.sig"), manifest::SIGNATURE_BYTES as u64)?;
-            Ok((manifest, signature))
+                .get_small(&format!("{url}.sigset"), keys::MAX_SIGSET_BYTES)
+                .map_err(|e| format!("couldn't read the update manifest's signatures: {e}"))?;
+            Ok((manifest, sigset))
         };
-        let (mut manifest, mut signature) = fetch()?;
-        let mut verified = manifest::verify_and_parse(&manifest, &signature, key);
-        if verified == Err(Refusal::BadSignature) {
-            // A CDN can serve the new manifest next to the old signature for a short while:
-            // fetch both once more before calling it bad.
+        let (mut manifest, mut sigset) = fetch()?;
+        let mut verified = manifest::verify_and_parse(&manifest, &sigset, keys);
+        if matches!(
+            verified,
+            Err(Refusal::BadSignature | Refusal::NoReleaseKeys(_))
+        ) {
+            // A CDN can serve the new manifest next to the old signatures for a short while:
+            // fetch both once more before calling them bad.
             std::thread::sleep(self.cfg.retry_delay);
-            (manifest, signature) = fetch()?;
-            verified = manifest::verify_and_parse(&manifest, &signature, key);
+            (manifest, sigset) = fetch()?;
+            verified = manifest::verify_and_parse(&manifest, &sigset, keys);
         }
         let parsed = verified.map_err(|r| r.to_string())?;
-        Ok((manifest, signature, parsed))
+        Ok((manifest, sigset, parsed))
     }
 
     /// Fetch and verify the manifest and say whether it offers something newer. `record` is
     /// what the node said about the update-key record just now.
     pub fn check(&self, record: &KeyRecord) -> Result<CheckResult, String> {
         state::try_load(&self.cfg.data_dir)?;
+        if !self.has_keys() {
+            return Err(NO_KEYS.into());
+        }
         self.take_key_record(record)?;
-        let key = self.key(&state::try_load(&self.cfg.data_dir)?);
-        let key = key.inspect_err(|_| *self.checked.lock().unwrap() = None)?;
+        self.take_keys_record()?;
+        let keys = self.keys(&state::try_load(&self.cfg.data_dir)?)?;
+        if keys.release.is_err() {
+            // An offer the release keys signed earlier no longer stands.
+            *self.checked.lock().unwrap() = None;
+        }
         self.sweep();
         self.remember_install();
-        let (manifest, signature, parsed) = self.fetch_verified(&key)?;
+        let (manifest, sigset, parsed) = self.fetch_verified(&keys)?;
         let platform = self.platform()?;
         let now = self.now();
         #[cfg(test)]
@@ -514,7 +626,7 @@ impl Updater {
             // Under the state lock the key in force may no longer be the one the manifest was
             // fetched under (another River kept a rotation or a withdrawal during a slow
             // fetch): verify it again before any floor moves.
-            manifest::verify_and_parse(&manifest, &signature, &self.key(st)?).map_err(|r| {
+            manifest::verify_and_parse(&manifest, &sigset, &self.keys(st)?).map_err(|r| {
                 format!("{r}; River's update key may have changed during the check, so try again")
             })?;
             let trust = self.trust(st);
@@ -542,7 +654,7 @@ impl Updater {
             Verdict::Available(offer) => {
                 *self.checked.lock().unwrap() = Some(Checked {
                     manifest,
-                    signature,
+                    sigset,
                     sequence: parsed.sequence,
                     offer: offer.clone(),
                 });
@@ -571,15 +683,14 @@ impl Updater {
         let Some(staged) = &st.staged else {
             return false;
         };
-        let (Ok(manifest), Ok(signature)) =
-            (fs::read(&staged.manifest), fs::read(&staged.signature))
+        let (Ok(manifest), Ok(sigset)) = (fs::read(&staged.manifest), fs::read(&staged.signature))
         else {
             return false;
         };
-        let Ok(key) = self.key(st) else {
+        let Ok(keys) = self.keys(st) else {
             return false;
         };
-        let Ok(parsed) = manifest::verify_and_parse(&manifest, &signature, &key) else {
+        let Ok(parsed) = manifest::verify_and_parse(&manifest, &sigset, &keys) else {
             return false;
         };
         let Ok(platform) = self.platform() else {
@@ -600,8 +711,8 @@ impl Updater {
         let v = parse_version(&staged.version).ok()?;
         let parsed = {
             let manifest = fs::read(&staged.manifest).ok()?;
-            let signature = fs::read(&staged.signature).ok()?;
-            manifest::verify_and_parse(&manifest, &signature, &self.key(&st).ok()?).ok()?
+            let sigset = fs::read(&staged.signature).ok()?;
+            manifest::verify_and_parse(&manifest, &sigset, &self.keys(&st).ok()?).ok()?
         };
         let verdict = manifest::evaluate(
             &parsed,
@@ -625,21 +736,21 @@ impl Updater {
         // files out from under that swap.
         let _lock = Lock::take(&self.dir().join("apply.lock"))?;
         let st = state::try_load(&self.cfg.data_dir)?;
-        let key = self.key(&st)?;
+        let keys = self.keys(&st)?;
         self.sweep();
-        let (offer, manifest_bytes, signature, sequence) = {
+        let (offer, manifest_bytes, sigset, sequence) = {
             let mut checked = self.checked.lock().unwrap();
             let c = checked.as_ref().ok_or("check for updates first")?;
             // The offer was verified by a check that may have run under another key: judge it
             // under the key trusted now, so one checked before a rotation stages nothing.
-            if let Err(refusal) = manifest::verify_and_parse(&c.manifest, &c.signature, &key) {
+            if let Err(refusal) = manifest::verify_and_parse(&c.manifest, &c.sigset, &keys) {
                 *checked = None;
                 return Err(refusal.to_string());
             }
             (
                 c.offer.clone(),
                 c.manifest.clone(),
-                c.signature.clone(),
+                c.sigset.clone(),
                 c.sequence,
             )
         };
@@ -685,10 +796,10 @@ impl Updater {
             return Err(e);
         }
         let manifest_path = staged_dir.join("manifest.json");
-        let signature_path = staged_dir.join("manifest.json.sig");
+        let signature_path = staged_dir.join("manifest.json.sigset");
         fs::write(&manifest_path, &manifest_bytes)
             .map_err(|e| io("couldn't save the update", e))?;
-        fs::write(&signature_path, &signature).map_err(|e| io("couldn't save the update", e))?;
+        fs::write(&signature_path, &sigset).map_err(|e| io("couldn't save the update", e))?;
         state::modify(&self.cfg.data_dir, |st| {
             st.staged = Some(Staged {
                 version: offer.version.to_string(),
@@ -759,9 +870,9 @@ impl Updater {
         let staged = st.staged.clone().ok_or("there is no downloaded update")?;
         let read = |p: &Path| fs::read(p).map_err(|e| io("couldn't read the downloaded update", e));
         let manifest_bytes = read(&staged.manifest)?;
-        let signature = read(&staged.signature)?;
+        let sigset = read(&staged.signature)?;
         // Judged under the key trusted NOW, not the one that signed it when it was downloaded.
-        let parsed = manifest::verify_and_parse(&manifest_bytes, &signature, &self.key(st)?)
+        let parsed = manifest::verify_and_parse(&manifest_bytes, &sigset, &self.keys(st)?)
             .map_err(|r| r.to_string())?;
         let verdict = manifest::evaluate(
             &parsed,

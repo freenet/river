@@ -26,7 +26,7 @@ pub struct Staged {
     pub version: String,
     /// The artifact file (an archive holding the new binary).
     pub artifact: PathBuf,
-    /// The signed manifest and signature it came from, re-verified before applying.
+    /// The signed manifest and signature set it came from, re-verified before applying.
     pub manifest: PathBuf,
     pub signature: PathBuf,
 }
@@ -48,7 +48,10 @@ pub struct Probation {
 /// The layout of the file this build writes. A file from a newer build (after a downgrade or a
 /// rollback) is read for what this build understands and never written back, so it is not
 /// damaged by being read and the newer build finds it as it left it.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
+/// What is written while no update-keys record is kept: that record is all schema 3 adds, so
+/// until there is one, a build from before it (after a rollback) can still use the file.
+const SCHEMA_WITHOUT_KEYS_RECORD: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +68,10 @@ pub struct State {
     /// The update-key record this install last accepted, as hex of its 100 raw bytes (see
     /// [`super::keyrecord`]). Judged again on every load, never trusted for having been saved.
     pub key_record: Option<String>,
+    /// The update-keys record this install last accepted, as hex (see [`super::keys`]). Also
+    /// judged again on every load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys_record: Option<String>,
 }
 
 impl State {
@@ -250,7 +257,11 @@ fn modify_waiting<T>(
     let mut state = try_load(data_dir)?;
     let out = change(&mut state);
     if !state.is_newer() {
-        state.schema = SCHEMA;
+        state.schema = if state.keys_record.is_some() {
+            SCHEMA
+        } else {
+            SCHEMA_WITHOUT_KEYS_RECORD
+        };
         save(data_dir, &state)?;
     }
     Ok(out)

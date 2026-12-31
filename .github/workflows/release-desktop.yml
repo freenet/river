@@ -23,7 +23,7 @@ run-name: >-
 #      Windows PC, then publishes the draft with "Set as the latest release"
 #      UNTICKED (or make_latest=false through the API or `gh release edit
 #      --draft=false --latest=false`). The workflow cannot enforce that.
-#   5. Sign and merge the update manifest (manifest.json + manifest.json.sig) in
+#   5. Sign and merge the update manifest (manifest.json, .sigset and .sig) in
 #      freenet/web so installed copies see the update, and bump $ver on the
 #      freenet.org download chooser (.claude/rules/desktop-release.md steps 5-6).
 #   6. Wait until `apps/scripts/check-update-manifest.sh --wait <version>` exits 0
@@ -76,6 +76,8 @@ on:
       - 'apps/desktop/packaging/**'
       - 'apps/desktop/build.rs'
       - 'apps/desktop/update-pubkey.hex'
+      - 'apps/desktop/update-keyset.hex'
+      - 'apps/desktop/update-recovery-keyset.hex'
       - 'apps/desktop/Cargo.toml'
       # The release profile lives here.
       - 'apps/Cargo.toml'
@@ -164,35 +166,15 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       # Unit tests run in parallel in `test-release` (tags/dry-runs) and in `apps.yml` (PRs),
       # keeping this signed-artifact build job cold, cache-isolated, and release-only.
-      # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
-      # public key, changed only by a reviewed PR). Read and validate it here, then export it
-      # for the Build step; nothing from outside the repository is interpolated into a script.
-      - name: Read the update key
-        run: |
-          key=$(cat desktop/update-pubkey.hex)
-          if ! echo "$key" | grep -Eq '^[0-9a-f]{64}$' || [ "$key" = "$(printf '%064d' 0)" ]; then
-            echo "::error::apps/desktop/update-pubkey.hex must hold exactly 64 lowercase hex digits and not be all zeros."
-            exit 1
-          fi
-          echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
+      # The update key sets this build trusts are committed in apps/desktop (public keys, changed
+      # only by a reviewed PR); nothing from outside the repository is interpolated.
+      - name: Read the update keys
+        run: bash desktop/packaging/update-keys.sh export
       - name: Build
         run: cargo build --release --locked -p river-desktop
-      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
-      # step, so verify the compiled binary carries that exact key on every run.
-      - name: Check the build has an update key
-        run: |
-          if ! status=$(target/release/river --update-status); then
-            echo "$status"
-            echo "::error::This build has the placeholder update key, so it could never update itself: the committed key file is missing or the env was not passed to the Build step."
-            exit 1
-          fi
-          echo "$status"
-          built=$(echo "$status" | sed -n 's/^update key bytes: //p')
-          expected=$(cat desktop/update-pubkey.hex)
-          if [ "$built" != "$expected" ]; then
-            echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
-            exit 1
-          fi
+      # Runs on PRs, dry runs and tags alike, so the check itself is exercised before a release.
+      - name: Check the build has the update keys
+        run: bash desktop/packaging/update-keys.sh check target/release/river
       # The release build offers Anyone can join (create dialog and room details), as the
       # published web UI does (the web check is the repository root's
       # scripts/check-release-bundle-open-admission.sh). Linux, macOS arm64 and Windows each check
@@ -263,35 +245,15 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-darwin
-      # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
-      # public key, changed only by a reviewed PR). Read and validate it here, then export it
-      # for the Build step; nothing from outside the repository is interpolated into a script.
-      - name: Read the update key
-        run: |
-          key=$(cat desktop/update-pubkey.hex)
-          if ! echo "$key" | grep -Eq '^[0-9a-f]{64}$' || [ "$key" = "$(printf '%064d' 0)" ]; then
-            echo "::error::apps/desktop/update-pubkey.hex must hold exactly 64 lowercase hex digits and not be all zeros."
-            exit 1
-          fi
-          echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
+      # The update key sets this build trusts are committed in apps/desktop (public keys, changed
+      # only by a reviewed PR); nothing from outside the repository is interpolated.
+      - name: Read the update keys
+        run: bash desktop/packaging/update-keys.sh export
       - name: Build arm64
         run: cargo build --release --locked -p river-desktop --target aarch64-apple-darwin
-      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
-      # step, so verify the compiled binary carries that exact key on every run.
-      - name: Check the build has an update key
-        run: |
-          if ! status=$(target/aarch64-apple-darwin/release/river --update-status); then
-            echo "$status"
-            echo "::error::This build has the placeholder update key, so it could never update itself: the committed key file is missing or the env was not passed to the Build step."
-            exit 1
-          fi
-          echo "$status"
-          built=$(echo "$status" | sed -n 's/^update key bytes: //p')
-          expected=$(cat desktop/update-pubkey.hex)
-          if [ "$built" != "$expected" ]; then
-            echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
-            exit 1
-          fi
+      # Runs on PRs, dry runs and tags alike, so the check itself is exercised before a release.
+      - name: Check the build has the update keys
+        run: bash desktop/packaging/update-keys.sh check target/aarch64-apple-darwin/release/river
       - name: Check the build has Anyone can join
         run: scripts/check-open-admission.sh target/aarch64-apple-darwin/release/river
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -316,33 +278,16 @@ jobs:
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup target add x86_64-apple-darwin
-      # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
-      # public key, changed only by a reviewed PR). Read and validate it here, then export it
-      # for the Build step; nothing from outside the repository is interpolated into a script.
-      - name: Read the update key
-        run: |
-          key=$(cat desktop/update-pubkey.hex)
-          if ! echo "$key" | grep -Eq '^[0-9a-f]{64}$' || [ "$key" = "$(printf '%064d' 0)" ]; then
-            echo "::error::apps/desktop/update-pubkey.hex must hold exactly 64 lowercase hex digits and not be all zeros."
-            exit 1
-          fi
-          echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
+      # The update key sets this build trusts are committed in apps/desktop (public keys, changed
+      # only by a reviewed PR); nothing from outside the repository is interpolated.
+      - name: Read the update keys
+        run: bash desktop/packaging/update-keys.sh export
       - name: Build x86_64
         run: cargo build --release --locked -p river-desktop --target x86_64-apple-darwin
-      # The arm64 runner cannot execute x86_64 binaries, so verify the exact 32 committed key
-      # bytes (decoded at compile time into `COMPILED_PUBKEY`) are embedded in the cross-compiled
-      # slice. Runs on PRs, dry runs, and tags so the check itself is exercised before release.
-      - name: Check the build has an update key
-        run: |
-          expected=$(cat desktop/update-pubkey.hex)
-          python3 - "$expected" target/x86_64-apple-darwin/release/river <<'PY'
-          import sys
-          want = bytes.fromhex(sys.argv[1].strip())
-          data = open(sys.argv[2], "rb").read()
-          if want not in data:
-              sys.exit("x86_64 binary does not contain the committed update-pubkey.hex bytes")
-          print("verified 32-byte update key in x86_64 binary")
-          PY
+      # The arm64 runner cannot execute x86_64 binaries, so look for the committed key sets' bytes
+      # (`RELEASE_KEYS` and `RECOVERY_KEYS` in src/update/mod.rs) in the cross-compiled slice.
+      - name: Check the build has the update keys
+        run: bash desktop/packaging/update-keys.sh contains target/x86_64-apple-darwin/release/river
       # No "Check the build has Anyone can join" here. This slice is built from the same commit
       # and features as arm64 (no cfg split for those controls), which is checked. On x86_64 LLVM
       # lowers the short key literals into immediate stores, so a byte grep cannot see them, and
@@ -426,35 +371,15 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       # Unit tests run in parallel in `test-release` (tags/dry-runs) and in `apps.yml` (PRs),
       # keeping this signed-artifact build job cold, cache-isolated, and release-only.
-      # The update key this build trusts is committed in apps/desktop/update-pubkey.hex (a
-      # public key, changed only by a reviewed PR). Read and validate it here, then export it
-      # for the Build step; nothing from outside the repository is interpolated into a script.
-      - name: Read the update key
-        run: |
-          key=$(cat desktop/update-pubkey.hex)
-          if ! echo "$key" | grep -Eq '^[0-9a-f]{64}$' || [ "$key" = "$(printf '%064d' 0)" ]; then
-            echo "::error::apps/desktop/update-pubkey.hex must hold exactly 64 lowercase hex digits and not be all zeros."
-            exit 1
-          fi
-          echo "RIVER_UPDATE_PUBKEY_HEX=$key" >> "$GITHUB_ENV"
+      # The update key sets this build trusts are committed in apps/desktop (public keys, changed
+      # only by a reviewed PR); nothing from outside the repository is interpolated.
+      - name: Read the update keys
+        run: bash desktop/packaging/update-keys.sh export
       - name: Build
         run: cargo build --release --locked -p river-desktop
-      # Every build (PR, dry run, and tag) reads `desktop/update-pubkey.hex` into the Build
-      # step, so verify the compiled binary carries that exact key on every run.
-      - name: Check the build has an update key
-        run: |
-          if ! status=$(target/release/river --update-status); then
-            echo "$status"
-            echo "::error::This build has the placeholder update key, so it could never update itself: the committed key file is missing or the env was not passed to the Build step."
-            exit 1
-          fi
-          echo "$status"
-          built=$(echo "$status" | sed -n 's/^update key bytes: //p')
-          expected=$(cat desktop/update-pubkey.hex)
-          if [ "$built" != "$expected" ]; then
-            echo "::error::The update key compiled into this build ($built) is not the committed apps/desktop/update-pubkey.hex ($expected)."
-            exit 1
-          fi
+      # Runs on PRs, dry runs and tags alike, so the check itself is exercised before a release.
+      - name: Check the build has the update keys
+        run: bash desktop/packaging/update-keys.sh check target/release/river
       - name: Check the build has Anyone can join
         run: bash scripts/check-open-admission.sh target/release/river.exe
       # Checks the version resource and the zip on pull requests too. A release

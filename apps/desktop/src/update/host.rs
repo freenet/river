@@ -13,11 +13,13 @@ use super::manifest::Offer;
 use super::platform::Installer;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use super::platform::Unsupported;
-use super::{CheckResult, Config, HANDSHAKE_ENV, HANDSHAKE_TIMEOUT, Support, Updater};
+use super::{
+    CheckResult, CompiledKeys, Config, HANDSHAKE_ENV, HANDSHAKE_TIMEOUT, Support, Updater,
+};
 use crate::release::{Version, parse_version};
 
-/// Overrides [`super::MANIFEST_URL`] (tests, staging). The signature is still checked against
-/// the compiled-in key, so this cannot point River at a build its key did not sign.
+/// Overrides [`super::MANIFEST_URL`] (tests, staging). The signatures are still checked
+/// against the compiled-in keys, so this cannot point River at a build they did not sign.
 #[cfg(any(debug_assertions, feature = "test-hooks"))]
 pub const MANIFEST_URL_ENV: &str = "RIVER_UPDATE_MANIFEST_URL";
 /// The same override as a flag: `--update-manifest-url=URL`.
@@ -26,7 +28,6 @@ pub const MANIFEST_URL_FLAG: &str = "--update-manifest-url=";
 
 pub struct DesktopUpdate {
     updater: Updater,
-    key: [u8; 32],
 }
 
 fn installer() -> Arc<dyn Installer> {
@@ -84,11 +85,10 @@ impl DesktopUpdate {
         let running = parse_version(env!("CARGO_PKG_VERSION")).ok()?;
         let over = manifest_override();
         let allow_override = over.is_some();
-        let key = super::pubkey();
         let cfg = Config {
             allow_loopback_http: over.is_some(),
             manifest_url: over.unwrap_or_else(|| super::MANIFEST_URL.to_string()),
-            pubkey: key,
+            keys: CompiledKeys::shipped(),
             data_dir,
             running,
             channel: super::CHANNEL.to_string(),
@@ -107,12 +107,12 @@ impl DesktopUpdate {
         let updater = Updater::new(cfg, installer());
         // So the swap guard knows what is installed however early an update is applied.
         updater.remember_install_in_background();
-        Some(Arc::new(DesktopUpdate { updater, key }))
+        Some(Arc::new(DesktopUpdate { updater }))
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn with_parts(updater: Updater, key: [u8; 32]) -> DesktopUpdate {
-        DesktopUpdate { updater, key }
+    pub(crate) fn with_parts(updater: Updater) -> DesktopUpdate {
+        DesktopUpdate { updater }
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -264,7 +264,7 @@ impl UpdateHost for DesktopUpdate {
     }
 
     fn support(&self) -> UpdateSupport {
-        if super::is_placeholder(&self.key) {
+        if !self.updater.has_keys() {
             return UpdateSupport::Unavailable(
                 "This build of River has no update key, so it cannot check for updates. \
                  Download new versions from freenet.org/river."
@@ -386,20 +386,25 @@ pub fn run_cli() -> i32 {
     }
 }
 
-/// `river --update-status`: print whether this build can verify updates. Exit 0 when it has a
-/// real update key, 12 when the key is still the placeholder. The release workflow runs this
-/// on the binary it built and fails the release on 12, so a build cannot ship that silently
-/// cannot update.
+/// `river --update-status`: print the key sets this build verifies updates with, as hex. Exit 0
+/// when it has both, 12 when either is missing or unusable. The release workflow runs this on the
+/// binary it built and compares the sets with the committed files, so a build cannot ship that
+/// silently cannot update.
 pub fn print_status() -> i32 {
-    let placeholder = super::is_placeholder(&super::pubkey());
+    let keys = CompiledKeys::shipped();
+    let complete = keys.release.is_some() && keys.recovery.is_some();
     println!(
-        "update key: {}",
-        if placeholder {
-            "PLACEHOLDER (this build cannot update itself)"
-        } else {
+        "update keys: {}",
+        if complete {
             "configured"
+        } else {
+            "MISSING (this build cannot update itself as a release must)"
         }
     );
-    println!("update key bytes: {}", hex::encode(super::pubkey()));
-    if placeholder { 12 } else { 0 }
+    let hex = |set: Option<freenet_crypto::VerifyingKeySet>| {
+        set.map_or_else(|| "none".to_string(), |s| hex::encode(s.to_bytes()))
+    };
+    println!("release key set: {}", hex(keys.release));
+    println!("recovery key set: {}", hex(keys.recovery));
+    if complete { 0 } else { 12 }
 }

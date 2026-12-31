@@ -13,11 +13,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
 
-use super::manifest::tests::{NOW, key, pubkey};
-use super::manifest::{Artifact, FORMAT, Manifest, Trust, signed_bytes};
+use super::manifest::tests::{NOW, keys, sign};
+use super::manifest::{Artifact, FORMAT, Manifest, Trust};
 use super::testserver::{Ports, Reply, TestServer};
 use super::unpack::testexe::Starts;
 use super::*;
@@ -101,7 +100,11 @@ impl Rig {
         Updater::new(
             Config {
                 manifest_url: manifest_url.to_string(),
-                pubkey: pubkey(1),
+                keys: CompiledKeys {
+                    version: 0,
+                    release: keys(1).release.ok(),
+                    recovery: None,
+                },
                 data_dir: self.data.path().to_path_buf(),
                 running: parse_version(running).unwrap(),
                 channel: "stable".into(),
@@ -150,9 +153,9 @@ impl Rig {
             artifacts,
         }
         .canonical_bytes();
-        let sig = key(1).sign(&signed_bytes(&manifest)).to_bytes().to_vec();
+        let sig = sign(1, &manifest);
         server.set("/manifest.json", Reply::Body(manifest));
-        server.set("/manifest.json.sig", Reply::Body(sig));
+        server.set("/manifest.json.sigset", Reply::Body(sig));
         server.set(&path, Reply::Body(artifact));
     }
 

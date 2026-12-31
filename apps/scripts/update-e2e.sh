@@ -4,19 +4,25 @@
 #
 #   update-e2e.sh <old river> <new river> <update_tool> <work dir>
 #
-# - <old river>: a River build of version A whose compiled-in update key is a TEST key
-#   (build with RIVER_UPDATE_PUBKEY_HEX set to the public key that `update_tool keygen` prints).
-# - <new river>: the same source built as a higher version B with the same test key.
+# - <old river>: a River build of version A that trusts TEST keys.
+# - <new river>: the same source built as a higher version B with the same test keys.
 # - <update_tool>: target/debug/examples/update_tool.
-# - <work dir>: empty; everything is created inside it.
+# - <work dir>: holds only `keys/`, made first (below); everything else is created inside it.
 #
 # The Rivers must be built with `--features test-hooks` if they are release builds (debug builds
 # have the manifest-URL override anyway).
 #
 # Recipe for the two builds (the version is the workspace version in apps/Cargo.toml):
-#   key=$(update_tool keygen work/priv)   # once; the script signs with work/priv
-#   RIVER_UPDATE_PUBKEY_HEX=$key cargo build -p river-desktop --features test-hooks   # as 0.1.0 -> old
-#   (edit version to 0.1.1)  RIVER_UPDATE_PUBKEY_HEX=$key cargo build -p river-desktop --features test-hooks   # new
+#   . scripts/test-update-keys.sh; make_update_keys <update_tool> work/keys
+#   export RIVER_UPDATE_KEYSET_HEX=$(cat work/keys/keyset)
+#   export RIVER_UPDATE_RECOVERY_KEYSET_HEX=$(cat work/keys/recovery-keyset)
+#   cargo build -p river-desktop --features test-hooks   # as 0.1.0 -> old
+#   (edit version to 0.1.1)  cargo build -p river-desktop --features test-hooks   # new
+#
+# To test the step from River before freenet/river#1161, which knows one Ed25519 key, build <old
+# river> from that source with RIVER_UPDATE_PUBKEY_HEX=$(cat work/keys/pub), and set
+# OLD_CHECKS=.sig so that the unsigned case removes the file it reads. E2E_SIGNERS=recovery signs
+# with the recovery keys.
 #
 # Uses one free TCP port among 40400-40403 and X display :47 only. Never touches the real node (7509), the user's
 # River data (HOME and XDG dirs point into the work dir) or any release secret: the key is a
@@ -49,8 +55,10 @@ pids=()
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; }
 trap cleanup EXIT
 
-[[ -f "$WORK/priv" ]] || { echo "make the test key first: $TOOL keygen $WORK/priv  (its output is the key to build both Rivers with)"; exit 2; }
-[[ -f "$WORK/priv2" ]] || "$TOOL" keygen "$WORK/priv2" > /dev/null
+[[ -f "$WORK/keys/keyset" ]] || { echo "make the test keys in $WORK/keys first (see the recipe above)"; exit 2; }
+# shellcheck source=apps/scripts/test-update-keys.sh
+. "$(dirname "$0")/test-update-keys.sh"
+[[ -d "$WORK/keys2" ]] || make_update_keys "$TOOL" "$WORK/keys2"
 
 python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$WORK/www" > "$WORK/http.log" 2>&1 &
 pids+=("$!")
@@ -72,11 +80,16 @@ package() {
     tar -czf "$2" -C "$WORK/stage" River
 }
 
-# publish <version> <sequence> <binary> [signing key]: serve a signed manifest and artifact.
+# publish <version> <sequence> <binary> [keys dir]: serve a signed manifest and artifact.
 publish() {
-    local version="$1" seq="$2" bin="$3" key="${4:-$WORK/priv}"
+    local version="$1" seq="$2" bin="$3" keys="${4:-$WORK/keys}" signers
     package "$bin" "$WORK/www/art-$version.tar.gz"
-    "$TOOL" sign --key "$key" --version "$version" --sequence "$seq" --out "$WORK/www" \
+    if [[ "${E2E_SIGNERS:-release}" == recovery ]]; then
+        signers=(--key "$keys/priv" --recovery-seed "$keys/recovery" --keyset "$keys/recovery-keyset")
+    else
+        signers=(--key "$keys/priv" --pq-seed "$keys/pq" --keyset "$keys/keyset")
+    fi
+    "$TOOL" sign "${signers[@]}" --version "$version" --sequence "$seq" --out "$WORK/www" \
         --artifact "linux-$(uname -m)=http://127.0.0.1:$PORT/art-$version.tar.gz=$WORK/www/art-$version.tar.gz" \
         --notes "e2e" > /dev/null || { echo "could not sign"; exit 2; }
 }
@@ -100,11 +113,11 @@ expect "tampered artifact refused" "$(run_update)" 1; expect_untouched "tampered
 grep -q "signed checksum" "$WORK/last.log" && echo "ok   tampered artifact: said why" || { echo "FAIL tampered artifact: no reason"; fails=$((fails+1)); }
 
 # 2. A manifest signed by another key.
-fresh_install; publish "$NEW_VER" 1000 "$NEW" "$WORK/priv2"
+fresh_install; publish "$NEW_VER" 1000 "$NEW" "$WORK/keys2"
 expect "bad signature refused" "$(run_update)" 1; expect_untouched "bad signature"
 
 # 3. No signature at all.
-fresh_install; publish "$NEW_VER" 1000 "$NEW"; rm "$WORK/www/manifest.json.sig"
+fresh_install; publish "$NEW_VER" 1000 "$NEW"; rm "$WORK/www/manifest.json${OLD_CHECKS:-.sigset}"
 expect "unsigned refused" "$(run_update)" 1; expect_untouched "unsigned"
 
 # 4. Downgrade, then replay of an older manifest, then rollback to an older version.
