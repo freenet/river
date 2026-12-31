@@ -2585,6 +2585,7 @@ impl Rooms {
                     {
                         fresh.own_entry = previous.own_entry.clone();
                     }
+                    fresh.arrivals = previous.arrivals.clone();
                     if fresh.contract_id() == previous.contract_id() {
                         // A replaced identity with its member-info check waiting needs the
                         // network's current state: ask for it again.
@@ -2602,6 +2603,8 @@ impl Rooms {
                         }
                     } else {
                         new_ids.push(fresh.contract_id());
+                        // What the new contract holds is history on first sight.
+                        fresh.arrivals.synced = false;
                         // Re-keyed: answers owed under the old contract won't come under this.
                         self.outbox.forget_owed(&vk);
                     }
@@ -4161,6 +4164,7 @@ impl Rooms {
         let Some(room) = self.list.iter_mut().find(|r| r.contract_id() == *id) else {
             return false;
         };
+        let before = room.message_ids();
         let merged = match ciborium::de::from_reader::<ChatRoomStateV1, _>(bytes) {
             Ok(incoming) => room.merge_network_state(&incoming),
             Err(e) => NetworkMerge {
@@ -4168,8 +4172,14 @@ impl Rooms {
                 result: Err(format!("unreadable state: {e}")),
             },
         };
+        // As in the web UI, the first whole state is history: when it arrived says nothing.
+        if room.arrivals.synced {
+            let sent_here = self.outbox.message_ids(&room.stored.owner_vk);
+            room.note_arrivals(&before, &sent_here, crate::signed_time::now());
+        }
         let sent = self.outbox.reconcile(room);
         if merged.result.is_ok() {
+            room.arrivals.synced = true;
             let owner = room.stored.owner_vk;
             self.network_seen.insert(owner);
         }
@@ -4184,6 +4194,7 @@ impl Rooms {
                 let Some(room) = self.list.iter_mut().find(|r| r.contract_id() == *id) else {
                     return false;
                 };
+                let before = room.message_ids();
                 let merged =
                     match ciborium::de::from_reader::<ChatRoomStateV1Delta, _>(delta.as_ref()) {
                         Ok(delta) => room.apply_network_delta(delta),
@@ -4192,6 +4203,9 @@ impl Rooms {
                             result: Err(format!("unreadable delta: {e}")),
                         },
                     };
+                // A delta is news even before the first whole state, as in the web UI.
+                let sent_here = self.outbox.message_ids(&room.stored.owner_vk);
+                room.note_arrivals(&before, &sent_here, crate::signed_time::now());
                 let sent = self.outbox.reconcile(room);
                 self.outcome(id, merged.result, merged.changed) | sent
             }

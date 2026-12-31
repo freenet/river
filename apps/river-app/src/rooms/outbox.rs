@@ -4609,6 +4609,19 @@ impl Outbox {
         }
     }
 
+    /// The messages this app is sending in the room.
+    pub fn message_ids(&self, room: &VerifyingKey) -> HashSet<MessageId> {
+        let entries = self.entries.iter().filter(|e| e.room == *room);
+        entries.flat_map(|e| &e.messages).map(|m| m.id()).collect()
+    }
+
+    /// The messages this app is sending in the room, as signed (tests).
+    #[cfg(test)]
+    pub(super) fn messages_of(&self, room: &VerifyingKey) -> Vec<AuthorizedMessageV1> {
+        let entries = self.entries.iter().filter(|e| e.room == *room);
+        entries.flat_map(|e| e.messages.clone()).collect()
+    }
+
     /// Entries whose messages `room` now holds (the network brought them in) are done,
     /// whatever their status. True when any were.
     ///

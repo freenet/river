@@ -1084,6 +1084,7 @@ fn a_room_read_here_counts_unread_from_where_it_was_read() {
             reactions: vec![],
             edited: false,
             pending: None,
+            delay_secs: None,
         });
     }
     // And one of this user's own, which is never unread.
@@ -1100,6 +1101,7 @@ fn a_room_read_here_counts_unread_from_where_it_was_read() {
         reactions: vec![],
         edited: false,
         pending: None,
+        delay_secs: None,
     });
     chat.show_node_rooms(rooms, None, super::LinkStatus::Live, 0);
     assert_eq!(unread(&chat), 2);
@@ -2619,6 +2621,7 @@ fn a_look_alike_name_is_warned_about_in_the_list_and_on_their_messages() {
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         });
     });
     let rt = render(state, WINDOW_SIZE);
@@ -4827,6 +4830,7 @@ fn chat_with_chip(chip: impl Fn(&str) -> String) -> (Runtime<RiverApp>, String) 
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         });
     });
     (render(state, WINDOW_SIZE), jonas)
@@ -5209,6 +5213,93 @@ fn a_message_time_shows_the_full_date_on_hover() {
         .map(|w| w[1].key.clone())
         .unwrap();
     assert!(help_of(&rt, &format!("time-{cont}")).is_some());
+}
+
+/// The delay is in the tooltip of a group's time and of a later row's, and a row already drawn
+/// takes a new one, in a short history and in one long enough to be virtualized.
+#[test]
+fn a_message_time_says_how_long_the_message_took_to_arrive() {
+    for count in [2u32, 150] {
+        let mut rt = node_rooms(|rooms| {
+            let r = &mut rooms[0];
+            let template = r.messages.last().unwrap().clone();
+            r.messages.clear();
+            r.joins.clear();
+            for i in 0..count {
+                let mut m = template.clone();
+                m.key = format!("late-{i}");
+                m.id = template.id + i;
+                m.author = r.members[0].id;
+                m.reply_to = None;
+                r.messages.push(m);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let drawn: Vec<(String, u32)> = {
+            let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+            let messages = &rt.state.chat.room().unwrap().messages;
+            let drawn = messages
+                .iter()
+                .filter(|m| keys.contains(&format!("time-{}", m.key)));
+            drawn.map(|m| (m.key.clone(), m.time)).collect()
+        };
+        assert!(drawn.len() >= 2, "{count}: {drawn:?}");
+        let mut rooms = rt.state.chat.rooms().to_vec();
+        for (delay, said) in [
+            (None, ""),
+            (Some(12), " (received after 12s delay)"),
+            (Some(3900), " (received after 1h 5m delay)"),
+        ] {
+            for m in &mut rooms[0].messages {
+                m.delay_secs = delay;
+            }
+            rt.update(|s, _| {
+                let now = s.chat.now;
+                s.chat
+                    .show_node_rooms(rooms.clone(), None, super::LinkStatus::Live, now);
+            });
+            rt.frame(1.0 / 60.0);
+            for (key, time) in &drawn {
+                let full = super::model::full_time(rt.state.chat.day_zero, *time);
+                assert_eq!(
+                    help_of(&rt, &format!("time-{key}")).unwrap(),
+                    format!("{full}{said}"),
+                    "{count} messages, {key}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_delay_reads_as_in_the_web_ui() {
+    let mut chat = node_chat().chat;
+    chat.show_node_rooms(
+        super::example::data().rooms,
+        None,
+        super::LinkStatus::Live,
+        0,
+    );
+    let mut m = chat.rooms()[0].messages[0].clone();
+    let full = super::model::full_time(0, m.time);
+    for (secs, said) in [
+        (0, "0s"),
+        (59, "59s"),
+        (60, "1m"),
+        (3599, "59m"),
+        (3600, "1h"),
+        (3659, "1h"),
+        (3660, "1h 1m"),
+        (86_399, "23h 59m"),
+        (86_400, "1d"),
+        (200_000, "2d"),
+    ] {
+        m.delay_secs = Some(secs);
+        assert_eq!(
+            super::model::time_help(0, &m),
+            format!("{full} (received after {said} delay)")
+        );
+    }
 }
 
 #[test]
@@ -11187,6 +11278,7 @@ fn two_identities_under_one_name_are_tagged_neutrally() {
                 reactions: Vec::new(),
                 edited: false,
                 pending: None,
+                delay_secs: None,
             });
         }
         super::name_tags::tag_members(&mut room.members);
@@ -11276,6 +11368,7 @@ fn the_tag_tooltip_follows_why_the_tag_is_shown() {
                 reactions: Vec::new(),
                 edited: false,
                 pending: None,
+                delay_secs: None,
             });
         }
         super::name_tags::tag_members(&mut room.members);
@@ -11780,6 +11873,7 @@ fn two_moralchads(room: &mut super::Room) -> (String, String) {
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         });
     }
     super::name_tags::tag_members(&mut room.members);

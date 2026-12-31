@@ -924,6 +924,7 @@ mod tests {
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         }
     }
 

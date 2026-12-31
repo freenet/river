@@ -7,7 +7,7 @@
 //! as `try_decrypt_message_content` / `decrypt_message_content` do
 //! (`ui/src/components/conversation.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use freenet_scaffold::ComposableState;
@@ -25,6 +25,7 @@ use river_core::room_state::privacy::{PrivacyMode, SealedBytes};
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1, ChatRoomStateV1Delta};
 use river_core::stored_rooms::StoredRoom;
 
+use super::arrivals::Arrivals;
 use super::deputies;
 use crate::chat::model::{
     self, Appointer, Details, Editable, Join, Limits, Member, MemberId, Message, Reaction, ReplyTo,
@@ -60,6 +61,8 @@ pub struct LiveRoom {
     /// yet ([`super::link_pending`]). Set from the outbox's record by
     /// [`super::outbox::Outbox::reconcile`].
     pub(super) joined_by_link: bool,
+    /// When its messages reached this app.
+    pub(super) arrivals: Arrivals,
 }
 
 fn next_state_rev() -> u64 {
@@ -90,6 +93,7 @@ impl LiveRoom {
             state_rev: 0,
             own_entry: None,
             joined_by_link: false,
+            arrivals: Arrivals::default(),
         };
         room.refresh();
         room
@@ -488,6 +492,25 @@ impl LiveRoom {
         NetworkMerge { changed, result }
     }
 
+    /// The ids of the messages this copy holds.
+    pub(super) fn message_ids(&self) -> HashSet<RiverMessageId> {
+        let messages = &self.stored.room_state.recent_messages.messages;
+        messages.iter().map(|m| m.id()).collect()
+    }
+
+    /// Note what a merge from the network brought: the messages held now and not in `before`,
+    /// except those in `sent_here`, which came from this app.
+    pub(super) fn note_arrivals(
+        &mut self,
+        before: &HashSet<RiverMessageId>,
+        sent_here: &HashSet<RiverMessageId>,
+        now: SystemTime,
+    ) {
+        let held = self.message_ids();
+        let new = held.difference(before).filter(|id| !sent_here.contains(id));
+        self.arrivals.record(new.cloned(), &held, now);
+    }
+
     /// [`merge_network_state`](Self::merge_network_state) with a cleanup that fails (tests).
     #[cfg(test)]
     pub(super) fn merge_network_state_failing_cleanup(
@@ -798,6 +821,7 @@ impl LiveRoom {
                 key: message_key(&m.id()),
                 author: ids.of(m.message.author),
                 time: minutes(m.message.time.into()),
+                delay_secs: self.arrivals.delay_secs(&m.id(), m.message.time.into()),
                 text: texts[i].clone(),
                 source: written[i].clone().unwrap_or_default(),
                 md: written[i]

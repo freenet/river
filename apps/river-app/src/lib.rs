@@ -2736,6 +2736,7 @@ pub const SCENES: &[Scene] = &[
                 reactions: Vec::new(),
                 edited: false,
                 pending: None,
+                delay_secs: None,
             });
         });
     }),
@@ -2773,6 +2774,7 @@ pub const SCENES: &[Scene] = &[
                     reactions: Vec::new(),
                     edited: false,
                     pending: None,
+                    delay_secs: None,
                 });
             }
             chat::name_tags::tag_members(&mut room.members);

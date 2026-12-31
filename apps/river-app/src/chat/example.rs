@@ -72,6 +72,7 @@ impl Builder {
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         });
         self.messages.last_mut().unwrap()
     }
