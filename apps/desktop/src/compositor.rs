@@ -7,6 +7,9 @@
 //! as a new window, so a floating River came back tiled (freenet/river#1202). Where the
 //! compositor has a focus command over IPC, the tray uses it first: it switches to the
 //! window's workspace if no monitor shows it (#1189) and leaves floating or tiling as it was.
+//!
+//! A window hidden to the tray has to be mapped anew, so [`crate::keep_floating`] asks the same
+//! compositors how it was placed and puts it back.
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,7 +23,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_millis(500);
 /// What a focus request came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The compositor said it focused the window.
+    /// The compositor said it did what was asked: focused the window, or floated it.
     Focused,
     /// The request went out but no answer came back in time. The compositor may still focus
     /// the window, so the caller must not unmap it as well.
@@ -49,9 +52,14 @@ pub(crate) enum SendError {
 /// own compositor is never connected to without a request, since it answers even an empty one.
 /// A socket nobody listens on is not ours either: an environment variable a crashed or earlier
 /// session left must not stop the next candidate from being asked.
-pub(crate) fn connect_checked(path: &Path, expected_server: i32) -> Result<UnixStream, SendError> {
+///
+/// `None` skips the check, for i3: it does not serve the X display, so nothing can be matched.
+pub(crate) fn connect_checked(
+    path: &Path,
+    expected_server: Option<i32>,
+) -> Result<UnixStream, SendError> {
     let stream = UnixStream::connect(path).map_err(|_| SendError::WrongServer)?;
-    if peer_pid(&stream) != Some(expected_server) {
+    if expected_server.is_some() && peer_pid(&stream) != expected_server {
         return Err(SendError::WrongServer);
     }
     stream
@@ -212,7 +220,64 @@ pub(crate) fn focus_first(
         })
 }
 
+/// A window's outer rectangle, in the compositor's own coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub(crate) x: i64,
+    pub(crate) y: i64,
+    pub(crate) w: i64,
+    pub(crate) h: i64,
+}
+
+/// River's mapped window, as its compositor describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// The compositor's name for this mapping of the window. A later one may get the same.
+    pub(crate) id: String,
+    pub(crate) floating: bool,
+    /// Full screen or maximized.
+    pub(crate) fills_screen: bool,
+    pub(crate) frame: Frame,
+    /// The monitor it is on, with its place, size and scale (and in sway whether the window's
+    /// workspace is the one showing there), only to be compared.
+    pub(crate) screen: String,
+}
+
+/// What to give a window that is floated again. The compositor chooses what is None.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Geometry {
+    pub(crate) size: Option<(i64, i64)>,
+    pub(crate) position: Option<(i64, i64)>,
+}
+
 impl Compositor {
+    /// This process's mapped window, if it has one. Blocking: call it off the UI thread.
+    pub(crate) fn own_window(&self, display_server: i32) -> Result<Option<Seen>, SendError> {
+        match self {
+            Compositor::Hyprland(socket) => crate::hyprland::own_window(socket, display_server),
+            Compositor::Sway(socket) => crate::sway::window(
+                socket,
+                Some(display_server),
+                crate::sway::Who::Pid(std::process::id()),
+            ),
+        }
+    }
+
+    /// Float this process's window. Blocking: call it off the UI thread.
+    pub(crate) fn float_own_window(&self, display_server: i32, geometry: Geometry) -> Outcome {
+        match self {
+            Compositor::Hyprland(socket) => {
+                crate::hyprland::float_own_window(socket, display_server, geometry)
+            }
+            Compositor::Sway(socket) => crate::sway::float_window(
+                socket,
+                Some(display_server),
+                crate::sway::Who::Pid(std::process::id()),
+                geometry,
+            ),
+        }
+    }
+
     /// Ask it to focus this process's window, over a connection served by `display_server`.
     /// Blocking: call it off the UI thread.
     pub(crate) fn focus_own_window(&self, display_server: i32) -> Outcome {
@@ -436,7 +501,7 @@ mod tests {
         let them = child.0.id() as i32;
         assert_eq!(display_server_pid(&path), Some(them));
         assert!(matches!(
-            connect_checked(&path, me),
+            connect_checked(&path, Some(me)),
             Err(SendError::WrongServer)
         ));
         // And the callers that write: neither sends anything to it.
@@ -465,9 +530,9 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let me = std::process::id() as i32;
         assert_eq!(display_server_pid(&path), Some(me));
-        assert!(connect_checked(&path, me).is_ok());
+        assert!(connect_checked(&path, Some(me)).is_ok());
         assert!(matches!(
-            connect_checked(&path, me + 1),
+            connect_checked(&path, Some(me + 1)),
             Err(SendError::WrongServer)
         ));
         drop(listener);
@@ -480,7 +545,7 @@ mod tests {
         assert!(path.exists());
         assert_eq!(display_server_pid(&path), None);
         assert!(matches!(
-            connect_checked(&path, me),
+            connect_checked(&path, Some(me)),
             Err(SendError::WrongServer)
         ));
         let _ = std::fs::remove_dir_all(&dir);
