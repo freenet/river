@@ -32,15 +32,17 @@ fn every_release_build_job_uses_the_committed_keys() {
             .find("run: bash desktop/packaging/update-keys.sh export\n")
             .unwrap_or_else(|| panic!("{name} never reads the update keys"));
         assert!(export < build, "{name} reads the keys after it builds");
-        let checks = [
-            "check target/release/river\n",
-            "contains target/x86_64-apple-darwin/release/river\n",
-        ];
+        // The binary that build wrote, not another path that happens to exist.
+        let command = job[build..].lines().next().unwrap_or_default();
+        let binary = match command.split_once("--target ") {
+            Some((_, target)) => format!("target/{}/release/river", target.trim()),
+            None => "target/release/river".to_string(),
+        };
         assert!(
-            checks
+            ["check", "contains"]
                 .iter()
-                .any(|c| job[build..].contains(&format!("update-keys.sh {c}"))),
-            "{name} does not check the keys in the binary it built"
+                .any(|how| { job[build..].contains(&format!("update-keys.sh {how} {binary}\n")) }),
+            "{name} does not check the keys in the binary it built, {binary}"
         );
         assert!(
             !job.contains("RIVER_UPDATE_"),
