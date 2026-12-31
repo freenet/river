@@ -155,10 +155,14 @@ rm "$work/www/manifest.json.sigset"
 run RESIGN_WITHIN_DAYS=40
 check "no live signature set: refused, mailed" "$([[ $code -ne 0 ]] && mailed "couldn't fetch")"
 
-# The same manifest, by hand.
+# The same manifest, by hand. freenet/web holds no signature set yet either.
+git clone --quiet "$work/web.git" "$work/web-nosigset"
+git -C "$work/web-nosigset" rm --quiet "$web_path/manifest.json.sigset"
+git -C "$work/web-nosigset" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit --quiet -m "no sigset"
+git -C "$work/web-nosigset" push --quiet origin main
 script_args=(--first-sigset)
 run
-check "--first-sigset: published with a signature set, same sequence, whatever the expiry" \
+check "--first-sigset: published with a signature set, same sequence, though not near expiry" \
     "$([[ $code -eq 0 && -e $work/gh/merged && $(times_of "$work/www") == *" 5000" ]] && echo yes || echo no)"
 run
 check "--first-sigset again: refused, a signature set is live" "$([[ $code -ne 0 && ! -e $work/gh/merged ]] && mailed "with no .sigset")"

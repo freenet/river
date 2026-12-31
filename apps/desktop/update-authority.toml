@@ -85,7 +85,8 @@
 # the Ed25519 key they trust (--key). The daily re-sign cannot renew such a manifest (the recovery
 # seed is offline) and mails every day, so sign it again by hand before it expires, or give it a
 # longer --expires-in-days, until a release with new release keys is out.
-# check-update-manifest.sh needs a .sig, so without the Ed25519 key check with `update_tool verify
+# check-update-manifest.sh and the update-manifest-expiry workflow need a .sig, so without the
+# Ed25519 key both fail whatever current installs accept: check with `update_tool verify
 # --recovery-keyset` instead.
 #
 # A build from before freenet/river#1161 put back over a newer one that kept an update-keys record

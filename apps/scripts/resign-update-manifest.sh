@@ -26,7 +26,8 @@
 #
 # Once, by hand, for a live manifest from before there were signature sets (freenet/river#1161):
 #   RESIGN_ALERT=<address> [DRY_RUN=1] resign-update-manifest.sh --first-sigset
-# publishes it re-signed with a .sigset whatever its expiry. Only its Ed25519 signature can be
+# publishes it re-signed with a .sigset, however many days it has left (an expired one is refused,
+# as always). Only its Ed25519 signature can be
 # checked, so first compare the manifest with the GitHub release. The daily run never does this:
 # whoever could forge Ed25519 would get the ML-DSA signature made for them.
 set -euo pipefail
@@ -191,6 +192,8 @@ fi
 echo "$sequence" > "$RESIGN_HOME/highest-sequence"
 now="$(date +%s)"
 left=$(( expires_at - now ))
+# These were the times of the new files, not of the live manifest an alert would describe.
+[[ -z "$first" ]] || expires_at=""
 if [[ -z "$first" ]] && (( left > WITHIN_DAYS * 86400 )); then
     log "ok: the live manifest expires in $(( left / 86400 )) days; nothing to do"
     rm -rf "$work"

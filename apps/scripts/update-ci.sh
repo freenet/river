@@ -107,6 +107,10 @@ fresh_state; publish "$current" 1000 "$recovery"
 check "recovery keys accepted" "$(run)" 10
 fresh_state; publish "$current" 1000 "$(signers "$work/other")"
 check "new release keys refused before the record" "$(run)" 1
+# keys_version in update-authority.toml is 1 or more: installs would ignore this record.
+if record --version 1 --withdraw 2> /dev/null || [[ -e "$work/www/manifest.json.keys" ]]; then
+    echo "FAIL signed a record that installs ignore"; fails=$((fails+1))
+else echo "ok   a record that installs would ignore is not signed"; fi
 record --version 1000 --keyset "$work/other/keyset"
 check "new release keys accepted after the record" "$(run)" 10
 rm "$work/www/manifest.json.keys"; publish "$current" 1000

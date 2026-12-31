@@ -1933,6 +1933,21 @@ mod hybrid {
         }
     }
 
+    /// With the release keys withdrawn too, a signature set that lags the manifest is fetched again.
+    #[test]
+    fn a_lagging_signature_is_fetched_again_after_a_withdrawal() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        serve_record(&server, keys_record(RECOVERY, 1, None));
+        publish(&server, RECOVERY, RECOVERY);
+        let r = Release::new("0.2.0", 10, healthy("0.2.0"));
+        let bytes = r.manifest(&server, &r.artifact()).canonical_bytes();
+        let by = |seed| Box::new(Reply::Body(sigset(seed, seed, MANIFEST_DOMAIN, &bytes)));
+        server.set("/manifest.json.sigset", Reply::Then(by(1), by(RECOVERY)));
+        check(&updater(&rig, &server)).unwrap();
+    }
+
     #[test]
     fn a_record_replaces_both_release_keys_and_is_kept() {
         let ports = Ports::lock();
