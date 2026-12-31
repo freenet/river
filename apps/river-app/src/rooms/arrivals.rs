@@ -88,8 +88,12 @@ mod tests {
         ] {
             assert_eq!(a.delay_secs(&id(1), at(sent)), want, "sent at {sent}");
         }
-        // A signed time no clock would give does not panic.
-        let far = UNIX_EPOCH + Duration::from_secs(i64::MAX as u64);
+        // A signed time no clock would give does not panic. Windows cannot hold the first one: its
+        // `SystemTime` ends about the year 30828.
+        let far = [i64::MAX as u64, 900_000_000_000]
+            .into_iter()
+            .find_map(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
+            .expect("a far time this system can hold");
         assert_eq!(a.delay_secs(&id(1), far), None);
     }
 
