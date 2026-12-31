@@ -2585,6 +2585,7 @@ impl Rooms {
                     {
                         fresh.own_entry = previous.own_entry.clone();
                     }
+                    fresh.arrivals = previous.arrivals.clone();
                     if fresh.contract_id() == previous.contract_id() {
                         // A replaced identity with its member-info check waiting needs the
                         // network's current state: ask for it again.
@@ -2602,6 +2603,8 @@ impl Rooms {
                         }
                     } else {
                         new_ids.push(fresh.contract_id());
+                        // What the new contract holds is history on first sight.
+                        fresh.arrivals.synced = false;
                         // Re-keyed: answers owed under the old contract won't come under this.
                         self.outbox.forget_owed(&vk);
                     }
@@ -4023,9 +4026,11 @@ impl Rooms {
 
     /// Start moving `owner`'s room from the earlier keys `candidates`.
     fn start_seed(&mut self, owner: VerifyingKey, candidates: Vec<ContractInstanceId>) {
-        let Some(room) = self.list.iter().find(|r| r.stored.owner_vk == owner) else {
+        let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == owner) else {
             return;
         };
+        // The move folds the earlier keys' history into the current one's state.
+        room.arrivals.synced = false;
         let (name, local) = (room.name(), room.stored.room_state.clone());
         // The keys a merge is owed from: the one it was stored under, and its slot's.
         let owed: Vec<ContractInstanceId> = self
@@ -4067,6 +4072,8 @@ impl Rooms {
                 let current = super::create::contract_key(&owner);
                 if let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == owner) {
                     room.stored.contract_key = current;
+                    // What the current key holds is history on first sight, as in `replace`.
+                    room.arrivals.synced = false;
                     // Answers owed under the key left won't come under this one.
                     self.outbox.forget_owed(&owner);
                     follow.push(*current.id());
@@ -4157,10 +4164,19 @@ impl Rooms {
         }
     }
 
+    /// Merge the whole state a read of the room was answered with. As in the web UI, what it
+    /// brings has no arrival time: it may have reached the node long before it was asked for
+    /// (while this computer slept, say).
     fn merge_bytes(&mut self, id: &ContractInstanceId, bytes: &[u8]) -> bool {
+        self.merge_whole(id, bytes, false)
+    }
+
+    /// Merge a whole state from the network; `notified` when the node sent it unasked, as news.
+    fn merge_whole(&mut self, id: &ContractInstanceId, bytes: &[u8], notified: bool) -> bool {
         let Some(room) = self.list.iter_mut().find(|r| r.contract_id() == *id) else {
             return false;
         };
+        let before = room.message_ids();
         let merged = match ciborium::de::from_reader::<ChatRoomStateV1, _>(bytes) {
             Ok(incoming) => room.merge_network_state(&incoming),
             Err(e) => NetworkMerge {
@@ -4168,8 +4184,14 @@ impl Rooms {
                 result: Err(format!("unreadable state: {e}")),
             },
         };
+        // As in the web UI, the first whole state is history even when it is a notification.
+        if notified && room.arrivals.synced {
+            let sent_here = self.outbox.message_ids(&room.stored.owner_vk);
+            room.note_arrivals(&before, &sent_here, crate::signed_time::now());
+        }
         let sent = self.outbox.reconcile(room);
         if merged.result.is_ok() {
+            room.arrivals.synced = true;
             let owner = room.stored.owner_vk;
             self.network_seen.insert(owner);
         }
@@ -4178,12 +4200,13 @@ impl Rooms {
 
     fn apply_update(&mut self, id: &ContractInstanceId, update: &UpdateData<'_>) -> bool {
         match update {
-            UpdateData::State(state) => self.merge_bytes(id, state.as_ref()),
-            UpdateData::StateAndDelta { state, .. } => self.merge_bytes(id, state.as_ref()),
+            UpdateData::State(state) => self.merge_whole(id, state.as_ref(), true),
+            UpdateData::StateAndDelta { state, .. } => self.merge_whole(id, state.as_ref(), true),
             UpdateData::Delta(delta) => {
                 let Some(room) = self.list.iter_mut().find(|r| r.contract_id() == *id) else {
                     return false;
                 };
+                let before = room.message_ids();
                 let merged =
                     match ciborium::de::from_reader::<ChatRoomStateV1Delta, _>(delta.as_ref()) {
                         Ok(delta) => room.apply_network_delta(delta),
@@ -4192,6 +4215,9 @@ impl Rooms {
                             result: Err(format!("unreadable delta: {e}")),
                         },
                     };
+                // A delta is news even before the first whole state, as in the web UI.
+                let sent_here = self.outbox.message_ids(&room.stored.owner_vk);
+                room.note_arrivals(&before, &sent_here, crate::signed_time::now());
                 let sent = self.outbox.reconcile(room);
                 self.outcome(id, merged.result, merged.changed) | sent
             }

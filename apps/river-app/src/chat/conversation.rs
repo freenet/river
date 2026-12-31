@@ -991,6 +991,7 @@ fn build_history_row(
                 m.key.hash(&mut h);
                 m.id.hash(&mut h);
                 m.time.hash(&mut h);
+                m.delay_secs.hash(&mut h);
                 m.md.hash(&mut h);
                 m.text.hash(&mut h);
                 m.source.is_empty().hash(&mut h);
@@ -1302,7 +1303,7 @@ fn group_el_body(
         name_row = name_row.child(
             label(model::clock(first.time), st::SMALL, p.text_muted)
                 .key(format!("time-{}", first.key))
-                .help(model::full_time(chat.day_zero, first.time)),
+                .help(model::time_help(chat.day_zero, first)),
         );
         (Some(face), Some(name_row))
     };
@@ -1331,7 +1332,7 @@ fn group_el_body(
                 row().w(GUTTER).justify_center().pt(4.0).child(
                     label(model::clock(m.time), st::GUTTER_TIME, p.text_muted)
                         .key(format!("time-{}", m.key))
-                        .help(model::full_time(chat.day_zero, m.time))
+                        .help(model::time_help(chat.day_zero, m))
                         .group_opacity(0.0, 1.0),
                 ),
                 col()

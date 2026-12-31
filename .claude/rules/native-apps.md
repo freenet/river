@@ -52,6 +52,10 @@ A page of two tabs in the conversation's place, opened from its entry above the 
 - The log is in `inbox.json` (`src/rooms/inbox_store.rs`), mode 0600, in the directory of the node in use (`rooms::token::node_dir`). It holds message text, private rooms' included. It is written on the UI thread where it changes: on a frame, on a rooms update (a hidden window draws no frames) and in `on_quit` (the app leaves with `_exit`, so no destructor runs). Snapshots and tests have no store.
 - `overview.rs` never reads a direct-message thread: its rows are drawn by `dm_view.rs` (`unread_dm_rows`), and a test checks it.
 
+## Message delay
+
+Hovering a room message's time says how long it took to arrive, as in the web UI (`receive_times.rs`). `src/rooms/arrivals.rs` keeps each message's first arrival on its `LiveRoom`, in memory only. Only what the node sends unasked (`apply_update`) is an arrival, and there a room's first whole state is history too. The answer to a read (`merge_bytes`: at the start, after a reconnect or a sleep, when the window comes to the front) never is: the message may have waited in the node, and the time would say how long this computer was away. What this app sent is not an arrival. Direct messages show no delay, as in the web UI.
+
 ## Avatar colours
 
 `src/chat/avatar_hue.rs` gives every avatar its hue: a keyed hash of the member's `full_id` under a per-room salt, never of the view's own small member `id`, which moves when anyone joins or leaves (freenet/river#1295). The salt comes from 32 random bytes made at the first start (`load_avatar_seed`) and kept in base58 as `avatar_colour_seed` in the preferences file; it has no setting. It must never come from a signing key. A memoized row that draws an avatar must have the hue in its hash.

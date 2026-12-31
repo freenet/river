@@ -271,6 +271,9 @@ pub struct Message {
     /// Minutes since the start of day 0 of message time. The chat knows which calendar date
     /// day 0 is (`Chat::day_zero`), which the day headings use.
     pub time: u32,
+    /// How long after it was sent the message reached this app, in seconds. `None` when that is
+    /// not known (history read at the start, your own message) or the clocks disagree.
+    pub delay_secs: Option<u64>,
     pub text: String,
     /// The text as written, which an edit starts from: mention tokens (`@[name](rv:id)`) as
     /// they are stored, where `text` shows names. Empty when this computer can't read the
@@ -631,6 +634,7 @@ impl Room {
             reactions: Vec::new(),
             edited: false,
             pending: None,
+            delay_secs: None,
         });
         id
     }
@@ -842,6 +846,29 @@ pub fn full_time(day_zero: i64, time: u32) -> String {
     )
 }
 
+/// The tooltip of a message's time, in the web UI's words (`time_labels`): the time in full, then
+/// how long the message took to arrive when that is known.
+pub fn time_help(day_zero: i64, m: &Message) -> String {
+    let full = full_time(day_zero, m.time);
+    match m.delay_secs {
+        Some(secs) => format!("{full} (received after {} delay)", format_delay(secs)),
+        None => full,
+    }
+}
+
+/// "12s", "3m", "1h 5m", "2d": the web UI's `format_delay`.
+fn format_delay(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        3600..86400 => match secs % 3600 / 60 {
+            0 => format!("{}h", secs / 3600),
+            m => format!("{}h {m}m", secs / 3600),
+        },
+        _ => format!("{}d", secs / 86400),
+    }
+}
+
 /// Days since 1970-01-01 for a calendar date (Howard Hinnant's `days_from_civil`).
 pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -991,6 +1018,7 @@ mod tests {
             reactions: vec![],
             edited: false,
             pending: None,
+            delay_secs: None,
         }
     }
 

@@ -1427,6 +1427,7 @@ fn as_messages(chat: &Chat, messages: &[DmMessage]) -> Vec<Message> {
                 reactions: Vec::new(),
                 edited: false,
                 pending: None,
+                delay_secs: None,
             }
         })
         .collect()
