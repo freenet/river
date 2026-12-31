@@ -1,9 +1,13 @@
 # Who may name River's trusted update-signing key, and where that is published.
 #
-# River's self-update trusts one ed25519 update-signing key (apps/desktop/update-pubkey.hex,
-# compiled into each build). If that key leaks, builds signed with it must stop being
-# accepted, and a replacement must be nameable, without every user reinstalling by hand
-# (freenet/river#927). This file is the trust anchor for that.
+# River's self-update trusts a release key set, Ed25519 plus ML-DSA-87, and an offline recovery
+# key set (update-keyset.hex and update-recovery-keyset.hex, compiled into each build; see
+# src/update/keys.rs). This file is about replacing the release keys. The record described first,
+# signed with Ed25519, can replace only their Ed25519 key (update-pubkey.hex), called "the
+# update-signing key" below; REPLACING BOTH KEYS, further down, is the one for the whole set.
+# If that key leaks, builds signed with it must stop being accepted, and a replacement must be
+# nameable, without every user reinstalling by hand (freenet/river#927). This file is the trust
+# anchor for that.
 #
 # THE RECORD. A Freenet "pointer record" (freenet-migrate) lives at the fixed contract
 # address `pointer_key` below. It is a 100-byte state: a version that only rises, a 32-byte
@@ -60,6 +64,23 @@
 # verifies, and the build falls back to its pin. Reinstalling the same build does not, because
 # River's update-state.json stays; deleting that file resets a build to its pin.
 #
+# REPLACING BOTH KEYS, or the ML-DSA key. The update-keys record names a whole key set, is signed
+# by the recovery keys, and is published beside the manifest as `manifest.json.keys`. Its version
+# is on the same line as the record above: higher than every earlier record of either kind.
+#
+#   update_tool sign-record --recovery-seed <file> --recovery-keyset update-recovery-keyset.hex \
+#       --version <N> (--keyset <new key set> | --withdraw) --out manifest.json.keys
+#
+# In the same freenet/web pull request, publish the manifest signed by the NEW keys; an install
+# reads the record first. Then commit the new update-keyset.hex (and update-pubkey.hex, if that
+# key changed, with a pinned_record naming it), set `keys_version` to <N>, sign the fixtures again
+# (sign_key_fixture in apps/scripts/test-update-keys.sh) and cut a release. Leave the record
+# published: an install that was off for months needs it. Installs older than freenet/river#1161
+# read neither the record nor the ML-DSA key; for them only the record above works.
+#
+# LOST release keys: sign the next manifest with `update_tool sign --recovery-seed ...`. Every
+# install accepts it, no record needed.
+#
 # WHAT IT CANNOT DO. It cannot remove an update that is already installed. It acts only on a
 # build that can reach its node at check time. A fresh install that has never seen the record
 # and cannot reach its node trusts the key compiled into it (the newest one, if its release
@@ -70,10 +91,13 @@
 #
 # The newest record this build knows (hex of its 100 signed bytes), verified when the build
 # starts. v1 names the update key in apps/desktop/update-pubkey.hex (a test checks they match,
-# and that RIVER_UPDATE_PUBKEY_HEX does when it is set). It also wins over a different compiled
-# key: it is newer evidence than the build's environment. A build pointed at a local update
+# and that update-keyset.hex holds the same key). A build pointed at a local update
 # server (a debug or test-hooks build with a manifest override) reads no record at all.
 pinned_record = "00000001ce19db0789a8e80e1c88a0327e748cda3843102f052e70241cb09dfa77e5dfe274a46838d386b5dedab0ec5e2b73d3a3aaff31dded175894f8efca7f2c06961b539a09415a65c129e684758201b0c45badc1446bab475d2f4f4434bf1d373f0d"
+# The record version the key sets compiled into this build stand for (update-keyset.hex). A record
+# of either kind that is older counts for nothing. Raise it whenever update-keyset.hex changes, to
+# the version of the record that announced the change.
+keys_version = 1
 authority_verifying_key = "river:v1:vk:BjcR2x8vpUEPGLt72vm2L1ytL6JqTitZQvfpSogzMtxV"
 app_id = "river-desktop-update-key"
 # The fixed address the record is published at: derived from the pointer contract's frozen

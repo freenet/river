@@ -4,11 +4,11 @@
 //! # Format
 //!
 //! The manifest is one JSON object in a fixed, compact form: fields in the order of
-//! [`Manifest`], artifact names sorted, no whitespace. `manifest.json.sig` next to it holds
-//! the raw 64-byte ed25519 signature over [`SIGN_DOMAIN`] followed by the manifest's exact
-//! bytes.
+//! [`Manifest`], artifact names sorted, no whitespace. `manifest.json.sigset` next to it holds
+//! an Ed25519 and an ML-DSA-87 signature over the manifest's exact bytes ([`super::keys`], which
+//! also says what the older `manifest.json.sig` is still for).
 //!
-//! The verifier checks the signature over the received bytes first, parses second, and then
+//! The verifier checks both signatures over the received bytes first, parses second, and then
 //! requires that serializing what it parsed gives back exactly the bytes it received. So a
 //! manifest has one spelling: duplicate keys, extra fields, reordered keys, odd whitespace or
 //! escapes are all refused, and nothing is trusted that the signature did not cover. The signer
@@ -40,35 +40,17 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use super::keys::{MANIFEST_DOMAIN, Rejected, TrustedKeys};
 use crate::release::{Version, parse_version};
-
-/// Prefixed to the manifest bytes before signing, so a signature made for this purpose cannot
-/// be a valid signature on anything else River's key might sign (and vice versa).
-pub const SIGN_DOMAIN: &[u8] = b"river-update-manifest-v1\n";
 
 /// Largest manifest accepted. It is read before it is authenticated.
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-/// The signature is exactly this long.
-pub const SIGNATURE_BYTES: usize = 64;
 /// Largest artifact a manifest may announce.
 pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 /// How far ahead of the clock `released_at` may be (clock skew).
 pub const MAX_FUTURE_SKEW_SECS: u64 = 24 * 60 * 60;
-/// PLACEHOLDER update-signing public key: all zero bytes. That is not "no key": it decodes to
-/// a valid point of small order, and a signature that verifies under such a key can be forged.
-/// What protects a build that still has it is [`verify_and_parse`] refusing it outright
-/// (and `verify_strict`, which rejects small-order keys, behind that). Ian generates the real
-/// pair (`update_tool keygen`).
-pub const PLACEHOLDER_PUBKEY: [u8; 32] = [0; 32];
-
-/// Whether `key` is the placeholder.
-pub fn is_placeholder(key: &[u8; 32]) -> bool {
-    *key == PLACEHOLDER_PUBKEY
-}
-
 /// The only format this build reads.
 pub const FORMAT: u32 = 1;
 
@@ -111,20 +93,14 @@ impl Manifest {
     }
 }
 
-/// The bytes the signature covers.
-pub fn signed_bytes(manifest: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(SIGN_DOMAIN.len() + manifest.len());
-    bytes.extend_from_slice(SIGN_DOMAIN);
-    bytes.extend_from_slice(manifest);
-    bytes
-}
-
 /// Why a manifest was refused. `Display` is for logs and the settings screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     TooLarge,
     BadSignature,
     BadKey,
+    /// The release keys are not trusted, for this reason, and the recovery keys did not sign it.
+    NoReleaseKeys(String),
     Malformed(String),
     /// Verified, but not in canonical form.
     NotCanonical,
@@ -153,6 +129,7 @@ impl std::fmt::Display for Refusal {
             Refusal::TooLarge => write!(f, "the update manifest is too large"),
             Refusal::BadSignature => write!(f, "the update manifest's signature is not valid"),
             Refusal::BadKey => write!(f, "this build has no valid update key"),
+            Refusal::NoReleaseKeys(why) => write!(f, "{why}"),
             Refusal::Malformed(why) => write!(f, "the update manifest is malformed: {why}"),
             Refusal::NotCanonical => write!(f, "the update manifest is not in canonical form"),
             Refusal::WrongChannel { got } => {
@@ -187,24 +164,27 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Check the signature over `manifest`, then parse it and require canonical form.
-/// Nothing is parsed before the signature verifies.
+/// Check the signatures in `sigset` over `manifest` under `keys`, then parse it and require
+/// canonical form. Nothing is parsed before the signatures verify.
 pub fn verify_and_parse(
     manifest: &[u8],
-    signature: &[u8],
-    pubkey: &[u8; 32],
+    sigset: &[u8],
+    keys: &TrustedKeys,
 ) -> Result<Manifest, Refusal> {
-    if is_placeholder(pubkey) {
-        return Err(Refusal::BadKey);
-    }
     if manifest.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(Refusal::TooLarge);
     }
-    let signature: [u8; SIGNATURE_BYTES] =
-        signature.try_into().map_err(|_| Refusal::BadSignature)?;
-    let key = VerifyingKey::from_bytes(pubkey).map_err(|_| Refusal::BadKey)?;
-    key.verify_strict(&signed_bytes(manifest), &Signature::from_bytes(&signature))
-        .map_err(|_| Refusal::BadSignature)?;
+    keys.verify(MANIFEST_DOMAIN, manifest, sigset)
+        .map_err(|r| match r {
+            Rejected::CannotVerify => Refusal::BadKey,
+            Rejected::BadSignature => Refusal::BadSignature,
+            Rejected::NoReleaseKeys(why) => Refusal::NoReleaseKeys(why),
+        })?;
+    parse_canonical(manifest)
+}
+
+/// Parse a manifest whose signature has been checked, and require canonical form.
+pub(super) fn parse_canonical(manifest: &[u8]) -> Result<Manifest, Refusal> {
     let parsed: Manifest =
         serde_json::from_slice(manifest).map_err(|e| Refusal::Malformed(e.to_string()))?;
     if parsed.canonical_bytes() != manifest {
@@ -356,16 +336,13 @@ pub fn evaluate(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::update::keys::tests::{sigset, trusted};
 
     pub const NOW: u64 = 1_800_000_000;
 
-    pub fn key(seed: u8) -> SigningKey {
-        SigningKey::from_bytes(&[seed; 32])
-    }
-
-    pub fn pubkey(seed: u8) -> [u8; 32] {
-        key(seed).verifying_key().to_bytes()
+    /// Trusts the release keys of Ed25519 seed `seed` and ML-DSA seed 1.
+    pub fn keys(seed: u8) -> TrustedKeys {
+        trusted(seed, 1)
     }
 
     pub fn manifest(version: &str, sequence: u64) -> Manifest {
@@ -392,7 +369,7 @@ pub(crate) mod tests {
     }
 
     pub fn sign(seed: u8, bytes: &[u8]) -> Vec<u8> {
-        key(seed).sign(&signed_bytes(bytes)).to_bytes().to_vec()
+        sigset(seed, 1, MANIFEST_DOMAIN, bytes)
     }
 
     pub fn signed(m: &Manifest) -> (Vec<u8>, Vec<u8>) {
@@ -409,86 +386,34 @@ pub(crate) mod tests {
     fn a_good_manifest_verifies_and_round_trips() {
         let m = manifest("0.2.0", 5);
         let (bytes, sig) = signed(&m);
-        assert_eq!(verify_and_parse(&bytes, &sig, &pubkey(1)).unwrap(), m);
+        assert_eq!(verify_and_parse(&bytes, &sig, &keys(1)).unwrap(), m);
     }
 
     #[test]
     fn hostile_signatures_are_refused() {
         let m = manifest("0.2.0", 5);
         let (bytes, sig) = signed(&m);
-        let mut flipped = sig.clone();
-        flipped[0] ^= 1;
         let mut tampered = bytes.clone();
         let at = tampered.iter().position(|&b| b == b'5').unwrap();
         tampered[at] = b'6';
-        // Signed over the bytes without the domain prefix.
-        let bare = key(1).sign(&bytes).to_bytes().to_vec();
-        type Case = (&'static str, Vec<u8>, Vec<u8>, [u8; 32]);
-        let cases: Vec<Case> = vec![
-            ("empty signature", bytes.clone(), vec![], pubkey(1)),
-            (
-                "short signature",
-                bytes.clone(),
-                sig[..63].to_vec(),
-                pubkey(1),
-            ),
-            (
-                "long signature",
-                bytes.clone(),
-                [sig.clone(), vec![0]].concat(),
-                pubkey(1),
-            ),
-            ("flipped bit", bytes.clone(), flipped, pubkey(1)),
-            ("tampered manifest", tampered, sig.clone(), pubkey(1)),
-            ("other key", bytes.clone(), sig.clone(), pubkey(2)),
-            ("no domain separation", bytes.clone(), bare, pubkey(1)),
-            ("unsigned", bytes.clone(), vec![0; 64], pubkey(1)),
-        ];
-        for (name, bytes, sig, key) in cases {
+        // What installs older than the signature set check: not enough here.
+        let legacy = {
+            use ed25519_dalek::Signer;
+            let signed = crate::update::legacy_sig::signed_bytes(&bytes);
+            crate::update::keys::tests::ed(1).sign(&signed).to_bytes()
+        };
+        // The rest of the ways to get a signature set wrong are tested in `keys`.
+        for (name, bytes, sig, by) in [
+            ("empty signature", &bytes, vec![], 1),
+            ("tampered manifest", &tampered, sig.clone(), 1),
+            ("other key", &bytes, sig.clone(), 2),
+            ("legacy signature", &bytes, legacy.to_vec(), 1),
+        ] {
             assert_eq!(
-                verify_and_parse(&bytes, &sig, &key),
+                verify_and_parse(bytes, &sig, &keys(by)),
                 Err(Refusal::BadSignature),
                 "{name}"
             );
-        }
-    }
-
-    /// Small-order public keys (the all-zero placeholder, the identity point, others) with the
-    /// signatures that would verify under a lax check: R the identity, S zero, for many
-    /// different manifests. Nothing may verify, and the placeholder is refused outright.
-    #[test]
-    fn small_order_keys_verify_nothing_for_any_manifest() {
-        let identity = {
-            let mut p = [0u8; 32];
-            p[0] = 1;
-            p
-        };
-        let minus_one = {
-            let mut p = [0xffu8; 32];
-            p[0] = 0xec;
-            p[31] = 0x7f;
-            p
-        };
-        let mut forged = identity.to_vec();
-        forged.extend_from_slice(&[0u8; 32]);
-        for n in 0..200u64 {
-            let m = manifest(&format!("0.{}.{}", n % 7, n % 13), 5 + n);
-            let (bytes, _) = signed(&m);
-            for (name, key) in [
-                ("placeholder", PLACEHOLDER_PUBKEY),
-                ("identity", identity),
-                ("minus one", minus_one),
-            ] {
-                for sig in [forged.clone(), vec![0u8; 64]] {
-                    let r = verify_and_parse(&bytes, &sig, &key);
-                    let want = if name == "placeholder" {
-                        Refusal::BadKey
-                    } else {
-                        Refusal::BadSignature
-                    };
-                    assert_eq!(r, Err(want), "{name} #{n}");
-                }
-            }
         }
     }
 
@@ -498,7 +423,7 @@ pub(crate) mod tests {
     fn the_signature_is_checked_before_parsing() {
         for garbage in [&b"not json at all"[..], b"{", b"\xff\xfe\x00", b""] {
             assert_eq!(
-                verify_and_parse(garbage, &[7u8; 64], &pubkey(1)),
+                verify_and_parse(garbage, &[7u8; 64], &keys(1)),
                 Err(Refusal::BadSignature)
             );
         }
@@ -540,7 +465,7 @@ pub(crate) mod tests {
     fn an_oversized_manifest_is_refused_before_anything_else() {
         let big = vec![b' '; MAX_MANIFEST_BYTES as usize + 1];
         assert_eq!(
-            verify_and_parse(&big, &sign(1, &big), &pubkey(1)),
+            verify_and_parse(&big, &sign(1, &big), &keys(1)),
             Err(Refusal::TooLarge)
         );
     }
@@ -574,7 +499,7 @@ pub(crate) mod tests {
         ];
         for (name, text) in cases {
             let bytes = text.into_bytes();
-            let r = verify_and_parse(&bytes, &sign(1, &bytes), &pubkey(1));
+            let r = verify_and_parse(&bytes, &sign(1, &bytes), &keys(1));
             assert!(
                 matches!(r, Err(Refusal::NotCanonical | Refusal::Malformed(_))),
                 "{name}: {r:?}"
@@ -628,7 +553,7 @@ pub(crate) mod tests {
             let (bytes, sig) = signed(&m);
             assert!(
                 matches!(
-                    verify_and_parse(&bytes, &sig, &pubkey(1)),
+                    verify_and_parse(&bytes, &sig, &keys(1)),
                     Err(Refusal::Malformed(_))
                 ),
                 "{name}"

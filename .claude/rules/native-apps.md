@@ -132,9 +132,11 @@ Anything the app stores in the chat delegate must stay decodable by the web UI b
 
 When a pointer record names a generation newer than the WASM the app carries, the app stops writing and asks the user to update (`apps/river-app/src/rooms/generation.rs`).
 
-## The update key
+## The update keys
 
-The public key River's self-update trusts is committed in `apps/desktop/update-pubkey.hex` and compiled into each release build; `.github/workflows/release-desktop.yml` reads it into `RIVER_UPDATE_PUBKEY_HEX` for the Build step and the tag check compares the built binary's key with the file. The repository variable of that name is no longer used. Rotating the key is a new release: `update_tool keygen`, commit the public half by reviewed PR, keep the private half in `~/.freenet-signing` and 1Password. `build.rs` deliberately has no fallback to the file (tests and `apps/scripts/update-ci.sh` build with their own or no key).
+River's self-update trusts two sets of public keys, each Ed25519 plus ML-DSA-87: the release keys (`apps/desktop/update-keyset.hex`) and the offline recovery keys (`apps/desktop/update-recovery-keyset.hex`). An update must carry both signatures of one set. `.github/workflows/release-desktop.yml` passes both files to each release build and checks the built binary against them (`apps/desktop/packaging/update-keys.sh`). `build.rs` deliberately has no fallback to the files (tests and `apps/scripts/update-ci.sh` build with their own or no keys). `apps/desktop/update-pubkey.hex` is the release set's Ed25519 key alone: installs older than freenet/river#1161 check only that signature, `manifest.json.sig`, so it stays published. How trust works is in `apps/desktop/src/update/keys.rs` and `mod.rs`; replacing keys is in `apps/desktop/update-authority.toml`.
+
+The update path has one leg: the installed copy decides what it accepts, and no later release can fix a mistake in it. Never change `MANIFEST_DOMAIN`, `RECORD_DOMAIN`, the record's layout, or how the signatures are encoded, and run `apps/scripts/update-e2e.sh` with the last released source as the old River before releasing a change to `src/update/`.
 
 ## Discover rooms
 

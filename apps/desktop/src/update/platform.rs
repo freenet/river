@@ -150,7 +150,7 @@ impl Installer for Unsupported {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::manifest::tests::{NOW, manifest, pubkey, signed};
+    use crate::update::manifest::tests::{NOW, keys, manifest, signed};
     use crate::update::manifest::{Artifact, Trust, Verdict, evaluate, verify_and_parse};
 
     /// The keys a release manifest lists since Windows and macOS update themselves.
@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn a_manifest_for_three_platforms_offers_each_its_own_build() {
         let (bytes, sig) = three_platform_manifest();
-        let parsed = verify_and_parse(&bytes, &sig, &pubkey(1)).unwrap();
+        let parsed = verify_and_parse(&bytes, &sig, &keys(1)).unwrap();
         for key in KEYS {
             let verdict = evaluate(
                 &parsed,

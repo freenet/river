@@ -24,8 +24,15 @@ cleanup() { [[ -n "$server_pid" ]] && kill "$server_pid" 2>/dev/null; rm -rf "$w
 trap cleanup EXIT
 
 cargo build --locked -p river-desktop --example update_tool
-tool="$PWD/target/debug/examples/update_tool"
-"$tool" keygen "$work/priv" > "$work/pub"
+tool="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/update_tool"
+. scripts/test-update-keys.sh
+make_update_keys "$tool" "$work/keys"
+signers=(--key "$work/keys/priv" --pq-seed "$work/keys/pq" --keyset "$work/keys/keyset")
+files=(manifest.json manifest.json.sigset manifest.json.sig)
+times_of() { # dir
+    "$tool" times --keyset "$work/keys/keyset" --pubkey "$(cat "$work/keys/pub")" --manifest "$1/manifest.json" \
+        --sigset "$1/manifest.json.sigset" --sig "$1/manifest.json.sig"
+}
 script="$PWD/scripts/resign-update-manifest.sh"
 
 port=""
@@ -61,7 +68,7 @@ case "$1 $2" in
     "pr checks") echo "${GH_CHECKS:-[{\"name\":\"build\",\"bucket\":\"pass\"}]}" ;;
     "pr merge")
         b="$(cat "$state/branch")"
-        for f in manifest.json manifest.json.sig; do
+        for f in manifest.json manifest.json.sigset manifest.json.sig; do
             git --git-dir="$web" show "$b:hugo-site/static/river/update/stable/$f" > "$www/$f"
         done
         echo merged > "$state/merged" ;;
@@ -76,14 +83,14 @@ web_path=hugo-site/static/river/update/stable
 publish() { # released_at_days_ago expires_in_days [--no-web]
     rm -f "$work/www/"*
     printf 'artifact' > "$work/art.tar.gz"
-    "$tool" sign --key "$work/priv" --version 9.9.9 --sequence 5000 \
+    "$tool" sign "${signers[@]}" --version 9.9.9 --sequence 5000 \
         --released-at "$(( $(date +%s) - $1 * 86400 ))" --expires-in-days "$2" --out "$work/www" \
         --artifact "linux-x86_64=http://127.0.0.1:$port/River-9.9.9-linux-x86_64.tar.gz=$work/art.tar.gz" > /dev/null
     rm -rf "$work/web.git" "$work/web-src"
     git init --quiet -b main "$work/web-src"
     mkdir -p "$work/web-src/$web_path"
     if [[ "${3:-}" == "--no-web" ]]; then echo "{}" > "$work/web-src/$web_path/manifest.json"
-    else cp "$work/www/manifest.json" "$work/www/manifest.json.sig" "$work/web-src/$web_path/"; fi
+    else cp "${files[@]/#/$work/www/}" "$work/web-src/$web_path/"; fi
     git -C "$work/web-src" add -A
     git -C "$work/web-src" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit --quiet -m init
     git clone --quiet --bare "$work/web-src" "$work/web.git"
@@ -103,8 +110,8 @@ code=0
 run() { # extra env...
     rm -f "$work/mail" "$work/gh/"*
     set +e
-    env RESIGN_HOME="$work/home" RESIGN_TOOL="$tool" RESIGN_PUBKEY_FILE="$work/pub" \
-        RIVER_UPDATE_KEY="$work/priv" RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
+    env RESIGN_HOME="$work/home" RESIGN_TOOL="$tool" RESIGN_PUBKEY_FILE="$work/keys/pub" \
+        RESIGN_KEYSET_FILE="$work/keys/keyset" RIVER_UPDATE_PQ_SEED="$work/keys/pq" RIVER_UPDATE_KEY="$work/keys/priv" RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
         RESIGN_WEB_GIT="$work/web.git" RESIGN_GH="$work/bin/gh" RESIGN_SENDMAIL="$work/bin/sendmail" \
         RESIGN_ALERT=ci@example.invalid GH_PRS_FIXTURE="$work/no-prs.json" "$@" "$script" > "$work/out.log" 2>&1
     code=$?
@@ -130,9 +137,8 @@ moved = old.pop("expires_at") < new.pop("expires_at")
 print("yes" if moved and old == new else "no")
 EOF
 )"
-"$tool" verify --pubkey "$(cat "$work/pub")" --manifest "$work/home/dry-run/manifest.json" \
-    --sig "$work/home/dry-run/manifest.json.sig" > /dev/null && echo "ok   re-signed pair verifies" \
-    || { echo "FAIL re-signed pair does not verify"; fails=$((fails+1)); }
+times_of "$work/home/dry-run" > /dev/null && echo "ok   re-signed files verify" \
+    || { echo "FAIL re-signed files do not verify"; fails=$((fails+1)); }
 
 # An unsigned manifest whose expires_at would run a command if bash evaluated it.
 publish 1 30
@@ -140,6 +146,21 @@ python3 -I -c 'import json,sys; p=sys.argv[1]; m=json.load(open(p)); m["expires_
 run RESIGN_WITHIN_DAYS=40
 check "hostile unverified manifest: refused, mailed, no command run" \
     "$([[ $code -ne 0 && ! -e $work/PWNED ]] && [[ $(mailed "does not verify") == yes ]] && echo yes || echo no)"
+
+# With only the older signature live, the run must not make the post-quantum one for whoever put
+# the manifest there.
+publish 1 30
+rm "$work/www/manifest.json.sigset"
+run RESIGN_WITHIN_DAYS=40
+check "no live signature set: refused, mailed" "$([[ $code -ne 0 ]] && mailed "couldn't fetch")"
+publish 1 30
+"$tool" new-seed "$work/other-pq"
+"$tool" keyset --pubkey "$(cat "$work/keys/pub")" --pq-seed "$work/other-pq" > "$work/other-keyset"
+"$tool" sign --key "$work/keys/priv" --pq-seed "$work/other-pq" --keyset "$work/other-keyset" --version 9.9.9 \
+    --sequence 5000 --out "$work/www" \
+    --artifact "linux-x86_64=http://127.0.0.1:$port/River-9.9.9-linux-x86_64.tar.gz=$work/art.tar.gz" > /dev/null
+run RESIGN_WITHIN_DAYS=40
+check "signature set by another ML-DSA key: refused, mailed" "$([[ $code -ne 0 ]] && mailed "does not verify")"
 
 publish 40 30
 run
@@ -155,9 +176,9 @@ run RESIGN_WITHIN_DAYS=40 GH_PRS_FIXTURE="$work/prs.json"
 check "the 31st open PR changes the manifest: refused, mailed" "$([[ $code -ne 0 ]] && mailed "31 change the manifest")"
 
 publish 1 30
-old_expiry="$("$tool" times --pubkey "$(cat "$work/pub")" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig" | cut -d' ' -f1)"
+old_expiry="$(times_of "$work/www" | cut -d' ' -f1)"
 run RESIGN_WITHIN_DAYS=40
-new_live="$("$tool" times --pubkey "$(cat "$work/pub")" --manifest "$work/www/manifest.json" --sig "$work/www/manifest.json.sig")"
+new_live="$(times_of "$work/www")"
 check "publish end to end: merged, live copy verifies with the same sequence and a later expiry" \
     "$([[ $code -eq 0 && -e $work/gh/merged && ! -e $work/mail && ${new_live#* } == 5000 && ${new_live%% *} -gt $old_expiry ]] && grep -q "done: the live manifest verifies" "$work/out.log" && echo yes || echo no)"
 check "publish: checks waited for before a merge pinned to the pushed commit" \
@@ -181,11 +202,14 @@ check "a failed check: not merged, PR closed, mailed" \
 
 # Seen 5000 above; a live manifest with a lower sequence is an older release put back.
 rm -f "$work/www/"*; printf 'artifact' > "$work/art.tar.gz"
-"$tool" sign --key "$work/priv" --version 9.9.8 --sequence 4000 --out "$work/www" \
+"$tool" sign "${signers[@]}" --version 9.9.8 --sequence 4000 --out "$work/www" \
     --artifact "linux-x86_64=http://127.0.0.1:$port/River-9.9.8-linux-x86_64.tar.gz=$work/art.tar.gz" > /dev/null
 run
 check "a live sequence lower than seen before: mailed" "$([[ $code -ne 0 ]] && mailed "lower than 5000")"
 rm -f "$work/home/highest-sequence"
+
+run RIVER_UPDATE_PQ_SEED=/nonexistent/seed
+check "post-quantum seed missing: mailed every day, not only near expiry" "$([[ $code -ne 0 ]] && mailed "seed .* is not readable")"
 
 run RESIGN_TOOL=/nonexistent/update_tool
 check "update_tool missing: mailed every day, not only near expiry" "$([[ $code -ne 0 ]] && mailed "update_tool is missing")"

@@ -6,7 +6,7 @@
 # Runs the release-announcement manifest check against a local HTTP server standing in for
 # freenet.org and GitHub release downloads, with a throwaway signing key. Nothing reaches the
 # network. It checks that the script:
-#   - passes only when the live manifest verifies under update-pubkey.hex, is canonical JSON for
+#   - passes only when the live manifest verifies under the update keys (.sigset and .sig), is canonical JSON for
 #     the expected channel and version, is not expired, lists all three desktop platforms with
 #     reachable artifacts of the declared byte size, and has aged past its HTTP Cache-Control
 #     max-age / s-maxage (+ stale-while-revalidate) window since Last-Modified on both
@@ -40,8 +40,9 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 export CARGO_TARGET_DIR
 cargo build --locked -p river-desktop --example update_tool
 tool="$CARGO_TARGET_DIR/debug/examples/update_tool"
-"$tool" keygen "$work/priv" > "$work/pub"
-"$tool" keygen "$work/other-priv" > "$work/other-pub"
+. scripts/test-update-keys.sh
+make_update_keys "$tool" "$work/keys"
+make_update_keys "$tool" "$work/other-keys"
 script="$PWD/scripts/check-update-manifest.sh"
 
 mkdir -p "$work/www" "$work/stage"
@@ -223,23 +224,24 @@ printf 'linux-bytes' > "$work/www/River-linux.tar.gz"
 printf 'macos-bytes-12' > "$work/www/River-macos.zip"
 printf 'windows-bytes-123' > "$work/www/River-windows.zip"
 
-sign_release_into() { # out_dir version [key_file] [extra update_tool sign args...]
+sign_release_into() { # out_dir version [keys_dir] [extra update_tool sign args...]
     local out_dir="$1"
     local ver="$2"
-    local key="${3:-$work/priv}"
+    local keys="${3:-$work/keys}"
     shift $(( $# >= 3 ? 3 : 2 ))
     mkdir -p "$out_dir"
-    "$tool" sign --key "$key" --version "$ver" --out "$out_dir" \
+    "$tool" sign --key "$keys/priv" --pq-seed "$keys/pq" --keyset "$keys/keyset" --version "$ver" --out "$out_dir" \
         --artifact "linux-x86_64=http://127.0.0.1:$port/River-linux.tar.gz=$work/www/River-linux.tar.gz" \
         --artifact "macos-universal=http://127.0.0.1:$port/River-macos.zip=$work/www/River-macos.zip" \
         --artifact "windows-x86_64=http://127.0.0.1:$port/River-windows.zip=$work/www/River-windows.zip" \
         "$@" > /dev/null
 }
 
-sign_release() { # version [key_file] [extra update_tool sign args...]
+sign_release() { # version [keys_dir] [extra update_tool sign args...]
     sign_release_into "$work/stage" "$@"
     mv -f "$work/stage/manifest.json" "$work/www/manifest.json"
     mv -f "$work/stage/manifest.json.sig" "$work/www/manifest.json.sig"
+    mv -f "$work/stage/manifest.json.sigset" "$work/www/manifest.json.sigset"
 }
 
 reset_seq=0
@@ -290,7 +292,10 @@ run_check() { # [ENV=val ...] -- [script args...]
     [[ "${1:-}" == "--" ]] && shift
     set +e
     env RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
-        RIVER_UPDATE_PUBKEY_FILE="$work/pub" \
+        RIVER_UPDATE_PUBKEY_FILE="$work/keys/pub" \
+        RIVER_UPDATE_KEYSET_FILE="$work/keys/keyset" \
+        RIVER_UPDATE_RECOVERY_KEYSET_FILE="$work/keys/recovery-keyset" \
+        RIVER_UPDATE_TOOL="$tool" \
         RIVER_ALLOW_LOOPBACK_HTTP=1 \
         "${env_args[@]}" \
         "$script" "$@" > "$work/out.log" 2>&1
@@ -391,6 +396,10 @@ set_headers '{"date": now, "last_modified": now - 700, "cache_control": "max-age
 run_check -- 9.9.9
 expect_fail "newer Last-Modified on .sig still waits out max-age" 1 "cache|max-age"
 
+set_headers '{"date": now, "last_modified": now - 700, "cache_control": "max-age=600", "files": {"/manifest.json.sigset": {"last_modified": now - 100}}}'
+run_check -- 9.9.9
+expect_fail "newer Last-Modified on .sigset still waits out max-age" 1 "cache|max-age"
+
 set_headers '{"date": now - 500, "last_modified": now - 605, "cache_control": "max-age=600"}'
 run_check -- 9.9.9
 expect_fail "server Date only 105s past Last-Modified prevents fast local clock bypass" 1 "cache|max-age"
@@ -430,9 +439,23 @@ else
     fails=$((fails + 1))
 fi
 
-sign_release 9.9.9 "$work/other-priv"
+sign_release 9.9.9 "$work/other-keys"
 run_check -- 9.9.9
 expect_fail "manifest signed by wrong key refused" 1 "signature|verify"
+
+# The older signature is right and the signature set is another release's, altered or missing.
+sign_release 9.9.9 "$work/other-keys"
+cp "$work/www/manifest.json.sigset" "$work/other.sigset"
+sign_release 9.9.9
+cp "$work/other.sigset" "$work/www/manifest.json.sigset"
+run_check -- 9.9.9
+expect_fail "signature set by other keys refused although .sig verifies" 1 "sigset did not verify"
+rm "$work/www/manifest.json.sigset"
+run_check -- 9.9.9
+expect_fail "missing signature set refused although .sig verifies" 1 "manifest.json.sigset.*404"
+sign_release 9.9.9
+run_check RIVER_UPDATE_KEYSET_FILE=/dev/null -- --wait --timeout 30 9.9.9
+expect_fail "unusable key set file fails fast with exit 2" 2 "invalid key set"
 
 # Signed non-canonical JSON (pretty whitespace signed by the real trusted key).
 sign_release 9.9.9
@@ -444,7 +467,7 @@ tmp = p + ".tmp"
 open(tmp, "w", encoding="utf-8").write(json.dumps(m, indent=2))
 os.replace(tmp, p)
 ' "$work/www/manifest.json"
-raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
+raw_ed25519_sign "$work/keys/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
 expect_fail "signed non-canonical JSON refused" 1 "canonical"
 
@@ -459,7 +482,7 @@ tmp = p + ".tmp"
 open(tmp, "wb").write(json.dumps(m, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 os.replace(tmp, p)
 ' "$work/www/manifest.json"
-raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
+raw_ed25519_sign "$work/keys/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
 expect_fail "trailing newline in manifest version field refused" 1 "malformed version"
 
@@ -473,32 +496,33 @@ tmp = p + ".tmp"
 open(tmp, "wb").write(json.dumps(m, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 os.replace(tmp, p)
 ' "$work/www/manifest.json"
-raw_ed25519_sign "$work/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
+raw_ed25519_sign "$work/keys/priv" "$work/www/manifest.json" "$work/www/manifest.json.sig"
 run_check -- 9.9.9
 expect_fail "trailing newline in manifest min_supported field refused" 1 "malformed version"
 
 # Expired manifest signed by the real key.
 now_s="$(date +%s)"
-sign_release 9.9.9 "$work/priv" --released-at "$((now_s - 40 * 86400))" --expires-in-days 30
+sign_release 9.9.9 "$work/keys" --released-at "$((now_s - 40 * 86400))" --expires-in-days 30
 run_check -- 9.9.9
 expect_fail "expired manifest refused" 1 "expired"
 
 # Future-dated manifest (>24h ahead) signed by the real key.
-sign_release 9.9.9 "$work/priv" --released-at "$((now_s + 2 * 86400))"
+sign_release 9.9.9 "$work/keys" --released-at "$((now_s + 2 * 86400))"
 run_check -- 9.9.9
 expect_fail "future released_at (>24h) refused" 1 "future"
 
 # Wrong channel signed by the real key.
-sign_release 9.9.9 "$work/priv" --channel beta
+sign_release 9.9.9 "$work/keys" --channel beta
 run_check -- 9.9.9
 expect_fail "wrong channel refused" 1 "channel"
 
 # Missing one of the three desktop platforms, signed by the real key.
-"$tool" sign --key "$work/priv" --version 9.9.9 --out "$work/stage" \
+"$tool" sign --key "$work/keys/priv" --pq-seed "$work/keys/pq" --keyset "$work/keys/keyset" --version 9.9.9 --out "$work/stage" \
     --artifact "linux-x86_64=http://127.0.0.1:$port/River-linux.tar.gz=$work/www/River-linux.tar.gz" \
     --artifact "windows-x86_64=http://127.0.0.1:$port/River-windows.zip=$work/www/River-windows.zip" > /dev/null
 mv -f "$work/stage/manifest.json" "$work/www/manifest.json"
 mv -f "$work/stage/manifest.json.sig" "$work/www/manifest.json.sig"
+mv -f "$work/stage/manifest.json.sigset" "$work/www/manifest.json.sigset"
 run_check -- 9.9.9
 expect_fail "manifest missing macos-universal refused" 1 "macos-universal"
 
@@ -550,6 +574,9 @@ sys.argv = [
     "0",
     "30",
     "5",
+    "update_tool",
+    "keyset",
+    "recovery-keyset",
 ]
 exec(compile(py_code, "check-update-manifest.py", "exec"), ns)
 parse_origin = ns["parse_origin"]
@@ -653,7 +680,10 @@ sign_release 9.9.9
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600"}'
 set +e
 timeout 5 env RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
-    RIVER_UPDATE_PUBKEY_FILE="$work/pub" \
+    RIVER_UPDATE_PUBKEY_FILE="$work/keys/pub" \
+        RIVER_UPDATE_KEYSET_FILE="$work/keys/keyset" \
+        RIVER_UPDATE_RECOVERY_KEYSET_FILE="$work/keys/recovery-keyset" \
+        RIVER_UPDATE_TOOL="$tool" \
     RIVER_ALLOW_LOOPBACK_HTTP=1 \
     "$script" --wait --interval 5 --timeout 30 9.9.8 > "$work/out.log" 2>&1
 code=$?
@@ -663,7 +693,10 @@ expect_fail "--wait fails fast when verified live manifest is already newer" 1 "
 set_headers '{"date": now, "last_modified": now - 605, "cache_control": "max-age=600", "files": {"/manifest.json": {"drip_delay_ms": 150, "drip_max_bytes": 45}}}'
 set +e
 timeout 5 env RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
-    RIVER_UPDATE_PUBKEY_FILE="$work/pub" \
+    RIVER_UPDATE_PUBKEY_FILE="$work/keys/pub" \
+        RIVER_UPDATE_KEYSET_FILE="$work/keys/keyset" \
+        RIVER_UPDATE_RECOVERY_KEYSET_FILE="$work/keys/recovery-keyset" \
+        RIVER_UPDATE_TOOL="$tool" \
     RIVER_ALLOW_LOOPBACK_HTTP=1 \
     "$script" --wait --interval 1 --timeout 2 9.9.9 > "$work/out.log" 2>&1
 code=$?
@@ -691,7 +724,8 @@ set_headers '{
             "cache_control": "max-age=600",
             "serve_from": {
                 "/manifest.json": "v998/manifest.json",
-                "/manifest.json.sig": "v998/manifest.json.sig"
+                "/manifest.json.sig": "v998/manifest.json.sig",
+                "/manifest.json.sigset": "v998/manifest.json.sigset"
             }
         },
         {
@@ -701,7 +735,8 @@ set_headers '{
             "cache_control": "max-age=4",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v998/manifest.json.sig"
+                "/manifest.json.sig": "v998/manifest.json.sig",
+                "/manifest.json.sigset": "v998/manifest.json.sigset"
             }
         },
         {
@@ -711,7 +746,8 @@ set_headers '{
             "cache_control": "max-age=4",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v999/manifest.json.sig"
+                "/manifest.json.sig": "v999/manifest.json.sig",
+                "/manifest.json.sigset": "v999/manifest.json.sigset"
             }
         },
         {
@@ -720,7 +756,8 @@ set_headers '{
             "cache_control": "max-age=4",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v999/manifest.json.sig"
+                "/manifest.json.sig": "v999/manifest.json.sig",
+                "/manifest.json.sigset": "v999/manifest.json.sigset"
             }
         }
     ]
@@ -739,7 +776,8 @@ set_headers '{
             "cache_control": "max-age=3",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v998/manifest.json.sig"
+                "/manifest.json.sig": "v998/manifest.json.sig",
+                "/manifest.json.sigset": "v998/manifest.json.sigset"
             }
         },
         {
@@ -749,7 +787,8 @@ set_headers '{
             "cache_control": "max-age=3",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v999/manifest.json.sig"
+                "/manifest.json.sig": "v999/manifest.json.sig",
+                "/manifest.json.sigset": "v999/manifest.json.sigset"
             }
         },
         {
@@ -758,7 +797,8 @@ set_headers '{
             "cache_control": "max-age=3",
             "serve_from": {
                 "/manifest.json": "v999/manifest.json",
-                "/manifest.json.sig": "v999/manifest.json.sig"
+                "/manifest.json.sig": "v999/manifest.json.sig",
+                "/manifest.json.sigset": "v999/manifest.json.sigset"
             }
         }
     ]

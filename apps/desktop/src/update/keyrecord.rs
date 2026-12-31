@@ -2,6 +2,10 @@
 //! withdrawn (freenet/river#927). The design and its limits are in `# Trust` in [`super`];
 //! `update-authority.toml` is the trust anchor and says how to publish a record.
 //!
+//! The record has room for one Ed25519 key and is signed with Ed25519, so it replaces only that
+//! half of the release key set, or withdraws the set. Replacing the ML-DSA half takes the
+//! update-keys record ([`super::keys::KeysRecord`]).
+//!
 //! This module is the only place that decides what a served record means. It judges a record
 //! with freenet-migrate's [`PointerResolver`] against a floor rebuilt from the record the last
 //! check kept, as `apps/river-app/src/rooms/generation.rs` does for its own records.
@@ -10,8 +14,21 @@ use ed25519_dalek::VerifyingKey;
 use freenet_migrate::{PointerFloor, PointerOutcome, PointerRecord, PointerResolver};
 use river_app::KeyRecord;
 
+use super::keys::usable_ed25519 as usable_key;
+
 /// The compiled-in trust anchor.
 pub const AUTHORITY_TOML: &str = include_str!("../../update-authority.toml");
+
+/// `keys_version` in [`AUTHORITY_TOML`]: the record version that the key sets compiled into this
+/// build stand for. (A test checks it is there.)
+pub fn shipped_keys_version() -> u32 {
+    AUTHORITY_TOML
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|t| t.get("keys_version")?.as_integer())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
 
 const AUTHOR_VK_PREFIX: &str = "river:v1:vk:";
 
@@ -19,10 +36,6 @@ const AUTHOR_VK_PREFIX: &str = "river:v1:vk:";
 pub const DAMAGED: &str = "River's note of its update key is damaged, so River will not update \
      itself until it can read the current key record from your Freenet node. If this stays, \
      delete update-state.json in River's data folder (reinstalling does not remove it)";
-
-/// What a withdrawn key says.
-pub const WITHDRAWN: &str = "River's update key was withdrawn, so River will not update itself. \
-     Download a new build from https://freenet.org/river/#desktop";
 
 /// Who signs the record, and which record it is.
 #[derive(Debug, Clone)]
@@ -99,14 +112,6 @@ impl Authority {
     pub fn pointer_id(&self) -> [u8; 32] {
         self.pointer_id
     }
-}
-
-/// Whether `key` may verify manifests: a canonical point that is not weak (a small-order key
-/// verifies forged signatures) and not all zero (the placeholder, which is also the tombstone).
-pub fn usable_key(key: &[u8; 32]) -> bool {
-    !super::is_placeholder(key)
-        && VerifyingKey::from_bytes(key).is_ok_and(|k| !k.is_weak())
-        && freenet_migrate::is_canonical_field_element(key)
 }
 
 /// The floor a kept record gives, or `None` when the text is not a record `authority` signed
@@ -188,6 +193,15 @@ pub fn effective(authority: Option<&Authority>, kept: Option<&str>) -> Effective
         Base::Floor(floor) => floor
             .code_hash()
             .map_or(Effective::Compiled, Effective::Key),
+    }
+}
+
+/// The version of the record in force, on the line it shares with the update-keys record; `None`
+/// when no record is known or the kept one is damaged.
+pub fn version(authority: Option<&Authority>, kept: Option<&str>) -> Option<u32> {
+    match base(authority?, kept) {
+        Base::Floor(floor) => Some(floor.version()),
+        Base::Nothing | Base::Damaged => None,
     }
 }
 
@@ -485,13 +499,6 @@ pub(crate) mod tests {
             judge(&a, None, &KeyRecord::State(hex::decode(pin).unwrap())),
             None
         );
-        if let Some(env) = option_env!("RIVER_UPDATE_PUBKEY_HEX") {
-            assert_eq!(
-                hex::encode(file_key()),
-                env,
-                "the pin and the build's key differ"
-            );
-        }
     }
 
     fn file_key() -> [u8; 32] {

@@ -1,30 +1,15 @@
 // Test code stamps arbitrary times; the rule is for what production signs (freenet/river#971).
 #![allow(clippy::disallowed_methods)]
-//! The update key River's releases trust is committed in `update-pubkey.hex` and compiled in
-//! by the release workflow. These tests fail a pull request that breaks either half.
+//! The update keys River's releases trust are committed in `update-keyset.hex` and
+//! `update-recovery-keyset.hex` and compiled in by the release workflow. These tests fail a pull
+//! request that breaks the workflow's half; `src/update/committed_keys.rs` tests the files.
 
-const KEY_FILE: &str = include_str!("../update-pubkey.hex");
 const WORKFLOW: &str = include_str!("../../../.github/workflows/release-desktop.yml");
 
+/// Every release job that builds river-desktop reads the committed key sets into the build's
+/// environment before it builds, and compares the binary with the same files after.
 #[test]
-fn the_committed_update_key_is_a_real_key() {
-    let key = KEY_FILE.replace("\r\n", "\n");
-    let key = key.strip_suffix('\n').unwrap_or(&key);
-    assert_eq!(key.len(), 64, "update-pubkey.hex must hold 64 hex digits");
-    assert!(
-        key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-        "update-pubkey.hex must be lowercase hex"
-    );
-    assert!(
-        key.bytes().any(|b| b != b'0'),
-        "update-pubkey.hex is the all-zero placeholder key"
-    );
-}
-
-/// Every release job that builds river-desktop reads the committed key into the build's
-/// environment before it builds, and the tag check compares against the same file.
-#[test]
-fn every_release_build_job_reads_the_committed_key() {
+fn every_release_build_job_uses_the_committed_keys() {
     let wf = WORKFLOW.replace("\r\n", "\n");
     let jobs = wf.split("\njobs:\n").nth(1).expect("a jobs: section");
     let mut checked = 0;
@@ -43,21 +28,23 @@ fn every_release_build_job_reads_the_committed_key() {
             continue;
         };
         let name = job.lines().nth(1).unwrap_or("").trim();
-        let read = job
-            .find("desktop/update-pubkey.hex")
-            .unwrap_or_else(|| panic!("{name} never reads update-pubkey.hex"));
-        assert!(read < build, "{name} reads the key after it builds");
         let export = job
-            .find("RIVER_UPDATE_PUBKEY_HEX=$key\" >> \"$GITHUB_ENV\"")
-            .unwrap_or_else(|| panic!("{name} does not export the key to the build"));
-        assert!(export < build, "{name} exports the key after it builds");
+            .find("run: bash desktop/packaging/update-keys.sh export\n")
+            .unwrap_or_else(|| panic!("{name} never reads the update keys"));
+        assert!(export < build, "{name} reads the keys after it builds");
+        let checks = [
+            "check target/release/river\n",
+            "contains target/x86_64-apple-darwin/release/river\n",
+        ];
         assert!(
-            job[build..].contains("expected=$(cat desktop/update-pubkey.hex)"),
-            "{name}: the tag check must compare with the committed file"
+            checks
+                .iter()
+                .any(|c| job[build..].contains(&format!("update-keys.sh {c}"))),
+            "{name} does not check the keys in the binary it built"
         );
         assert!(
-            !job.contains("vars.RIVER_UPDATE_PUBKEY_HEX"),
-            "{name} must not take the key from a repository variable"
+            !job.contains("RIVER_UPDATE_"),
+            "{name} must take the keys from the committed files alone"
         );
         checked += 1;
     }

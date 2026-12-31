@@ -25,6 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 ed25519-dalek = "2"
+# The hybrid signatures on updates (src/update/keys.rs). Installed copies keep the decoder they
+# shipped with: tests/update_key_file.rs verifies a fixture signed with the real keys, so a
+# version that reads or checks signatures differently fails there.
+freenet-crypto = { version = "0.1", default-features = false }
 # The update-key record (src/update/keyrecord.rs): the same versions river-app uses.
 freenet-migrate = "0.8"
 bs58 = "0.5"
@@ -77,6 +81,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # The Start menu shortcut (src/winstall/imp.rs): IShellLink is a COM interface, which windows-sys
 # does not wrap. Already in the lockfile, through the toast stack.
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+# build.rs checks the update key sets it compiles in.
+[build-dependencies]
+freenet-crypto = { version = "0.1", default-features = false }
+hex = "0.4"
 
 # Icon and version resource for river.exe (build.rs). Windows only, so Linux and macOS builds
 # never compile it.

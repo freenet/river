@@ -11,13 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 
+use super::keys::MANIFEST_DOMAIN;
+use super::keys::tests::{RECOVERY, key_set, keys_record, sigset};
 use super::linux::LinuxInstaller;
 use super::linux::tests::tarball;
-use super::manifest::tests::{NOW, key, pubkey};
-use super::manifest::{Artifact, FORMAT, Manifest, Trust, signed_bytes};
+use super::manifest::tests::{NOW, keys, sign};
+use super::manifest::{Artifact, FORMAT, Manifest, Trust};
 use super::testserver::{Ports, Reply, TestServer};
 use super::*;
 
@@ -85,7 +87,7 @@ impl Rig {
         Updater::new(
             Config {
                 manifest_url: manifest_url.to_string(),
-                pubkey: pubkey(seed),
+                keys: compiled(seed),
                 data_dir: self.data.path().to_path_buf(),
                 running: parse_version(running).unwrap(),
                 channel: "stable".into(),
@@ -123,6 +125,16 @@ impl Rig {
     }
 }
 
+/// A build whose release keys are Ed25519 seed `seed` with ML-DSA seed 1, and the test recovery
+/// keys.
+fn compiled(seed: u8) -> CompiledKeys {
+    CompiledKeys {
+        version: 0,
+        release: Some(key_set(seed, 1)),
+        recovery: Some(key_set(RECOVERY, RECOVERY)),
+    }
+}
+
 fn platform() -> &'static str {
     LinuxInstaller::at(PathBuf::new())
         .platform_key()
@@ -133,8 +145,10 @@ struct Release {
     version: &'static str,
     sequence: u64,
     binary: Vec<u8>,
-    /// Which key signs the manifest.
+    /// Which Ed25519 key signs the manifest.
     signer: u8,
+    /// Which ML-DSA key does.
+    pq: u8,
     released_at: u64,
     expires_at: u64,
 }
@@ -146,6 +160,7 @@ impl Release {
             sequence,
             binary,
             signer: 1,
+            pq: 1,
             released_at: NOW - 100,
             expires_at: NOW + 100_000,
         }
@@ -183,12 +198,9 @@ impl Release {
     fn publish(&self, server: &TestServer) {
         let artifact = self.artifact();
         let manifest = self.manifest(server, &artifact).canonical_bytes();
-        let sig = key(self.signer)
-            .sign(&signed_bytes(&manifest))
-            .to_bytes()
-            .to_vec();
+        let sig = sigset(self.signer, self.pq, MANIFEST_DOMAIN, &manifest);
         server.set("/manifest.json", Reply::Body(manifest));
-        server.set("/manifest.json.sig", Reply::Body(sig));
+        server.set("/manifest.json.sigset", Reply::Body(sig));
         server.set(
             &format!("/river-{}.tar.gz", self.version),
             Reply::Body(artifact),
@@ -355,7 +367,7 @@ fn hostile_servers_and_manifests_are_refused_and_change_nothing() {
     // Unsigned: the signature file is missing.
     let rig = Rig::new();
     good.publish(&server);
-    server.set("/manifest.json.sig", Reply::Status(404));
+    server.set("/manifest.json.sigset", Reply::Status(404));
     assert!(
         rig.updater("0.1.0", &url, 1)
             .check(&KeyRecord::Unavailable)
@@ -651,13 +663,13 @@ fn two_applies_cannot_run_at_once() {
 }
 
 #[test]
-fn the_placeholder_key_is_recognised_and_trusts_nothing() {
-    assert!(is_placeholder(&PLACEHOLDER_PUBKEY));
-    assert!(!is_placeholder(&pubkey(1)));
-    // Built without an override, the key in this binary is the placeholder.
-    if option_env!("RIVER_UPDATE_PUBKEY_HEX").is_none() {
-        assert!(is_placeholder(&super::pubkey()));
+fn a_build_with_no_keys_trusts_nothing() {
+    // Built without the key sets in the environment, this binary has none.
+    if option_env!("RIVER_UPDATE_KEYSET_HEX").is_none() {
+        assert!(CompiledKeys::shipped().release.is_none());
     }
+    assert!(CompiledKeys::default().is_empty());
+    assert!(!compiled(1).is_empty());
 }
 
 /// River installs and starts the node without turning off the node's own auto-update, which
@@ -793,10 +805,10 @@ fn a_signature_that_lags_the_manifest_is_fetched_again_once() {
     let r = Release::new("0.2.0", 10, healthy("0.2.0"));
     r.publish(&server);
     let good = r.manifest(&server, &r.artifact()).canonical_bytes();
-    let good_sig = key(1).sign(&signed_bytes(&good)).to_bytes().to_vec();
+    let good_sig = sign(1, &good);
     // The first signature fetch is the old one (another key), the second is right.
     server.set(
-        "/manifest.json.sig",
+        "/manifest.json.sigset",
         Reply::Then(
             Box::new(Reply::Body(vec![9; 64])),
             Box::new(Reply::Body(good_sig)),
@@ -807,18 +819,18 @@ fn a_signature_that_lags_the_manifest_is_fetched_again_once() {
         u.check(&KeyRecord::Unavailable)
             .expect("one retry covers CDN skew"),
     );
-    assert_eq!(server.hits("/manifest.json.sig"), 2);
+    assert_eq!(server.hits("/manifest.json.sigset"), 2);
     // A signature that stays wrong is still refused, after one retry only.
     let rig = Rig::new();
-    server.set("/manifest.json.sig", Reply::Body(vec![9; 64]));
-    let before = server.hits("/manifest.json.sig");
+    server.set("/manifest.json.sigset", Reply::Body(vec![9; 64]));
+    let before = server.hits("/manifest.json.sigset");
     assert!(
         rig.updater("0.1.0", &server.url("/manifest.json"), 1)
             .check(&KeyRecord::Unavailable)
             .unwrap_err()
             .contains("signature")
     );
-    assert_eq!(server.hits("/manifest.json.sig") - before, 2);
+    assert_eq!(server.hits("/manifest.json.sigset") - before, 2);
 }
 
 #[test]
@@ -829,7 +841,7 @@ fn an_unconfigured_build_refuses_to_update() {
     let rig = Rig::new();
     let placeholder = |rig: &Rig| {
         let mut u = rig.updater("0.1.0", &server.url("/manifest.json"), 1);
-        u.cfg.pubkey = PLACEHOLDER_PUBKEY;
+        u.cfg.keys = CompiledKeys::default();
         u
     };
     let u = placeholder(&rig);
@@ -844,7 +856,7 @@ fn an_unconfigured_build_refuses_to_update() {
     rig.assert_untouched("placeholder key");
     // Through the app's host too.
     use river_app::{UpdateHost, UpdateSupport};
-    let host = host::DesktopUpdate::with_parts(placeholder(&rig), PLACEHOLDER_PUBKEY);
+    let host = host::DesktopUpdate::with_parts(placeholder(&rig));
     assert!(host.check(KeyRecord::Unavailable).is_err());
     assert!(matches!(host.support(), UpdateSupport::Unavailable(_)));
     assert!(host.restart().is_err());
@@ -1348,7 +1360,7 @@ fn a_restart_lets_go_of_the_lock_so_the_next_update_can_start() {
     let u = rig.updater("0.1.0", &server.url("/manifest.json"), 1);
     offer(u.check(&KeyRecord::Unavailable).unwrap());
     u.download(&mut |_, _| {}).unwrap();
-    let host = host::DesktopUpdate::with_parts(u, pubkey(1));
+    let host = host::DesktopUpdate::with_parts(u);
     host.restart_without_exiting(&[]).unwrap();
     assert!(
         Lock::take(&rig.data.path().join("update/apply.lock")).is_ok(),
@@ -1381,10 +1393,8 @@ fn a_launch_that_only_shows_the_other_river_releases_the_updater_and_is_not_coun
         crate::single::acquire(config.path(), None).unwrap(),
         crate::single::Start::Running { asked: true }
     ));
-    let new = host::DesktopUpdate::with_parts(
-        rig.updater("0.2.0", &server.url("/manifest.json"), 1),
-        pubkey(1),
-    );
+    let new =
+        host::DesktopUpdate::with_parts(rig.updater("0.2.0", &server.url("/manifest.json"), 1));
 
     // Run by hand (no handshake): nothing is confirmed and nothing is counted.
     new.second_launch(None);
@@ -1745,7 +1755,7 @@ mod key_record {
             fs::read(&staged.signature).unwrap(),
         );
         assert!(
-            manifest::verify_and_parse(&manifest, &sig, &pubkey(2)).is_ok(),
+            manifest::verify_and_parse(&manifest, &sig, &keys(2)).is_ok(),
             "the staged build was replaced by the one the new key signed"
         );
     }
@@ -1789,7 +1799,7 @@ mod key_record {
         let server = ports.serve(vec![]);
         let rig = Rig::new();
         release_signed_by(&server, 1);
-        let u = host::DesktopUpdate::with_parts(rotating(&rig, &server), pubkey(1));
+        let u = host::DesktopUpdate::with_parts(rotating(&rig, &server));
         // The node says the key was withdrawn: the CLI path refuses, with no GUI check first.
         let src: Arc<dyn river_app::KeyRecordSource> =
             Arc::new(Serves(KeyRecord::State(record(1, [0; 32]))));
@@ -1844,5 +1854,213 @@ mod key_record {
         );
         release_signed_by(&server, 2);
         offered(u.check(&KeyRecord::Unavailable));
+    }
+}
+
+// ---- both signatures, the recovery keys and the update-keys record (freenet/river#1161) ----
+
+mod hybrid {
+    use super::*;
+    use crate::update::keyrecord::tests::{authority, key_of, record};
+
+    fn publish(server: &TestServer, signer: u8, pq: u8) {
+        Release {
+            signer,
+            pq,
+            ..Release::new("0.2.0", 10, healthy("0.2.0"))
+        }
+        .publish(server);
+    }
+
+    fn serve_record(server: &TestServer, bytes: Vec<u8>) {
+        server.set("/manifest.json.keys", Reply::Body(bytes));
+    }
+
+    fn updater(rig: &Rig, server: &TestServer) -> Updater {
+        let mut u = rig.updater("0.1.0", &server.url("/manifest.json"), 1);
+        u.cfg.key_authority = Some(authority());
+        u
+    }
+
+    fn check(u: &Updater) -> Result<Offer, String> {
+        u.check(&KeyRecord::Unavailable).map(offer)
+    }
+
+    #[test]
+    fn one_good_signature_of_the_two_is_not_enough() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        for (signer, pq) in [(1, 2), (2, 1), (1, RECOVERY), (RECOVERY, 1)] {
+            publish(&server, signer, pq);
+            let err = check(&u).unwrap_err();
+            assert!(err.contains("signature"), "{signer}/{pq}: {err}");
+        }
+        // Only the signature older installs read, however genuine.
+        publish(&server, 1, 1);
+        server.set("/manifest.json.sigset", Reply::Status(404));
+        assert!(check(&u).unwrap_err().contains("signatures"));
+        rig.assert_untouched("half-signed");
+        assert_eq!(state::load(rig.data.path()).highest_sequence, 0);
+    }
+
+    #[test]
+    fn the_recovery_keys_update_an_install_whatever_happened_to_the_release_keys() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        // Untouched, withdrawn by the pointer record, withdrawn by the update-keys record.
+        for case in 0..3 {
+            let rig = Rig::new();
+            let u = updater(&rig, &server);
+            publish(&server, 1, 1);
+            let told = if case == 1 {
+                KeyRecord::State(record(1, [0; 32]))
+            } else {
+                KeyRecord::Unavailable
+            };
+            if case == 2 {
+                serve_record(&server, keys_record(RECOVERY, 1, None));
+            }
+            if case > 0 {
+                assert!(u.check(&told).unwrap_err().contains("withdrawn"), "{case}");
+            }
+            publish(&server, RECOVERY, RECOVERY);
+            check(&u).unwrap();
+            u.download(&mut |_, _| {}).unwrap();
+            u.apply().unwrap();
+            assert_eq!(rig.installed(), healthy("0.2.0"), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_record_replaces_both_release_keys_and_is_kept() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        publish(&server, 3, 4);
+        assert!(check(&updater(&rig, &server)).is_err());
+        serve_record(&server, keys_record(RECOVERY, 2, Some(key_set(3, 4))));
+        check(&updater(&rig, &server)).unwrap();
+        // Gone, older or forged: the kept one stands, and the old keys stay out.
+        for served in [
+            Reply::Status(404),
+            Reply::Body(keys_record(RECOVERY, 1, Some(key_set(1, 1)))),
+            Reply::Body(keys_record(RECOVERY, 2, Some(key_set(1, 1)))),
+            Reply::Body(keys_record(1, 9, Some(key_set(1, 1)))),
+            Reply::Body(b"junk".to_vec()),
+        ] {
+            server.set("/manifest.json.keys", served);
+            publish(&server, 1, 1);
+            assert!(check(&updater(&rig, &server)).is_err());
+            publish(&server, 3, 4);
+            check(&updater(&rig, &server)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_build_ignores_a_record_no_newer_than_its_own_keys() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        // Kept by an older build, which this one (keys of version 5) replaced.
+        serve_record(&server, keys_record(RECOVERY, 5, Some(key_set(3, 4))));
+        publish(&server, 3, 4);
+        check(&updater(&rig, &server)).unwrap();
+        let mut u = updater(&rig, &server);
+        u.cfg.keys.version = 5;
+        assert!(check(&u).is_err());
+        publish(&server, 1, 1);
+        check(&u).unwrap();
+    }
+
+    /// The pointer record is signed with Ed25519 alone, so whoever forges one must gain nothing:
+    /// it can take the Ed25519 key away or replace it, never supply the ML-DSA key.
+    #[test]
+    fn the_pointer_record_cannot_replace_the_post_quantum_key() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        publish(&server, 2, 2);
+        let named = KeyRecord::State(record(9, key_of(2)));
+        assert!(u.check(&named).unwrap_err().contains("signature"));
+        // Nor lift a withdrawal the recovery keys signed.
+        serve_record(&server, keys_record(RECOVERY, 8, None));
+        publish(&server, 2, 1);
+        assert!(check(&u).unwrap_err().contains("withdrawn"));
+    }
+
+    #[test]
+    fn the_newer_of_the_two_records_names_the_ed25519_key() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        serve_record(&server, keys_record(RECOVERY, 2, Some(key_set(3, 4))));
+        // An older pointer record changes nothing; a newer one replaces the Ed25519 key.
+        publish(&server, 3, 4);
+        offer(u.check(&KeyRecord::State(record(1, key_of(5)))).unwrap());
+        publish(&server, 5, 4);
+        offer(u.check(&KeyRecord::State(record(3, key_of(5)))).unwrap());
+        // A newer pointer withdrawal stops both, until a newer update-keys record.
+        let gone = KeyRecord::State(record(4, [0; 32]));
+        assert!(u.check(&gone).unwrap_err().contains("withdrawn"));
+        serve_record(&server, keys_record(RECOVERY, 5, Some(key_set(6, 7))));
+        publish(&server, 6, 7);
+        check(&u).unwrap();
+    }
+
+    #[test]
+    fn a_build_staged_before_the_keys_were_replaced_is_refused_at_apply() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        publish(&server, 1, 1);
+        check(&u).unwrap();
+        u.download(&mut |_, _| {}).unwrap();
+        serve_record(&server, keys_record(RECOVERY, 1, Some(key_set(3, 4))));
+        assert!(check(&u).is_err());
+        assert_eq!(u.staged_version(), None);
+        assert!(u.apply().unwrap_err().contains("signature"));
+        rig.assert_untouched("replaced keys");
+    }
+
+    /// A kept record that no longer verifies is no record, as after deleting the file; the next
+    /// check reads the published one again.
+    #[test]
+    fn a_damaged_kept_record_is_read_again() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        state::modify(rig.data.path(), |st| st.keys_record = Some("zz".into())).unwrap();
+        publish(&server, 1, 1);
+        check(&u).unwrap();
+        serve_record(&server, keys_record(RECOVERY, 1, Some(key_set(3, 4))));
+        publish(&server, 3, 4);
+        check(&u).unwrap();
+    }
+
+    /// Until a record is kept, the file stays one that the build before this can write, so a
+    /// rollback to it can still update.
+    #[test]
+    fn the_state_file_is_newer_only_once_a_record_is_kept() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        let raw = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(state::path(rig.data.path())).unwrap()).unwrap()
+        };
+        publish(&server, 1, 1);
+        check(&u).unwrap();
+        assert_eq!(raw()["schema"], 2);
+        assert!(raw().get("keys_record").is_none());
+        serve_record(&server, keys_record(RECOVERY, 1, Some(key_set(1, 1))));
+        check(&u).unwrap();
+        assert_eq!(raw()["schema"], 3);
+        assert!(raw()["keys_record"].is_string());
     }
 }

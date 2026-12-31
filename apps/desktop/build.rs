@@ -6,6 +6,8 @@
 /// fails the build instead of becoming "no key" (a build that silently cannot update).
 fn check_update_settings() {
     for var in [
+        "RIVER_UPDATE_KEYSET_HEX",
+        "RIVER_UPDATE_RECOVERY_KEYSET_HEX",
         "RIVER_UPDATE_PUBKEY_HEX",
         "RIVER_UPDATE_MIN_VERSION",
         "RIVER_UPDATE_MIN_SEQUENCE",
@@ -14,18 +16,22 @@ fn check_update_settings() {
     }
     // An empty value is unset: an undefined `${{ vars.X }}` in a workflow expands to "".
     let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    if let Some(key) = set("RIVER_UPDATE_PUBKEY_HEX") {
-        let valid = key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid {
-            panic!(
-                "RIVER_UPDATE_PUBKEY_HEX is set but is not 64 hex digits (it has {} characters); \
-                 refusing to build a River that cannot verify updates",
-                key.len()
-            );
-        }
-        if key.bytes().all(|b| b == b'0') {
-            panic!("RIVER_UPDATE_PUBKEY_HEX is all zeros, which is the placeholder key");
-        }
+    if set("RIVER_UPDATE_PUBKEY_HEX").is_some() {
+        panic!(
+            "RIVER_UPDATE_PUBKEY_HEX is no longer read: a build trusts the key sets in \
+             RIVER_UPDATE_KEYSET_HEX and RIVER_UPDATE_RECOVERY_KEYSET_HEX"
+        );
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for (var, file) in [
+        ("RIVER_UPDATE_KEYSET_HEX", "update-keyset.bin"),
+        (
+            "RIVER_UPDATE_RECOVERY_KEYSET_HEX",
+            "update-recovery-keyset.bin",
+        ),
+    ] {
+        let bytes = set(var).map_or_else(Vec::new, |text| key_set(var, &text));
+        std::fs::write(out.join(file), bytes).expect("write the update keys");
     }
     if let Some(v) = set("RIVER_UPDATE_MIN_VERSION") {
         let parts: Vec<&str> = v.split('.').collect();
@@ -42,6 +48,19 @@ fn check_update_settings() {
     {
         panic!("RIVER_UPDATE_MIN_SEQUENCE must be a number, got {n:?}");
     }
+}
+
+/// The bytes of the key set `text` spells, refusing one that could not verify an update.
+fn key_set(var: &str, text: &str) -> Vec<u8> {
+    use freenet_crypto::{AlgId, VerifyingKeySet};
+    let bytes = hex::decode(text).unwrap_or_else(|e| panic!("{var} is not hex: {e}"));
+    let set = VerifyingKeySet::from_bytes(&bytes)
+        .unwrap_or_else(|e| panic!("{var} is not a key set: {e:?}"));
+    // `REQUIRED` in src/update/keys.rs, which checks the keys themselves.
+    for alg in [AlgId::ED25519, AlgId::ML_DSA_87] {
+        assert!(set.get(alg).is_some(), "{var} has no {alg} key");
+    }
+    bytes
 }
 
 fn main() {

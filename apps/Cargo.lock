@@ -3927,6 +3927,7 @@ dependencies = [
  "directories",
  "ed25519-dalek",
  "flate2",
+ "freenet-crypto",
  "freenet-migrate",
  "getrandom 0.3.4",
  "hex",
