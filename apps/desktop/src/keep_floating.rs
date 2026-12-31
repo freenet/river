@@ -472,6 +472,27 @@ mod tests {
     }
 
     #[test]
+    fn one_right_look_between_wrong_ones_is_not_enough() {
+        let wrong = || Some(seen("2", false));
+        let right = || Some(seen("2", true));
+        let looks = vec![wrong(), right(), wrong(), right(), wrong(), None];
+        assert_eq!(run(&hidden_state(), looks), [PLACED; 3]);
+    }
+
+    #[test]
+    fn a_window_manager_that_refuses_is_asked_once() {
+        let state = hidden_state();
+        let (hide, saved) = lock(&state).show().unwrap();
+        let mut asked = 0;
+        let float = |_| {
+            asked += 1;
+            Outcome::Refused("no".into())
+        };
+        restore(&state, hide, &saved, || Some(seen("2", false)), float);
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
     fn a_window_hidden_again_is_left_alone() {
         // `run` counts a hide at the last look.
         assert_eq!(run(&hidden_state(), vec![Some(seen("2", false))]), []);

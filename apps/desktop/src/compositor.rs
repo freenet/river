@@ -238,7 +238,8 @@ pub(crate) struct Seen {
     /// Full screen or maximized.
     pub(crate) fills_screen: bool,
     pub(crate) frame: Frame,
-    /// The monitor it is on, with its place, size and scale, only to be compared.
+    /// The monitor it is on, with its place, size and scale (and in sway whether the window's
+    /// workspace is the one showing there), only to be compared.
     pub(crate) screen: String,
 }
 

@@ -93,11 +93,12 @@ fn find_window(node: &Value, who: Who, screen: &str, floating: Option<Frame>) ->
     } else {
         screen
     };
+    let ours = who.is(node);
     // i3 wraps a floating window in a `floating_con`. In sway the window is one itself, and its
     // `rect` leaves out the title bar, which the resize and move commands count in.
     let floating = if node["type"] == "floating_con" {
         let mut frame = frame_of(&node["rect"])?;
-        if matches!(who, Who::Pid(_)) {
+        if ours {
             let title_bar = node["deco_rect"]["height"].as_i64().unwrap_or(0);
             frame.y -= title_bar;
             frame.h += title_bar;
@@ -106,13 +107,19 @@ fn find_window(node: &Value, who: Who, screen: &str, floating: Option<Frame>) ->
     } else {
         floating
     };
-    if who.is(node) {
+    if ours {
         return Some(Seen {
             id: node["id"].to_string(),
             floating: floating.is_some(),
             fills_screen: node["fullscreen_mode"].as_i64().unwrap_or(0) != 0,
             frame: floating.or_else(|| frame_of(&node["rect"]))?,
-            screen: screen.to_string(),
+            // sway moves a window that is given a position to the workspace showing there, so one
+            // that an `assign` rule put on another must not look to be where it was.
+            screen: if node["visible"] == false {
+                format!("{screen} out of sight")
+            } else {
+                screen.to_string()
+            },
         });
     }
     ["nodes", "floating_nodes"]
@@ -315,6 +322,19 @@ mod tests {
         assert_eq!(find_window(&floating, Who::Pid(8), "", None), None);
         let tiled = find_window(&tree("nodes", "con"), Who::Pid(7), "", None).unwrap();
         assert!(!tiled.floating);
+
+        // The same window on a workspace that is not showing, and full screen.
+        let mut node = floating["nodes"][0]["nodes"][0]["floating_nodes"][0].clone();
+        node["visible"] = false.into();
+        node["fullscreen_mode"] = 1.into();
+        let unseen = find_window(&node, Who::Pid(7), &window.screen, None).unwrap();
+        assert_ne!(unseen.screen, window.screen);
+        assert!(unseen.fills_screen);
+        // River on XWayland, known by its X11 id, has its title bar left out as well.
+        node["window"] = 9.into();
+        node["window_properties"] = serde_json::json!({ "class": "org.freenet.River" });
+        let x11 = find_window(&node, Who::X11(9), "", None).unwrap();
+        assert_eq!(x11.frame, OUTER);
     }
 
     #[test]
