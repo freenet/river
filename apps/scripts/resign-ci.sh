@@ -10,7 +10,8 @@
 #   - re-signs (DRY_RUN) to the same release and sequence with a later expiry;
 #   - publishes end to end: pushes a branch, opens, waits for and merges the PR, and checks the
 #     copy the server then serves (the stub `gh` "deploys" a merge to the local server);
-#   - closes its pull request when a check fails;
+#   - commits as the gh login, so that freenet/web's CLA check can pass;
+#   - closes its pull request when a check fails or never finishes;
 #   - never evaluates an unverified manifest (a hostile expires_at runs no command);
 #   - refuses, and mails, for an expired manifest, a manifest freenet/web's main does not hold,
 #     an open pull request changing the manifest (the 31st of 31, through gh's real --jq filter),
@@ -59,6 +60,9 @@ echo "$*" >> "$state/calls"
 case "$1 $2" in
     "auth status"|"auth git-credential") exit 0 ;;
     "api repos/freenet/web") echo "${GH_CAN_PUSH:-true}" ;;
+    "api user")
+        [[ -z "${GH_USER_FAILS:-}" ]] || exit 1
+        jq -r "$(arg --jq "$@")" <<< '{"login":"ci-user","id":42}' ;;
     "pr list")
         [[ -n "$(arg --limit "$@")" ]] || { echo "gh stub: pr list without --limit sees only 30" >&2; exit 1; }
         jq -r ".[:$(arg --limit "$@")] | $(arg --jq "$@")" "${GH_PRS_FIXTURE:-/dev/null}" ;;
@@ -206,6 +210,16 @@ check "publish: checks waited for before a merge pinned to the pushed commit" \
         && grep '^pr merge' "$work/gh/calls" | grep -q -- '--match-head-commit' \
         && [[ $(grep -n '^pr checks' "$work/gh/calls" | head -1 | cut -d: -f1) -lt $(grep -n '^pr merge' "$work/gh/calls" | cut -d: -f1) ]] && echo yes || echo no)"
 
+# freenet/web's CLA check stays pending forever on a commit GitHub links to no account.
+check "publish: the commit's author and committer are the gh login's GitHub address" \
+    "$([[ $(git --git-dir="$work/web.git" log -1 --format='%ae %ce' "$(cat "$work/gh/branch")") \
+        == "42+ci-user@users.noreply.github.com 42+ci-user@users.noreply.github.com" ]] && echo yes || echo no)"
+
+publish 1 30
+run GH_USER_FAILS=1
+check "the gh login cannot be read: mailed every day, not only near expiry" \
+    "$([[ $code -ne 0 ]] && mailed "couldn't read the GitHub account")"
+
 publish 1 30
 run RESIGN_WITHIN_DAYS=40 GH_CREATE_FAILS=1
 check "PR creation fails: the pushed branch is deleted, mailed" \
@@ -219,6 +233,12 @@ publish 1 30
 run RESIGN_WITHIN_DAYS=40 GH_CHECKS='[{"name":"build","bucket":"fail"}]'
 check "a failed check: not merged, PR closed, mailed" \
     "$([[ $code -ne 0 && ! -e $work/gh/merged && -e $work/gh/closed ]] && mailed "a check did not pass")"
+
+publish 1 30
+run RESIGN_WITHIN_DAYS=40 RESIGN_CHECKS_WAIT_SECS=0 \
+    GH_CHECKS='[{"name":"build","bucket":"pass"},{"name":"license/cla","bucket":"pending"}]'
+check "a check that never finishes: not merged, PR closed, the mail names it" \
+    "$([[ $code -ne 0 && ! -e $work/gh/merged && -e $work/gh/closed ]] && mailed "did not finish.*license/cla")"
 
 # Seen 5000 above; a live manifest with a lower sequence is an older release put back.
 rm -f "$work/www/"*; printf 'artifact' > "$work/art.tar.gz"
