@@ -62,7 +62,8 @@
 //! update_tool sign-record --recovery-seed <file> --recovery-keyset <file> --version <N> \
 //!       (--keyset <file> | --withdraw) --out <file>
 //!     Write the update-keys record that makes every install trust the key set in --keyset from
-//!     now on, or no release keys at all. See `apps/desktop/update-authority.toml`.
+//!     now on, or no release keys at all. Refuses a version that installs would ignore, not
+//!     above `keys_version`. See `apps/desktop/update-authority.toml`.
 //!
 //! update_tool verify-record --recovery-keyset <file> --record <file>
 //!     Check a record the way the app does and print what it says.
@@ -597,6 +598,12 @@ fn sign_record(args: Vec<String>) {
             .unwrap_or_else(|_| die("bad --version")),
         keys: o.get("keyset").map(|f| read_key_set(f)),
     };
+    let shipped = keys::shipped_keys_version();
+    if record.version <= shipped {
+        die(&format!(
+            "installs ignore a record unless its version is above keys_version, now {shipped}"
+        ));
+    }
     let recovery = read_key_set(&required(&o, "recovery-keyset"));
     let signer = derive(&load_seed(&required(&o, "recovery-seed")), &REQUIRED);
     let mut bytes = record.signed_bytes();

@@ -58,6 +58,13 @@ The `if: github.event_name == 'push'` conditions on the sign and release jobs ar
 7. Correct the release notes by hand before publishing if they say something the app no longer does; the text is generated from `release-desktop.yml` and drifts.
 8. Before announcing the release anywhere (such as the Official room), run `apps/scripts/check-update-manifest.sh --wait <version>` and wait for exit 0 (requires `python3`, OpenSSL 3.0+ and cargo, which builds `update_tool` unless `RIVER_UPDATE_TOOL` names one). Published GitHub release assets are not enough: installed copies check `https://freenet.org/river/update/stable/manifest.json` (served with `Cache-Control: max-age=600`), so announcing before the signed manifest is deployed and its CDN cache window since `Last-Modified` (the GitHub Pages build timestamp, anchored under `--wait` to at least the last poll that still saw an older version or rollover signature skew) has elapsed tells users an update is out while their app still reports "up to date". The script verifies the live signature set as the app does, and the older Ed25519 signature under `apps/desktop/update-pubkey.hex`, requires an exact `<version>` match, checks HTTP 200 reachability and `Content-Length` (not SHA-256) on all three platform artifacts (`linux-x86_64`, `macos-universal`, `windows-x86_64`), and waits out the `Cache-Control` `max-age` / `s-maxage` (+ `stale-while-revalidate`) window.
 
+**One-time changeover to signature sets (freenet/river#1161), before the first release that requires them.** Do both steps together, from a clean main, with the ML-DSA seed in place:
+
+1. `apps/scripts/resign-update-manifest.sh --install`. The copy installed before renews only `manifest.json` and `.sig`: once a `.sigset` is live, its next renewal would leave that stale, every new install would refuse the manifest, and it would report success.
+2. `RESIGN_ALERT=<address> DRY_RUN=1 <installed copy> --first-sigset`, compare the manifest it leaves in `dry-run/` with the live GitHub release, then run it again without `DRY_RUN`. Until this is done the new copy fails and mails every day, because it needs a live `.sigset`.
+
+The `update-manifest-expiry` workflow verifies the live `.sigset` daily, so it fails too until step 2.
+
 To rehearse, run the workflow by hand (`workflow_dispatch`) on any branch. This dry run runs every `verify` check except "the commit is on main", runs `test-release` across all three platforms, builds, packages and writes the notes header. It does not exercise the secrets check, signing, or the draft-release logic. Those have no rehearsal path other than a real tag, and the draft is what makes a first run safe.
 
 ## What `verify` refuses

@@ -107,13 +107,14 @@ echo '[]' > "$work/no-prs.json"
 
 fails=0
 code=0
+script_args=()
 run() { # extra env...
     rm -f "$work/mail" "$work/gh/"*
     set +e
     env RESIGN_HOME="$work/home" RESIGN_TOOL="$tool" RESIGN_PUBKEY_FILE="$work/keys/pub" \
         RESIGN_KEYSET_FILE="$work/keys/keyset" RIVER_UPDATE_PQ_SEED="$work/keys/pq" RIVER_UPDATE_KEY="$work/keys/priv" RIVER_MANIFEST_URL="http://127.0.0.1:$port" \
         RESIGN_WEB_GIT="$work/web.git" RESIGN_GH="$work/bin/gh" RESIGN_SENDMAIL="$work/bin/sendmail" \
-        RESIGN_ALERT=ci@example.invalid GH_PRS_FIXTURE="$work/no-prs.json" "$@" "$script" > "$work/out.log" 2>&1
+        RESIGN_ALERT=ci@example.invalid GH_PRS_FIXTURE="$work/no-prs.json" "$@" "$script" "${script_args[@]}" > "$work/out.log" 2>&1
     code=$?
     set -e
 }
@@ -153,6 +154,21 @@ publish 1 30
 rm "$work/www/manifest.json.sigset"
 run RESIGN_WITHIN_DAYS=40
 check "no live signature set: refused, mailed" "$([[ $code -ne 0 ]] && mailed "couldn't fetch")"
+
+# The same manifest, by hand.
+script_args=(--first-sigset)
+run
+check "--first-sigset: published with a signature set, same sequence, whatever the expiry" \
+    "$([[ $code -eq 0 && -e $work/gh/merged && $(times_of "$work/www") == *" 5000" ]] && echo yes || echo no)"
+run
+check "--first-sigset again: refused, a signature set is live" "$([[ $code -ne 0 && ! -e $work/gh/merged ]] && mailed "with no .sigset")"
+publish 1 30
+rm "$work/www/manifest.json.sigset"
+python3 -I -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; open(p,"wb").write(b)' "$work/www/manifest.json.sig"
+run
+check "--first-sigset with a bad .sig: refused" "$([[ $code -ne 0 && ! -e $work/gh/merged ]] && mailed "update_tool resign failed")"
+script_args=()
+
 publish 1 30
 "$tool" new-seed "$work/other-pq"
 "$tool" keyset --pubkey "$(cat "$work/keys/pub")" --pq-seed "$work/other-pq" > "$work/other-keyset"

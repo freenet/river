@@ -94,7 +94,8 @@
 //! silence it. To publish a rotation or a withdrawal, see `update-authority.toml`. The state
 //! file's schema is 2, or 3 once it holds an update-keys record, so that a build from before
 //! either record, which would drop it when it rewrote the file, instead treats the file as
-//! written by a newer build and leaves it alone.
+//! written by a newer build and leaves it alone. Such an older build can then not update itself
+//! either (it cannot note a download): the way on is to install a current build by hand.
 //!
 //! The private keys never touch the app or this repository. `examples/update_tool.rs`
 //! generates them and signs manifests and records; they are Ian's.
@@ -210,7 +211,7 @@ impl CompiledKeys {
                 .ok()
         };
         CompiledKeys {
-            version: keyrecord::shipped_keys_version(),
+            version: keys::shipped_keys_version(),
             release: read("release", RELEASE_KEYS),
             recovery: read("recovery", RECOVERY_KEYS),
         }
@@ -319,6 +320,9 @@ pub struct Updater {
     /// Test hook: runs between the manifest fetch and the state update of a check.
     #[cfg(test)]
     after_fetch: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs before a served update-keys record is kept.
+    #[cfg(test)]
+    before_keep: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 fn remember(slot: &Mutex<Option<String>>, installer: &dyn Installer) {
@@ -346,6 +350,8 @@ impl Updater {
             install_sha: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             after_fetch: Mutex::new(None),
+            #[cfg(test)]
+            before_keep: Mutex::new(None),
         }
     }
 
@@ -464,6 +470,10 @@ impl Updater {
         if !newer(&state::try_load(&self.cfg.data_dir)?) {
             return Ok(());
         }
+        #[cfg(test)]
+        if let Some(hook) = self.before_keep.lock().unwrap().as_ref() {
+            hook();
+        }
         // Judged again under the state lock, as in `take_key_record`.
         state::modify(&self.cfg.data_dir, |st| {
             if newer(st) {
@@ -575,7 +585,10 @@ impl Updater {
         };
         let (mut manifest, mut sigset) = fetch()?;
         let mut verified = manifest::verify_and_parse(&manifest, &sigset, keys);
-        if verified == Err(Refusal::BadSignature) {
+        if matches!(
+            verified,
+            Err(Refusal::BadSignature | Refusal::NoReleaseKeys(_))
+        ) {
             // A CDN can serve the new manifest next to the old signatures for a short while:
             // fetch both once more before calling them bad.
             std::thread::sleep(self.cfg.retry_delay);

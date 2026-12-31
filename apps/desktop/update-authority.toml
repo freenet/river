@@ -73,13 +73,23 @@
 #
 # In the same freenet/web pull request, publish the manifest signed by the NEW keys; an install
 # reads the record first. Then commit the new update-keyset.hex (and update-pubkey.hex, if that
-# key changed, with a pinned_record naming it), set `keys_version` to <N>, sign the fixtures again
-# (sign_key_fixture in apps/scripts/test-update-keys.sh) and cut a release. Leave the record
+# key changed, with a pinned_record naming it), raise `keys_version` (see it below), sign the
+# fixtures again (sign_key_fixture in apps/scripts/test-update-keys.sh) and cut a release. Put the
+# new private keys where the daily re-sign reads them and run `resign-update-manifest.sh --install`
+# again, or it mails every day and renews nothing. Leave the record
 # published: an install that was off for months needs it. Installs older than freenet/river#1161
 # read neither the record nor the ML-DSA key; for them only the record above works.
 #
 # LOST release keys: sign the next manifest with `update_tool sign --recovery-seed ...`. Every
-# install accepts it, no record needed.
+# install since freenet/river#1161 accepts it, no record needed; older ones also need a .sig by
+# the Ed25519 key they trust (--key). The daily re-sign cannot renew such a manifest (the recovery
+# seed is offline) and mails every day, so sign it again by hand before it expires, or give it a
+# longer --expires-in-days, until a release with new release keys is out.
+# check-update-manifest.sh needs a .sig, so without the Ed25519 key check with `update_tool verify
+# --recovery-keyset` instead.
+#
+# A build from before freenet/river#1161 put back over a newer one that kept an update-keys record
+# cannot update itself (src/update/mod.rs): install a current build by hand.
 #
 # WHAT IT CANNOT DO. It cannot remove an update that is already installed. It acts only on a
 # build that can reach its node at check time. A fresh install that has never seen the record
@@ -95,8 +105,11 @@
 # server (a debug or test-hooks build with a manifest override) reads no record at all.
 pinned_record = "00000001ce19db0789a8e80e1c88a0327e748cda3843102f052e70241cb09dfa77e5dfe274a46838d386b5dedab0ec5e2b73d3a3aaff31dded175894f8efca7f2c06961b539a09415a65c129e684758201b0c45badc1446bab475d2f4f4434bf1d373f0d"
 # The record version the key sets compiled into this build stand for (update-keyset.hex). A record
-# of either kind that is older counts for nothing. Raise it whenever update-keyset.hex changes, to
-# the version of the record that announced the change.
+# of either kind that is older counts for nothing, and so does an update-keys record at this very
+# version, but the first kind still applies at it. So whenever update-keyset.hex changes, raise
+# this: at least to the version of the update-keys record that announced the change and of the
+# pinned_record, and ABOVE any withdrawal ever published, or installs that kept the withdrawal go
+# on refusing the new keys.
 keys_version = 1
 authority_verifying_key = "river:v1:vk:BjcR2x8vpUEPGLt72vm2L1ytL6JqTitZQvfpSogzMtxV"
 app_id = "river-desktop-update-key"

@@ -7,7 +7,7 @@
 
 use freenet_crypto::VerifyingKeySet;
 
-use super::keys::{TrustedKeys, ed25519_of, parse_key_set};
+use super::keys::{self, TrustedKeys, ed25519_of, parse_key_set};
 use super::manifest::{Refusal, verify_and_parse};
 use super::{keyrecord, manifest};
 
@@ -54,7 +54,23 @@ fn the_release_set_holds_the_ed25519_key_older_installs_trust() {
 fn the_keys_version_is_not_behind_the_pinned_record() {
     let authority = keyrecord::Authority::shipped().unwrap();
     let pinned = keyrecord::version(Some(&authority), None).unwrap();
-    assert!(keyrecord::shipped_keys_version() >= pinned);
+    assert!(keys::shipped_keys_version() >= pinned);
+}
+
+/// `keys_version` and the SHA-256 of the release key set it stands for.
+const VERSIONED: (u32, &str) = (
+    1,
+    "d8c52e10d23b5074eaab6c122a3b04173cdd32b198e6210dd9d413865acee5f5",
+);
+
+/// An install that kept an older update-keys record would let it override new compiled-in keys
+/// that came without a higher version. If this fails, you changed the release key set: raise
+/// `keys_version` in update-authority.toml as it says there, then update both values above.
+#[test]
+fn a_new_release_key_set_comes_with_a_new_keys_version() {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(set(RELEASE).to_bytes()));
+    assert_eq!((keys::shipped_keys_version(), hash.as_str()), VERSIONED);
 }
 
 /// Seeds anyone can guess. Placeholders made from them must never be merged.

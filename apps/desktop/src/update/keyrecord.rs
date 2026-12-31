@@ -19,17 +19,6 @@ use super::keys::usable_ed25519 as usable_key;
 /// The compiled-in trust anchor.
 pub const AUTHORITY_TOML: &str = include_str!("../../update-authority.toml");
 
-/// `keys_version` in [`AUTHORITY_TOML`]: the record version that the key sets compiled into this
-/// build stand for. (A test checks it is there.)
-pub fn shipped_keys_version() -> u32 {
-    AUTHORITY_TOML
-        .parse::<toml::Table>()
-        .ok()
-        .and_then(|t| t.get("keys_version")?.as_integer())
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(0)
-}
-
 const AUTHOR_VK_PREFIX: &str = "river:v1:vk:";
 
 /// What a damaged kept record says.

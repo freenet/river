@@ -10,8 +10,11 @@
 //!   Every normal release and the daily re-sign use it.
 //! - the **recovery** key set: both keys derived from one seed that is kept offline. It is for
 //!   when the release keys are lost, leaked or withdrawn: a manifest it signs is accepted
-//!   whatever has happened to the release set, so no install is stranded. It also signs the
-//!   update-keys record below.
+//!   whatever has happened to the release set. It also signs the
+//!   update-keys record below. It does not lift the version floors (`highest_version` and
+//!   `highest_sequence` in [`super::state`]): whoever holds both release keys and the update
+//!   address can raise them, and an install that saw that refuses lower versions, recovery-signed
+//!   ones too, until its update-state.json is deleted.
 //!
 //! A signature set that mixes entries from the two is refused.
 //!
@@ -58,6 +61,17 @@ pub const MAX_RECORD_BYTES: u64 = 512 * 1024;
 /// Says that the release key set was withdrawn.
 pub const WITHDRAWN: &str = "River's update key was withdrawn, so River will not update itself. \
      Download a new build from https://freenet.org/river/#desktop";
+
+/// `keys_version` in `update-authority.toml`: the record version that the key sets compiled into
+/// this build stand for. (A test checks it is there.)
+pub fn shipped_keys_version() -> u32 {
+    include_str!("../../update-authority.toml")
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|t| t.get("keys_version")?.as_integer())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
 
 /// Whether an Ed25519 `key` may verify manifests: a canonical point that is not weak (a
 /// small-order key verifies forged signatures) and not all zero (the pointer record's

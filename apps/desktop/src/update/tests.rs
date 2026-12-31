@@ -2011,6 +2011,56 @@ mod hybrid {
         check(&u).unwrap();
     }
 
+    /// The shipped state of affairs: the pinned pointer record and the build's keys are both
+    /// version 1. A pointer record at the key set's own version still counts.
+    #[test]
+    fn a_pointer_record_at_the_key_sets_own_version_applies() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        for from_record in [false, true] {
+            for withdraw in [false, true] {
+                let rig = Rig::new();
+                let mut u = updater(&rig, &server);
+                if from_record {
+                    serve_record(&server, keys_record(RECOVERY, 1, Some(key_set(1, 1))));
+                } else {
+                    server.set("/manifest.json.keys", Reply::Status(404));
+                    u.cfg.keys.version = 1;
+                }
+                let payload = if withdraw { [0; 32] } else { key_of(2) };
+                publish(&server, 1, 1);
+                let old = u.check(&KeyRecord::State(record(1, payload)));
+                publish(&server, 2, 1);
+                let new = check(&u);
+                if withdraw {
+                    assert!(old.unwrap_err().contains("withdrawn"));
+                    assert!(new.unwrap_err().contains("withdrawn"));
+                } else {
+                    assert!(old.unwrap_err().contains("signature"));
+                    new.unwrap();
+                }
+            }
+        }
+    }
+
+    /// Another River keeps a newer record while this one is about to keep the one it was served.
+    #[test]
+    fn a_newer_record_kept_meanwhile_is_not_replaced() {
+        let ports = Ports::lock();
+        let server = ports.serve(vec![]);
+        let rig = Rig::new();
+        let u = updater(&rig, &server);
+        let newer = hex::encode(keys_record(RECOVERY, 3, Some(key_set(6, 7))));
+        let (dir, kept) = (rig.data.path().to_path_buf(), newer.clone());
+        *u.before_keep.lock().unwrap() = Some(Box::new(move || {
+            state::modify(&dir, |st| st.keys_record = Some(kept.clone())).unwrap();
+        }));
+        serve_record(&server, keys_record(RECOVERY, 2, Some(key_set(3, 4))));
+        publish(&server, 6, 7);
+        check(&u).unwrap();
+        assert_eq!(state::load(rig.data.path()).keys_record, Some(newer));
+    }
+
     #[test]
     fn a_build_staged_before_the_keys_were_replaced_is_refused_at_apply() {
         let ports = Ports::lock();
