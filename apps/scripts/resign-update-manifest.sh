@@ -62,6 +62,7 @@ TOOL=${RESIGN_TOOL:-$RESIGN_HOME/update_tool}
 PUBKEY_FILE=${RESIGN_PUBKEY_FILE:-$RESIGN_HOME/update-pubkey.hex}
 KEYSET_FILE=${RESIGN_KEYSET_FILE:-$RESIGN_HOME/update-keyset.hex}
 WITHIN_DAYS=${RESIGN_WITHIN_DAYS:-10}
+CHECKS_WAIT_SECS=${RESIGN_CHECKS_WAIT_SECS:-1800}
 URL=${RIVER_MANIFEST_URL:-https://freenet.org/river/update/stable}
 WEB_REPO=${RESIGN_WEB_REPO:-freenet/web}
 WEB_GIT=${RESIGN_WEB_GIT:-https://github.com/$WEB_REPO.git}
@@ -143,6 +144,11 @@ trap 'fail "unexpected error at line $LINENO"' ERR
 timeout 60 "$GH" auth status > /dev/null 2>&1 || fail "gh is not logged in"
 [[ "$(timeout 60 "$GH" api "repos/$WEB_REPO" --jq .permissions.push 2>/dev/null)" == true ]] \
     || fail "this gh login cannot push to $WEB_REPO"
+# The commit is made as this account, by the address GitHub gives every account. freenet/web's CLA
+# check waits forever on a commit whose address GitHub links to no account.
+commit_email="$(timeout 60 "$GH" api user --jq '"\(.id)+\(.login)@users.noreply.github.com"' 2>/dev/null)" \
+    && [[ "$commit_email" =~ ^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$ ]] \
+    || fail "couldn't read the GitHub account of this gh login"
 pubkey="$(cat "$PUBKEY_FILE")"
 
 fetch() { # url file
@@ -238,7 +244,7 @@ for f in "${files[@]}"; do
     cp "$work/new/$f" "$work/web/$WEB_PATH/"
     gitw add "$WEB_PATH/$f"
 done
-gitw -c user.name="River manifest re-sign" -c user.email="noreply@freenet.org" -c commit.gpgsign=false \
+gitw -c user.name="River manifest re-sign" -c user.email="$commit_email" -c commit.gpgsign=false \
     commit --quiet -m "chore(river): re-sign the desktop update manifest (expires_at $new_expiry)" \
     -m "Same release and sequence, later expiry. Made by apps/scripts/resign-update-manifest.sh in freenet/river (#1090)."
 if [[ -n "$DRY_RUN" ]]; then
@@ -258,11 +264,11 @@ pr="$(cd "$work/web" && timeout 120 "$GH" pr create --repo "$WEB_REPO" --base ma
     || fail "couldn't open the pull request"
 log "opened $pr"
 head_sha="$(gitw rev-parse HEAD)"
-deadline=$(( $(date +%s) + 1800 ))
+deadline=$(( $(date +%s) + CHECKS_WAIT_SECS ))
 while :; do
     checks="$(timeout 120 "$GH" pr checks "$pr" --repo "$WEB_REPO" --json name,bucket 2>/dev/null || echo '[]')"
     if [[ "$checks" != "[]" ]] && ! grep -q '"pending"' <<< "$checks"; then break; fi
-    (( $(date +%s) < deadline )) || fail "checks on $pr did not finish in 30 minutes"
+    (( $(date +%s) < deadline )) || fail "checks on $pr did not finish in $(( CHECKS_WAIT_SECS / 60 )) minutes: $checks"
     sleep 30
 done
 if grep -qE '"(fail|cancel)"' <<< "$checks"; then fail "a check did not pass on $pr: $checks"; fi
