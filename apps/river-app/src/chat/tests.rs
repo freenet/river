@@ -13063,6 +13063,38 @@ fn clicking_river_links_in_chat_dms_and_details_opens_in_app() {
     );
 }
 
+/// The members overlay and the invite picker are drawn over the Join dialog, so a link that opens it
+/// closes them.
+#[test]
+fn a_link_that_opens_the_join_dialog_closes_the_members_overlay_and_invite_picker() {
+    let app = crate::rooms::grant::RIVER_WEB_APP;
+    for query in [
+        "invitation=abc123",
+        "room=AcZWTTxzxjh3NQPYUgUhsqZ4Mcr2JCE9gXiGRY8nQ1qA",
+    ] {
+        let mut s = connected();
+        s.chat.source = super::Source::Node(super::LinkStatus::Live);
+        let room = s.chat.room().unwrap();
+        let key = room.key.clone();
+        let peer = room
+            .members
+            .iter()
+            .find(|m| m.nickname == "Jonas")
+            .unwrap()
+            .full_id
+            .to_string();
+        assert!(s.chat.open_invite_picker(&key, &peer));
+        s.chat.members_overlay = true;
+        assert!(
+            s.chat
+                .open_river_link(&format!("https://freenet.org/open#{app}/?{query}"))
+        );
+        assert_eq!(s.chat.form.open, Some(super::DialogKind::Join), "{query}");
+        assert!(!s.chat.invite_picker_open(), "{query}");
+        assert!(!s.chat.members_overlay, "{query}");
+    }
+}
+
 #[test]
 fn join_dialog_restarts_short_link_when_room_leaves_full_list_without_skipping_apply_rooms() {
     let app = crate::rooms::grant::RIVER_WEB_APP;

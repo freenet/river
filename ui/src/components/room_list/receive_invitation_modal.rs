@@ -862,6 +862,37 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
     }
 }
 
+/// The display name typed in the invitation dialog, and the invitation it was
+/// typed for. The dialog stays mounted for the whole session, so a name kept
+/// without its invitation would show up in the next one.
+#[derive(Clone, PartialEq)]
+struct TypedNickname {
+    room: VerifyingKey,
+    invitee: VerifyingKey,
+    nickname: String,
+}
+
+impl TypedNickname {
+    fn new(inv: &Invitation, nickname: String) -> Self {
+        Self {
+            room: inv.room,
+            invitee: inv.invitee.member.member_vk,
+            nickname,
+        }
+    }
+}
+
+/// The display name the dialog shows for `inv`: what the user typed for this
+/// invitation, or else the default handle of its key (the same key always
+/// yields the same handle).
+fn nickname_for(typed: Option<&TypedNickname>, inv: &Invitation) -> String {
+    let invitee = inv.invitee.member.member_vk;
+    typed
+        .filter(|t| t.room == inv.room && t.invitee == invitee)
+        .map(|t| t.nickname.clone())
+        .unwrap_or_else(|| crate::nickname::generate_default_nickname(&invitee))
+}
+
 /// Main component for the invitation modal
 #[component]
 pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element {
@@ -898,6 +929,10 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
         }
     });
 
+    // Kept here, not in the nickname form, so that it outlives the form while a
+    // join is tried: a room that refuses the name returns to the form.
+    let typed_nickname = use_signal(|| None::<TypedNickname>);
+
     // Don't render anything if there's no invitation
     let inv_data = invitation.read().as_ref().cloned();
     if inv_data.is_none() {
@@ -932,7 +967,7 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
                         class: "text-[16px] font-semibold text-text mb-4",
                         "Invitation Received"
                     }
-                    {render_invitation_content(inv_data.unwrap(), invitation)}
+                    {render_invitation_content(inv_data.unwrap(), invitation, typed_nickname)}
                 }
             }
         }
@@ -940,7 +975,11 @@ pub fn ReceiveInvitationModal(invitation: Signal<Option<Invitation>>) -> Element
 }
 
 /// Renders the content of the invitation modal based on the invitation data
-fn render_invitation_content(inv: Invitation, invitation: Signal<Option<Invitation>>) -> Element {
+fn render_invitation_content(
+    inv: Invitation,
+    invitation: Signal<Option<Invitation>>,
+    typed_nickname: Signal<Option<TypedNickname>>,
+) -> Element {
     // Clone the status to release the read guard before any branch can mutate
     let status = {
         let pending_invites = PENDING_INVITES.read();
@@ -958,7 +997,7 @@ fn render_invitation_content(inv: Invitation, invitation: Signal<Option<Invitati
             // Room subscribed and retrieved successfully, close modal
             render_subscribed_state(&inv, invitation)
         }
-        None => render_invitation_options(inv, invitation),
+        None => render_invitation_options(inv, invitation, typed_nickname),
     }
 }
 
@@ -1100,7 +1139,11 @@ fn render_subscribed_state(
 }
 
 /// Renders the invitation options based on the user's membership status
-fn render_invitation_options(inv: Invitation, invitation: Signal<Option<Invitation>>) -> Element {
+fn render_invitation_options(
+    inv: Invitation,
+    invitation: Signal<Option<Invitation>>,
+    typed_nickname: Signal<Option<TypedNickname>>,
+) -> Element {
     let Ok(rooms) = ROOMS.try_read() else {
         return rsx! {};
     };
@@ -1112,7 +1155,7 @@ fn render_invitation_options(inv: Invitation, invitation: Signal<Option<Invitati
     } else if invited_member_exists {
         render_restore_access_option(inv, invitation)
     } else {
-        render_new_invitation(inv, invitation)
+        render_new_invitation(inv, invitation, typed_nickname)
     }
 }
 
@@ -1270,36 +1313,38 @@ fn render_restore_access_option(
 }
 
 /// Renders the UI for a new invitation
-fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>) -> Element {
+///
+/// A plain function that the always-mounted modal calls, so it must not call
+/// hooks: their state would carry over to the next invitation.
+fn render_new_invitation(
+    inv: Invitation,
+    invitation: Signal<Option<Invitation>>,
+    mut typed_nickname: Signal<Option<TypedNickname>>,
+) -> Element {
     // Clone the invitation for the closures
     let inv_for_accept = inv.clone();
     let inv_for_enter = inv.clone();
+    let inv_for_input = inv.clone();
 
-    // Generate a default handle from the member's key (deterministic —
-    // same key always yields the same handle).
-    let default_nickname =
-        crate::nickname::generate_default_nickname(&inv.invitee.member.member_vk);
-
-    // Create a signal for the nickname
-    let mut nickname = use_signal(|| default_nickname);
+    let nickname = nickname_for(typed_nickname.read().as_ref(), &inv);
 
     // Input-time rejection (UX, not the security boundary — see
     // `crate::util::display_name`). Emoji would be stripped at render time
     // anyway; telling the user up front beats silently losing characters.
-    let nickname_has_emoji = contains_hidden_chars(&nickname());
+    let nickname_has_emoji = contains_hidden_chars(&nickname);
     // The room's own nickname limit is known only once its state arrives
     // (checked then, before signing; a refusal returns here with the reason);
     // the ceiling every room holds nicknames to is checked here.
     let ceiling = river_core::room_state::member_info::NICKNAME_CEILING;
-    let nickname_too_long = nickname.read().len() > ceiling;
+    let nickname_too_long = nickname.len() > ceiling;
     let refusal = JOIN_NICKNAME_REFUSALS
         .try_read()
         .ok()
         .and_then(|r| r.get(&inv.room).cloned());
-    let accept_disabled = invitation_accept_disabled(&nickname.read(), refusal.as_ref());
+    let accept_disabled = invitation_accept_disabled(&nickname, refusal.as_ref());
     let nickname_invalid = nickname_has_emoji
         || nickname_too_long
-        || nickname_was_refused(refusal.as_ref(), &nickname.read());
+        || nickname_was_refused(refusal.as_ref(), &nickname);
 
     rsx! {
         {
@@ -1434,11 +1479,14 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                         let _ = element.set_focus(true).await;
                     });
                 },
-                oninput: move |evt| nickname.set(evt.value().clone()),
+                oninput: move |evt| {
+                    typed_nickname.set(Some(TypedNickname::new(&inv_for_input, evt.value())));
+                },
                 onkeydown: move |evt: KeyboardEvent| {
                     if evt.key() == Key::Enter && !accept_disabled {
                         evt.prevent_default();
-                        accept_invitation(inv_for_enter.clone(), nickname.read().clone(), true);
+                        let nickname = nickname_for(typed_nickname.read().as_ref(), &inv_for_enter);
+                        accept_invitation(inv_for_enter.clone(), nickname, true);
                     }
                 },
                 placeholder: "Your name (e.g. Alex)"
@@ -1459,7 +1507,7 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                     "A display name can be at most {ceiling} bytes."
                 }
             }
-            if let Some(refusal) = refusal.as_ref().filter(|r| refusal_still_applies(r, &nickname.read())) {
+            if let Some(refusal) = refusal.as_ref().filter(|r| refusal_still_applies(r, &nickname)) {
                 p {
                     "data-testid": "receive-invitation-nickname-refused",
                     class: "mt-1 text-xs text-danger",
@@ -1477,7 +1525,8 @@ fn render_new_invitation(inv: Invitation, invitation: Signal<Option<Invitation>>
                 class: "px-4 py-2 bg-surface hover:bg-surface-hover border border-border-hover text-text font-medium rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed",
                 disabled: accept_disabled,
                 onclick: move |_| {
-                    accept_invitation(inv_for_accept.clone(), nickname.read().clone(), true);
+                    let nickname = nickname_for(typed_nickname.read().as_ref(), &inv_for_accept);
+                    accept_invitation(inv_for_accept.clone(), nickname, true);
                 },
                 "Accept"
             }
@@ -1801,6 +1850,44 @@ mod tests {
                 "the invitation is presented again"
             );
         });
+    }
+
+    /// A name typed for one invitation is offered for that one only.
+    #[test]
+    fn a_typed_nickname_belongs_to_its_invitation() {
+        let room_sk = SigningKey::from_bytes(&[46u8; 32]);
+        let room = room_sk.verifying_key();
+        let invitation = |seed: u8| {
+            let invitee_sk = SigningKey::from_bytes(&[seed; 32]);
+            let invitee = AuthorizedMember::new(
+                river_core::room_state::member::Member {
+                    owner_member_id: MemberId::from(room),
+                    invited_by: MemberId::from(room),
+                    member_vk: invitee_sk.verifying_key(),
+                },
+                &room_sk,
+            );
+            Invitation {
+                room,
+                invitee_signing_key: invitee_sk,
+                invitee,
+                room_secrets: vec![],
+            }
+        };
+        let (first, second) = (invitation(47), invitation(48));
+        let default_of = |inv: &Invitation| {
+            crate::nickname::generate_default_nickname(&inv.invitee.member.member_vk)
+        };
+        assert_ne!(default_of(&first), default_of(&second));
+        assert_eq!(nickname_for(None, &first), default_of(&first));
+
+        let typed = TypedNickname::new(&first, "Alex".into());
+        assert_eq!(nickname_for(Some(&typed), &first), "Alex");
+        assert_eq!(nickname_for(Some(&typed), &second), default_of(&second));
+
+        // A cleared field stays empty instead of refilling with the default.
+        let cleared = TypedNickname::new(&first, String::new());
+        assert_eq!(nickname_for(Some(&cleared), &first), "");
     }
 
     /// Accepting again clears an earlier refusal for the room.

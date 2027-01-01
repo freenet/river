@@ -16,6 +16,10 @@ All notable changes to riverctl will be documented in this file.
   nickname.
 - `member set-nickname` saves the new nickname only after the node accepts it,
   and refuses a key that is not in the room instead of reporting success.
+- `member ban --require-no-descendants` also counts people the member invited
+  who were removed for inactivity but whose record the room keeps because of a
+  ban: the ban would keep them out too. People who are already banned do not
+  count. The refusal says how many of those it counts are not in the room now.
 
 ## [0.2.39] - 2026-12-31
 
