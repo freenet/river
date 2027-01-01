@@ -536,7 +536,6 @@ async fn export_identity(
 
     let export = IdentityExport {
         room_owner: room_owner_key,
-        signing_key,
         authorized_member,
         invite_chain,
         member_info,
@@ -544,12 +543,13 @@ async fn export_identity(
         // Carry the chosen nickname in plaintext so an export taken before
         // the private-room join-heal sealed `member_info` doesn't lose it on
         // re-import (freenet/river#298).
-        self_nickname: room_info.self_nickname.clone(),
+        self_nickname: room_info.nickname_of(&signing_key),
         // Carry the invitation-carried room secrets so a non-owner of a
         // private room can still forward useful `room_secrets` via
         // `invitation create` after re-importing on another device
         // (freenet/river#306). Empty for public rooms and for owners.
         invitation_secrets: room_info.invitation_secrets.clone(),
+        signing_key,
     };
 
     let armored = export.to_armored_string();

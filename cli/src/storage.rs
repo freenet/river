@@ -94,6 +94,16 @@ pub struct StoredRoomInfo {
     pub previous_key_misses: PreviousKeyMisses,
 }
 
+impl StoredRoomInfo {
+    /// The stored nickname, if `signing_key` is the stored identity. Under a
+    /// signing-key override for another identity it is not that signer's.
+    pub fn nickname_of(&self, signing_key: &SigningKey) -> Option<String> {
+        (signing_key.to_bytes() == self.signing_key_bytes)
+            .then(|| self.self_nickname.clone())
+            .flatten()
+    }
+}
+
 /// Maximum counted misses before `previous_contract_key` is given up on.
 pub const PREVIOUS_KEY_MAX_MISSES: u32 = 3;
 /// A miss within this many seconds of the last counted one does not count, so a
@@ -285,11 +295,7 @@ pub(crate) fn self_identity_from(
     // which is likewise skipped under a mismatched override because "the
     // persisted nickname/secrets are not that identity's"
     // (`.claude/rules/private-rooms.md`).
-    let local_nickname = if signing_key.to_bytes() == room_info.signing_key_bytes {
-        room_info.self_nickname.clone()
-    } else {
-        None
-    };
+    let local_nickname = room_info.nickname_of(signing_key);
 
     SelfIdentity {
         member_id,
@@ -2295,11 +2301,16 @@ mod tests {
             .unwrap();
 
         let key_str = bs58::encode(owner_vk.as_bytes()).into_string();
-        assert_eq!(
-            storage.load_rooms().unwrap().rooms[&key_str]
-                .self_nickname
-                .as_deref(),
-            Some("Alice")
+        let info = storage.load_rooms().unwrap().rooms[&key_str].clone();
+        assert_eq!(info.self_nickname.as_deref(), Some("Alice"));
+
+        // Nor is the stored nickname given out as the other identity's.
+        assert_eq!(info.nickname_of(&member_sk).as_deref(), Some("Alice"));
+        assert_eq!(info.nickname_of(&other), None);
+        assert!(
+            include_str!("commands/identity.rs")
+                .contains("self_nickname: room_info.nickname_of(&signing_key),"),
+            "identity export must not pair an override key with the stored nickname"
         );
     }
 

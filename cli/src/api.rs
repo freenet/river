@@ -6923,7 +6923,9 @@ impl ApiClient {
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, _) = self.build_rejoin_delta(&room_state, room_owner_key, &signing_key);
         // The contract silently skips the record of a key that is not in the
-        // room, so refuse here rather than report a change that never happened.
+        // room, so refuse one that cannot rejoin either. A pruned member who
+        // can rejoin is let through: the room may prune them again at once,
+        // but the stored nickname goes out with their next message.
         authorize_send(
             &room_state,
             room_owner_key,
@@ -6972,7 +6974,8 @@ impl ApiClient {
         );
 
         // Stored only once the node has accepted the change, so a failed
-        // command leaves the old nickname in place. The nickname is kept so a
+        // command leaves the old nickname in place (also when only the answer
+        // was lost; running it again repairs that). The nickname is kept so a
         // later rejoin (after an inactivity prune) restores it instead of
         // "Member".
         self.storage
@@ -14763,7 +14766,15 @@ mod authorize_send_tests {
                 .unwrap_or_else(|| panic!("set_nickname no longer calls {what}"))
         };
         let confirmed = at("await_update_response(&mut web_api, &contract_key).await?;");
-        assert!(at("authorize_send(") < at(".send(client_request)"));
+        // The whole call, so that neither its result nor the rejoin is dropped.
+        let squashed: String = body.split_whitespace().collect();
+        let refusal = squashed
+            .find(
+                "authorize_send(&room_state,room_owner_key,&signing_key.verifying_key(),\
+                 members_delta.as_ref(),)?;",
+            )
+            .expect("set_nickname must refuse a signer the room would skip");
+        assert!(refusal < squashed.find(".send(client_request)").unwrap());
         for write in [".update_room_state(", ".update_self_nickname("] {
             assert!(
                 confirmed < at(write),

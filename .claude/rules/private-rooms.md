@@ -355,8 +355,10 @@ the UI does — storage waste only.
 
 The CLI persists the member's own nickname in
 `StoredRoomInfo.self_nickname` (set on `accept_invitation`,
-`set_nickname`, and public-room `import_identity`). When a member is
-pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
+`set_nickname`, and public-room `import_identity`). It belongs to the
+stored identity: under a signing-key override for another key it is neither
+used nor written, and the stored membership credentials are not used. When
+a member is pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
 re-adds them AND restores this nickname via the free helper
 `rejoin_preferred_nickname` instead of the generic `"Member"`
 placeholder. The helper routes the nickname through
