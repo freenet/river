@@ -717,9 +717,10 @@ impl Chat {
         }
     }
 
-    /// Take this device's settings (appearance, size, do not disturb, avatar colours, ...) from
-    /// `old`, the chat being replaced for another node: they belong to the device, not to the
-    /// node. A change `old` had not saved yet is still saved.
+    /// Take what belongs to this device and not to the node from `old`, the chat being replaced
+    /// for another node: its settings (appearance, size, do not disturb, avatar colours, ...),
+    /// what the shell offers, and River's own updates. A change `old` had not saved yet is still
+    /// saved.
     pub fn keep_device_settings(&mut self, old: &mut Chat) {
         std::mem::swap(&mut self.theme, &mut old.theme);
         std::mem::swap(&mut self.theme_dirty, &mut old.theme_dirty);
@@ -744,6 +745,14 @@ impl Chat {
         old.close_discover();
         std::mem::swap(&mut self.discover, &mut old.discover);
         self.history.take_host(&mut old.history);
+        // The shell sets these once, at start.
+        std::mem::swap(&mut self.background, &mut old.background);
+        std::mem::swap(&mut self.diagnostics, &mut old.diagnostics);
+        std::mem::swap(&mut self.update, &mut old.update);
+        // These are about the previous node; the restart question names what was unsent there.
+        self.update.node_version = None;
+        self.update.node_note = None;
+        self.update.confirm_restart = None;
     }
 
     /// The hue of a member's avatar, by their [`Member::full_id`], in the room keyed `room`.
