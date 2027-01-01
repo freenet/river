@@ -2548,7 +2548,7 @@ impl Outbox {
     /// never earlier than the newest message within `SEND_FUTURE_CAP` that the room holds here,
     /// or any message within `SEND_FUTURE_CAP` of this outbox for the room that has not landed
     /// yet (`except`: entries being stamped again; one that failed, or was written as an identity
-    /// since replaced, never lands), so a reply sorts after what it answers when
+    /// since replaced, is not waiting to land), so a reply sorts after what it answers when
     /// the author's clock runs slightly ahead and two sends made before the first lands keep
     /// their order while far-future outliers are ignored (freenet/river#1253,
     /// `signed_time::send_time`).

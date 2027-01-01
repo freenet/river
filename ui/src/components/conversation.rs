@@ -6596,6 +6596,12 @@ mod tests {
         assert_ends_inside_defer("fnqueue_message(", send);
         let action = region("fnsubmit_action_now(", "outbox_commit::submit_now(");
         assert_nothing_awaited_or_signed("fnsubmit_action_now(", action);
+        // One time for both messages of a reaction swap would let the room keep
+        // the wrong one.
+        assert!(
+            action.contains("unsigned_messages_at(") && !action.contains("unsigned_message_at("),
+            "`submit_action_now` does not stamp an action's messages in order"
+        );
         assert_eq!(
             squashed.matches("outbox_commit::submit_now(").count(),
             2,

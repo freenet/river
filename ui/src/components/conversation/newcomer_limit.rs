@@ -1027,6 +1027,55 @@ mod tests {
         let ev = own_eviction_of(2, &messages, me, &pending);
         assert_eq!(ev.records, vec![false, false]);
         assert!(!send_would_drop(2, &ev.records), "nothing visible to lose");
+
+        // The same through what the delete, edit and reaction warnings read.
+        let room_data = newcomer_room(&sk, messages);
+        let records = |outbox| {
+            provisional_records(&room_vk, &room_data, outbox)
+                .expect("a newcomer who can send")
+                .records
+        };
+        assert_eq!(records(None), vec![true]);
+        assert_eq!(records(Some(&outbox)), vec![false, false]);
+    }
+
+    /// A room of `SigningKey::from_bytes(&[9; 32])` that keeps 2 messages of a
+    /// newcomer, as the newcomer `sk` has it.
+    fn newcomer_room(sk: &SigningKey, messages: MessagesV1) -> crate::room_data::RoomData {
+        use ed25519_dalek::Signer;
+        use river_core::room_state::configuration::AuthorizedConfigurationV1;
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember, PublicRoomPolicy,
+        };
+        let owner = SigningKey::from_bytes(&[9u8; 32]);
+        let mut room = crate::room_data::test_minimal_room_data(owner.verifying_key());
+        room.self_sk = Some(sk.clone());
+        room.room_state.configuration = AuthorizedConfigurationV1::new(
+            Configuration {
+                owner_member_id: MemberId::from(&owner.verifying_key()),
+                public_admission: Some(PublicRoomPolicy {
+                    listed: false,
+                    max_provisional: 4,
+                    max_provisional_messages: 8,
+                    max_provisional_bans: 4,
+                    pow: None,
+                }),
+                ..Default::default()
+            },
+            &owner,
+        );
+        room.room_state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember {
+                provisional: ProvisionalMember {
+                    member_vk: sk.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                signature: sk.sign(b"test"),
+            });
+        room.room_state.recent_messages = messages;
+        room
     }
 
     #[test]
