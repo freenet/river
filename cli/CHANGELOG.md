@@ -4,6 +4,12 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Sending again after being removed for inactivity no longer risks losing your
+  deputies, and with them the bans they made, or your nickname. This could
+  happen when the room still held your record because of a ban in your part of
+  the invite tree.
+
 ## [0.2.39] - 2026-12-31
 
 ### Fixed
