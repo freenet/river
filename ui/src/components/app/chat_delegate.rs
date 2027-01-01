@@ -6856,14 +6856,14 @@ mod tests {
     /// of its first, freenet/freenet-core#6568). V44 (`c104ed88…`) is the
     /// outgoing generation.
     ///
-    /// Updated for V45 (room merge fixes, river-core 0.8.0 -> 0.8.1). V45
-    /// (`0077cdfe…`) is the outgoing generation.
+    /// Updated for V46 (a lost room-secret rotation is sent again). V46
+    /// (`db04db63…`) is the outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "db04db63f24c4dce22b89d0c742997980fb3a2c1f7e2df3c35515685f0698ef3",
+            "3462542cb45c4a51b36d296a6f084118b8ff533a1de1455f1e829052221f3349",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"
