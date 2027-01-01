@@ -3132,6 +3132,58 @@ fn carry_task(w: &mut Work) -> crate::rooms::carry::Predecessor {
     pred
 }
 
+/// From the start of a carry until the rooms it left in the store are read into the list, an
+/// empty list does not mean there are none: also after Try again, and once the task is dropped.
+#[test]
+fn older_rooms_settle_only_once_what_was_carried_is_listed() {
+    use crate::rooms::OlderRooms::{Failed, Looking, Settled};
+    let end = |w: &mut Work, carried: usize, taken: usize| {
+        let t = w.tasks.iter_mut().find(|t| t.is_carry()).unwrap();
+        t.step = Step::Done;
+        let Kind::Carry(c) = &mut t.kind else {
+            unreachable!()
+        };
+        (c.carried, c.taken) = (carried, taken);
+        w.note_done();
+        w.forget_done(&|_| false, Instant::now());
+        assert!(!w.tasks.iter().any(Task::is_carry));
+    };
+    // Written here, or stored by another writer meanwhile.
+    for (carried, taken) in [(1, 0), (0, 1)] {
+        let mut w = Work::default();
+        assert_eq!(w.older_rooms(), Settled);
+        carry_task(&mut w);
+        assert_eq!(w.older_rooms(), Looking);
+        // A read while it works settles nothing.
+        w.rooms_read();
+        assert_eq!(w.older_rooms(), Looking);
+        end(&mut w, carried, taken);
+        assert_eq!(w.older_rooms(), Looking);
+        w.rooms_read();
+        assert_eq!(w.older_rooms(), Settled);
+    }
+    // Failed, read again while it says so, then tried again.
+    let mut w = Work::default();
+    carry_task(&mut w);
+    w.tasks[0].fail("no answer", true);
+    w.note_done();
+    assert_eq!(w.older_rooms(), Failed);
+    w.rooms_read();
+    assert_eq!(w.older_rooms(), Failed);
+    let id = w.tasks[0].id;
+    assert!(w.retry(id));
+    assert_eq!(w.older_rooms(), Looking);
+    end(&mut w, 1, 0);
+    assert_eq!(w.older_rooms(), Looking);
+    w.rooms_read();
+    assert_eq!(w.older_rooms(), Settled);
+    // Nothing anywhere: a newcomer waits for no further read.
+    let mut w = Work::default();
+    carry_task(&mut w);
+    end(&mut w, 0, 0);
+    assert_eq!(w.older_rooms(), Settled);
+}
+
 /// A create the user asks for goes ahead of the carry at the carry's next request, instead of
 /// waiting for the whole walk.
 #[test]

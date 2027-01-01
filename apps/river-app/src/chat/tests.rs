@@ -1303,6 +1303,131 @@ fn no_node_rooms_says_where_rooms_come_from() {
 }
 
 #[test]
+fn a_newcomer_is_offered_river_lobby_first() {
+    use river_discover::start;
+    let mut rt = render(node_chat(), WINDOW_SIZE);
+    assert!(shows(&rt, start::WHAT_RIVER_IS));
+    press(&mut rt, "no-rooms-official");
+    assert_eq!(rt.take_url_requests(), [start::INVITE_FORM_URL]);
+    press(&mut rt, "no-rooms-lobby");
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    assert_eq!(
+        rt.state.chat.form.code.text,
+        super::discover::card_link(start::LOBBY_OWNER_KEY)
+    );
+    assert!(shows(&rt, "This is River Lobby"));
+    press(&mut rt, "form-submit");
+    assert!(rt.state.chat.outgoing.iter().any(|c| matches!(
+        &c.action,
+        crate::rooms::Action::JoinByLink { room, .. }
+            if bs58::encode(room.to_bytes()).into_string() == start::LOBBY_OWNER_KEY
+    )));
+}
+
+#[test]
+fn the_first_screens_other_ways_in_open_their_dialogs() {
+    for (key, kind) in [
+        ("no-rooms-create", super::DialogKind::Create),
+        ("no-rooms-code", super::DialogKind::Join),
+    ] {
+        let mut rt = render(node_chat(), WINDOW_SIZE);
+        press(&mut rt, key);
+        assert_eq!(rt.state.chat.form.open, Some(kind), "{key}");
+        assert_eq!(rt.state.chat.form.code.text, "");
+    }
+    let mut rt = render(node_chat(), WINDOW_SIZE);
+    press(&mut rt, "no-rooms-discover");
+    assert!(rt.state.chat.discover.open);
+}
+
+/// Nothing is offered that cannot be done yet.
+#[test]
+fn the_first_screen_offers_no_room_while_none_can_be_joined() {
+    type Set = fn(&mut crate::rooms::Issues);
+    let states: [Set; 3] = [
+        |i| i.setting_up = true,
+        |i| i.store_missing = true,
+        |i| i.update_required = true,
+    ];
+    for set in states {
+        let mut s = node_chat();
+        set(&mut s.chat.issues);
+        let rt = render(s, WINDOW_SIZE);
+        assert!(rt.find("no-rooms-hint").is_some());
+        for key in [
+            "no-rooms-lobby",
+            "no-rooms-official",
+            "no-rooms-create",
+            "no-rooms-code",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+    }
+}
+
+/// Someone who has rooms is not greeted as a newcomer while they are on their way, or when they
+/// could not be read: a room joined then could be one they are already in.
+#[test]
+fn a_returning_user_is_not_offered_the_first_screen_before_their_rooms_are_read() {
+    use crate::rooms::{Issues, OlderRooms};
+    let none_offered = |rt: &Runtime<RiverApp>, title: &str| {
+        assert!(shows(rt, title), "{title}");
+        for key in [
+            "no-rooms-lobby",
+            "no-rooms-official",
+            "no-rooms-create",
+            "no-rooms-code",
+        ] {
+            assert!(rt.find(key).is_none(), "{title}: {key}");
+        }
+    };
+    // As the app starts: nothing has come from the node, connected or not.
+    for status in [super::LinkStatus::Loading, super::LinkStatus::Reconnecting] {
+        let mut s = connected();
+        s.chat = super::Chat::new(super::Source::Node(status), Vec::new(), 0, 0, 0);
+        let mut rt = render(s, WINDOW_SIZE);
+        none_offered(&rt, "Looking for your rooms");
+        assert!(rt.find("no-rooms-discover").is_none());
+        // An empty list arrives: a newcomer, also if the connection is then lost.
+        for status in [super::LinkStatus::Loading, super::LinkStatus::Reconnecting] {
+            rt.update(|s, _| {
+                s.chat.show_node_rooms(Vec::new(), None, status, 29_000_000);
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("no-rooms-lobby").is_some());
+        }
+    }
+    for (issues, title) in [
+        (
+            Issues {
+                older_rooms: OlderRooms::Looking,
+                ..Default::default()
+            },
+            "Looking for your rooms",
+        ),
+        (
+            Issues {
+                older_rooms: OlderRooms::Failed,
+                ..Default::default()
+            },
+            "Some of your rooms are missing",
+        ),
+        (
+            Issues {
+                unreadable: 1,
+                ..Default::default()
+            },
+            "Some of your rooms are missing",
+        ),
+    ] {
+        let mut s = node_chat();
+        s.chat.issues = issues;
+        assert!(!super::view::no_rooms_hint(&s.chat).contains("  "));
+        none_offered(&render(s, WINDOW_SIZE), title);
+    }
+}
+
+#[test]
 fn what_the_node_rooms_are_missing_is_said_in_the_room_list() {
     let mut s = node_chat();
     s.chat.show_node_rooms(
@@ -1329,6 +1454,7 @@ fn what_the_node_rooms_are_missing_is_said_in_the_room_list() {
         unreadable: 2,
         update_required: true,
         setting_up: false,
+        older_rooms: Default::default(),
     };
     let rt = render(s, WINDOW_SIZE);
     for key in [

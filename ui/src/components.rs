@@ -4,6 +4,7 @@ pub(crate) mod connection_activity;
 pub mod conversation;
 pub mod direct_messages;
 pub mod discover;
+pub(crate) mod first_steps;
 pub mod foreground;
 pub(crate) mod icons;
 pub mod invite_click_interceptor;

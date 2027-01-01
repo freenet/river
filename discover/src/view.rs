@@ -80,13 +80,54 @@ pub fn availability_note(a: Availability) -> Option<&'static str> {
 /// The tags to offer as chips: each tag once (compared without case), most
 /// listed first, then alphabetical.
 pub fn tag_chips(hits: &[RoomHit]) -> Vec<String> {
+    counted_tags(hits).into_iter().map(|(t, _)| t).collect()
+}
+
+/// The most chips in the short row, before those switched on.
+pub const SHORT_CHIPS: usize = 3;
+
+/// The one short row shown until all the tags are asked for: the
+/// [`SHORT_CHIPS`] most listed, leaving out a tag on more than half the rooms,
+/// which narrows little (unless there is no other), and then every tag in `selected`, so a filter in force
+/// can be switched off. All of them when there are no more than that.
+pub fn short_chips(hits: &[RoomHit], selected: &[String]) -> Vec<String> {
+    let all = counted_tags(hits);
+    if all.len() <= SHORT_CHIPS {
+        return all.into_iter().map(|(t, _)| t).collect();
+    }
+    let on = |t: &str| {
+        selected
+            .iter()
+            .any(|s| s.to_lowercase() == t.to_lowercase())
+    };
+    let rare = all.iter().any(|(_, n)| n * 2 <= hits.len());
+    let (mut short, mut rest) = (Vec::new(), Vec::new());
+    for (tag, count) in all {
+        if short.len() < SHORT_CHIPS && (!rare || count * 2 <= hits.len()) {
+            short.push(tag);
+        } else if on(&tag) {
+            rest.push(tag);
+        }
+    }
+    short.append(&mut rest);
+    short
+}
+
+/// Each tag once, as first spelled, with how many rooms list it.
+fn counted_tags(hits: &[RoomHit]) -> Vec<(String, usize)> {
     // Indexed by the folded tag, so a large index costs one pass, not one pass
     // per distinct tag; the first spelling seen is the one shown.
     let mut counts: Vec<(String, String, usize)> = Vec::new();
     let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for tag in hits.iter().flat_map(|h| h.tags.iter()) {
+    let tags = hits
+        .iter()
+        .enumerate()
+        .flat_map(|(i, h)| h.tags.iter().map(move |t| (i, t)));
+    let mut in_hit = std::collections::HashSet::new();
+    for (hit, tag) in tags {
         let lower = tag.to_lowercase();
-        if lower.is_empty() {
+        // Once per room, however many spellings of it the room lists.
+        if lower.is_empty() || !in_hit.insert((hit, lower.clone())) {
             continue;
         }
         match at.get(&lower) {
@@ -98,7 +139,7 @@ pub fn tag_chips(hits: &[RoomHit]) -> Vec<String> {
         }
     }
     counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-    counts.into_iter().map(|(_, shown, _)| shown).collect()
+    counts.into_iter().map(|(_, shown, n)| (shown, n)).collect()
 }
 
 fn score(h: &RoomHit, q: &str) -> u8 {
@@ -341,5 +382,34 @@ mod tests {
             hit("C", "", &["dev", "chat", ""], false),
         ];
         assert_eq!(tag_chips(&hits), ["Chat", "dev", "art"]);
+    }
+
+    #[test]
+    fn the_short_row_leaves_out_tags_most_rooms_have_but_not_ones_switched_on() {
+        let hits = vec![
+            hit("A", "", &["chat", "freenet", "music"], false),
+            hit("B", "", &["chat", "freenet", "art"], false),
+            hit("C", "", &["chat", "games"], false),
+            hit("D", "", &["Chat", "zoo"], false),
+        ];
+        let on = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(short_chips(&hits, &[]), ["freenet", "art", "games"]);
+        assert_eq!(
+            short_chips(&hits, &on(&["ZOO", "chat", "art"])),
+            ["freenet", "art", "games", "chat", "zoo"]
+        );
+        // Few enough to show whole, common ones too.
+        assert_eq!(short_chips(&hits[2..], &[]), ["chat", "games", "zoo"]);
+        assert!(short_chips(&[], &[]).is_empty());
+        // Every tag on every room: still a row, not only "More tags".
+        let mut one = hits[..1].to_vec();
+        one[0].tags = ["d", "c", "b", "a"].map(String::from).to_vec();
+        assert_eq!(short_chips(&one, &[]), ["a", "b", "c"]);
+        // Two spellings on one room are one room with the tag, not two.
+        let mut two = vec![one[0].clone(), one[0].clone(), one[0].clone()];
+        two[0].tags = ["Art", "art", "b", "c", "d"].map(String::from).to_vec();
+        two[1].tags = vec!["b".into()];
+        two[2].tags = vec![];
+        assert_eq!(short_chips(&two, &[]), ["Art", "c", "d"]);
     }
 }

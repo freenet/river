@@ -321,6 +321,20 @@ pub struct Issues {
     pub update_required: bool,
     /// River's storage is not set up yet: the app is checking River's version first.
     pub setting_up: bool,
+    /// Until this settles, an empty list does not mean the user has no rooms.
+    pub older_rooms: OlderRooms,
+}
+
+/// Whether rooms of earlier River versions may still be on their way into the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OlderRooms {
+    /// Looked for, and whatever there was is in the list.
+    #[default]
+    Settled,
+    /// Being looked for or carried over.
+    Looking,
+    /// Some could not be carried over; the work list says why and offers Try again.
+    Failed,
 }
 
 /// What the background work reports to the window. Its `Debug` hides an invitation's link,
@@ -4383,6 +4397,7 @@ impl Rooms {
             // set up" in between.
             setting_up: self.register_deferred
                 || (self.register_first && self.store_missing && !self.update_required),
+            older_rooms: self.outbox.work.older_rooms(),
         }
     }
 

@@ -105,6 +105,7 @@ use self::pending_effects::{apply_pending_effects, own_reaction_after_pending};
 use self::reaction_picker::{ReactionInvoker, ReactionPicker, ReactionSurfaces};
 use self::seal::SealInput;
 use crate::components::conversation::message_input::MessageInput;
+use crate::components::first_steps::{OfficialInviteLink, OwnRoomOrCode, StartButtons};
 use crate::components::user_wait_dots::{RoomWaitDock, RoomWaitSpacer, WelcomeWaitSlot};
 use chrono::{DateTime, Utc};
 use dioxus::logger::tracing::*;
@@ -1484,20 +1485,15 @@ type MessageGroupsValue = Rc<(
 ///
 /// One component so the three unresolved arms and the Welcome arm cannot drift.
 #[component]
-fn NoRoomFooter() -> Element {
-    let invite_href = match crate::components::app::moved_dms::website_host() {
-        Some(host) => format!("https://freenet.org/try/?host={host}"),
-        None => "https://freenet.org/quickstart#invite-form".to_string(),
-    };
+fn NoRoomFooter(
+    /// The Welcome screen's extra ways in, which the loading states leave out.
+    #[props(default)]
+    more: bool,
+) -> Element {
     rsx! {
-        p { class: "text-text-muted mt-3",
-            a {
-                class: "text-accent hover:underline",
-                href: invite_href,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                "Click here to get an invitation to room \"Freenet Official\""
-            }
+        OfficialInviteLink {}
+        if more {
+            OwnRoomOrCode {}
         }
         div { class: "mt-8 md:hidden",
             crate::components::members::ConnectionStatusIndicator {}
@@ -4152,20 +4148,22 @@ pub fn Conversation() -> Element {
                             // which is the #397 -> #509 story exactly.
                             crate::components::room_list::RoomListDisplay::Empty
                             | crate::components::room_list::RoomListDisplay::List => rsx! {
-                                div { class: "flex-1 flex flex-col items-center justify-center text-center p-8",
+                                // Scrolls when a short window cannot hold it all, from its top.
+                                div { class: "flex-1 min-h-0 overflow-y-auto flex flex-col items-center [justify-content:safe_center] text-center p-6 md:p-8",
                                     img {
-                                        class: "w-24 h-24 mb-6 opacity-50",
+                                        class: "w-16 h-16 md:w-24 md:h-24 mb-4 md:mb-6 opacity-50 flex-shrink-0",
                                         src: asset!("/assets/river_logo.svg"),
                                         alt: "River Logo"
                                     }
                                     h1 { class: "text-2xl font-semibold text-text mb-2",
-                                        "Welcome to River"
+                                        "{river_discover::start::TITLE}"
                                     }
-                                    p { class: "text-text-muted",
-                                        "Create a new room, or get invited to an existing one."
+                                    p { class: "text-sm md:text-base text-text-muted max-w-sm",
+                                        "{river_discover::start::WHAT_RIVER_IS}"
                                     }
+                                    StartButtons {}
+                                    NoRoomFooter { more: true }
                                     WelcomeWaitSlot {}
-                                    NoRoomFooter {}
                                 }
                             },
                         }
@@ -6782,14 +6780,15 @@ mod tests {
         // never connects never runs `begin_load_attempt`, so the 60s backstop
         // is never armed either.
         assert_eq!(
-            squashed.matches("NoRoomFooter{}").count(),
+            squashed.matches("NoRoomFooter{}").count()
+                + squashed.matches("NoRoomFooter{more:true}").count(),
             4,
             "every arm of the no-room screen must render `NoRoomFooter` — the \
              invite link and the connection pill are useful in all of them, and \
              the pill is what makes 'Check your connection' actionable"
         );
         assert!(
-            squashed.contains("fnNoRoomFooter()->Element{"),
+            squashed.contains("fnNoRoomFooter("),
             "the shared footer must exist as one component, so the arms cannot \
              drift on what it contains"
         );

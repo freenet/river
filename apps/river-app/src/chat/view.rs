@@ -7,7 +7,9 @@ use std::hash::{Hash, Hasher};
 
 use rune::tok::TextStyle;
 use rune::{Color, Cx, El, GrowthSpec, Pixels, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, Kit, ScrollBar, ScrollBarStyle, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, Checkbox, ControlSize, Kit, ScrollBar, ScrollBarStyle, TextInput,
+};
 
 use super::conversation::{Heights, avatar, conversation, mention_overlay, picker_overlay};
 use super::dialog_kit::{self as dk, DialogSpec};
@@ -17,7 +19,10 @@ use super::model::{self, Member, Role, Room};
 use super::style::{self as st, Palette};
 use super::visual_fold;
 use super::{Chat, DialogKind, InviteState, JoinPreview, LinkStatus, Source};
+use river_discover::start;
+
 use crate::RiverApp;
+use crate::rooms::OlderRooms;
 use crate::rooms::work::{WorkState, WorkView};
 
 /// Below this window width the members panel gives way to the conversation, as the web UI
@@ -28,6 +33,8 @@ const ROOMS_W: f32 = 256.0;
 const ROOMS_NARROW_W: f32 = 216.0;
 const MEMBERS_W: f32 = 248.0;
 const BRAND_H: f32 = 60.0;
+/// How wide the first screen's two main buttons are.
+const START_W: f32 = 300.0;
 pub(super) const HEADER_H: f32 = 64.0;
 
 /// The tooltip on controls that are drawn but do nothing yet.
@@ -94,7 +101,7 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
         super::shortcuts::shortcuts_dialog(chat, win_h, &k, &mut layer);
     }
     let Some(room) = chat.room() else {
-        return finish(screen.child(no_rooms(chat, &p)), layer);
+        return finish(screen.child(no_rooms(chat, &p, &k)), layer);
     };
     // Over whatever fills the main pane: the quick switcher opens it from any of them.
     if let Some(uid) = &chat.member_modal {
@@ -241,6 +248,11 @@ computer solves a short puzzle. For an invite-only room, ask a member for an inv
 pub(crate) const ROOM_LINK_DISCOVER_NOTE: &str = "This is the room you picked in Discover. If \
 anyone can join it, you can join it here: your first message joins you, after your computer \
 solves a short puzzle. For an invite-only room, ask a member for an invitation.";
+
+/// Said for River Lobby, which anyone can join, however its link came to be filled in.
+pub(crate) const LOBBY_JOIN_NOTE: &str = "This is River Lobby, which is open to everyone. Choose \
+the nickname you will have there. Your first message joins you, after your computer solves a \
+short puzzle.";
 
 /// Whether the join dialog's link names a room not in the list whose owner key is known (either
 /// from the link directly or from resolving a short handle in-app): then it is joined here.
@@ -468,8 +480,11 @@ fn dialogs(chat: &Chat, k: &Kit, layer: &mut Vec<El>) {
                     )));
                 }
                 JoinPreview::RoomLink { name: None, .. } if room_link_joins(chat) => {
+                    let link = chat.form.code.text.trim();
                     body = body.child(note(
-                        if chat.form.from_discover.as_deref() == Some(chat.form.code.text.trim()) {
+                        if link == super::discover::card_link(start::LOBBY_OWNER_KEY) {
+                            LOBBY_JOIN_NOTE.to_owned()
+                        } else if chat.form.from_discover.as_deref() == Some(link) {
                             ROOM_LINK_DISCOVER_NOTE.to_owned()
                         } else {
                             ROOM_LINK_JOIN_NOTE.to_owned()
@@ -1290,36 +1305,104 @@ pub(super) fn no_rooms_hint(chat: &Chat) -> &'static str {
              save rooms. Restart Freenet and then this app. If it keeps happening, update this \
              app."
         }
+        Source::Node(_) if chat.looking_for_rooms() => {
+            "After an update this can take a minute or two."
+        }
+        Source::Node(_) if chat.issues.older_rooms == OlderRooms::Failed => {
+            "River couldn't bring over all your rooms from an earlier version. The room list says \
+             why, and what helps."
+        }
+        Source::Node(_) if chat.issues.unreadable > 0 => {
+            "You have rooms saved on this computer, but River couldn't read them."
+        }
         Source::Node(_) => {
-            "Create a room, or enter an invite code to join one. Rooms you create or join in \
-             River in your browser, on this computer, show up here too."
+            "Rooms you create or join in River in your browser, on this computer, show up here \
+             too."
         }
     }
 }
 
-fn no_rooms(chat: &Chat, p: &Palette) -> El {
-    let hint = no_rooms_hint(chat);
-    col()
+/// Whether this is someone with no rooms who can join one now: the node has River's storage, and
+/// the user's rooms were read and carried over from earlier versions. Until they were, joining a
+/// room the user is already in would give them a second identity there.
+fn can_start(chat: &Chat) -> bool {
+    let i = &chat.issues;
+    chat.can_change_rooms()
+        && !i.update_required
+        && !i.setting_up
+        && !i.store_missing
+        && !chat.looking_for_rooms()
+        && !rooms_missing(chat)
+}
+
+/// Whether the user has rooms that could not be read or carried over.
+fn rooms_missing(chat: &Chat) -> bool {
+    chat.issues.unreadable > 0 || chat.issues.older_rooms == OlderRooms::Failed
+}
+
+/// The main pane with no rooms. Once one can be joined it offers the web UI's ways in
+/// (`river_discover::start`), River Lobby first; before that, and when something is wrong, it
+/// says what.
+fn no_rooms(chat: &Chat, p: &Palette, k: &Kit) -> El {
+    let start = can_start(chat);
+    let i = &chat.issues;
+    let title = if start {
+        start::TITLE
+    } else if i.update_required || i.setting_up || i.store_missing {
+        "No rooms yet"
+    } else if chat.looking_for_rooms() {
+        "Looking for your rooms"
+    } else if rooms_missing(chat) {
+        "Some of your rooms are missing"
+    } else {
+        "No rooms yet"
+    };
+    // Centred, and clear of the pane's edges in the smallest window.
+    let para = |text: &'static str, key: &'static str| {
+        label(text, st::BODY, p.text_secondary)
+            .align(rune::Align::Center)
+            .key(key)
+            .wrap()
+            .max_w(460.0)
+    };
+    let mut c = col()
         .key("no-rooms")
         .grow(1.0)
         .h_full()
+        .px(24.0)
         .center()
-        .gap(8.0)
-        .child(label("No rooms yet", st::TITLE, p.text))
-        .child(
-            label(hint, st::BODY, p.text_secondary)
-                .key("no-rooms-hint")
-                .wrap()
-                .max_w(460.0),
-        )
-        // As the web UI's empty room list offers it: a public room is one way to start.
-        .child(
+        .gap(10.0)
+        .child(label(title, st::TITLE, p.text).key("no-rooms-title"));
+    if start {
+        c = c.child(para(start::WHAT_RIVER_IS, "no-rooms-what")).child(
+            // The button and its caption, as one.
+            col()
+                .gap(4.0)
+                .center()
+                .pt(10.0)
+                .pb(6.0)
+                .child(
+                    Button::new(start::LOBBY_BUTTON)
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::ExtraLarge)
+                        .on_press(|s: &mut RiverApp| s.chat.discover_choose(start::LOBBY_OWNER_KEY))
+                        .build(k)
+                        .key("no-rooms-lobby")
+                        .w(START_W),
+                )
+                .child(label(start::LOBBY_NOTE, st::SMALL, p.text_muted)),
+        );
+    }
+    // As the web UI's empty room list offers it: a public room is one way to start.
+    // Not while the rooms are looked for: the one picked could be one of them.
+    if !chat.looking_for_rooms() {
+        c = c.child(
             row()
                 .key("no-rooms-discover")
                 .role("button")
-                .label("Discover rooms")
+                .label(start::BROWSE_BUTTON)
+                .w(START_W)
                 .h(34.0)
-                .px(14.0)
                 .gap(8.0)
                 .radius(8.0)
                 .center()
@@ -1330,8 +1413,41 @@ fn no_rooms(chat: &Chat, p: &Palette) -> El {
                     s.chat.open_discover();
                 })
                 .child(icon(&rune_kit::glyphs::SEARCH, 14.0).color(p.accent))
-                .child(label("Discover rooms", st::ROOM, p.accent)),
-        )
+                .child(label(start::BROWSE_BUTTON, st::ROOM, p.accent)),
+        );
+    }
+    if start {
+        let ink = p.accent;
+        c = c
+            .child(
+                // A link, in a link's colour: it leaves River.
+                Button::new(start::OFFICIAL_LINK)
+                    .variant(ButtonVariant::Ghost)
+                    .label_with(move |font, _| text(start::OFFICIAL_LINK).font(font).color(ink))
+                    .on_press_tx(|_: &mut RiverApp, tx: &mut rune::Tx| {
+                        let _ = tx.open_url(start::INVITE_FORM_URL);
+                    })
+                    .build(k)
+                    .key("no-rooms-official"),
+            )
+            .child(
+                row()
+                    .gap(4.0)
+                    .child(dk::quiet_button(
+                        k,
+                        start::CREATE_LINK,
+                        "no-rooms-create",
+                        |s| s.chat.open_dialog(DialogKind::Create),
+                    ))
+                    .child(dk::quiet_button(
+                        k,
+                        start::CODE_LINK,
+                        "no-rooms-code",
+                        |s| s.chat.open_dialog(DialogKind::Join),
+                    )),
+            );
+    }
+    c.child(para(no_rooms_hint(chat), "no-rooms-hint"))
 }
 
 // Members -------------------------------------------------------------------------------------

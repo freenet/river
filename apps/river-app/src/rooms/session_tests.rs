@@ -10660,6 +10660,20 @@ mod rekey {
         Running::start(node, &dir, pace)
     }
 
+    /// No empty list was reported as settled: that would greet the user as a newcomer.
+    fn never_taken_for_a_newcomer(session: &Running) {
+        let mut empty = 0;
+        for u in session.updates() {
+            if let RoomsUpdate::Rooms { rooms, issues, .. } = u
+                && rooms.is_empty()
+            {
+                assert_ne!(issues.older_rooms, crate::rooms::OlderRooms::Settled);
+                empty += 1;
+            }
+        }
+        assert!(empty > 0, "the list was empty at first");
+    }
+
     fn carrying_done(session: &Running) -> bool {
         session
             .last_work()
@@ -10892,6 +10906,7 @@ mod rekey {
             let expected: Vec<DelegateKey> = preds.iter().map(|p| p.key.clone()).collect();
             assert_eq!(order, expected);
         });
+        never_taken_for_a_newcomer(&session);
         // While it worked, the list said so.
         assert!(
             work_lines(&session)
@@ -11129,6 +11144,43 @@ mod rekey {
             .id;
         session.list(Action::RetryWork { id });
         session.wait_rooms("every room is shown", |r, _, _| names(r) == ["A", "B", "C"]);
+    }
+
+    /// The same with nothing carried before it stopped: the list stays empty until Try again
+    /// brings the room, and is never said to be all there is.
+    #[test]
+    fn rooms_brought_by_try_again_are_never_taken_for_none() {
+        let node = fake_node(vec![]);
+        let a = TestRoom::new(1, "A", 1, &["a1"]);
+        let preds = three_predecessors();
+        let silent = preds[0].key.clone();
+        node.with(|w| {
+            w.extra_legacy_keys = preds.iter().map(|p| p.key.clone()).collect();
+            on_network(w, &[&a]);
+            w.legacy.insert(
+                silent.clone(),
+                legacy_store(vec![(room_storage_key(&a.vk()), a.slot())]),
+            );
+            w.silence_legacy = Some(silent.clone());
+        });
+        let pace = Pace {
+            delegate_deadline: Duration::from_millis(300),
+            carry_predecessors: Some(preds.clone()),
+            ..quick()
+        };
+        let session = start(&node, "carry-retry-empty", pace);
+        let failed = || {
+            session
+                .last_work()
+                .into_iter()
+                .find(|w| matches!(w.state, WorkState::Failed { retry: true, .. }))
+        };
+        session.wait_until("the failure is shown", || failed().is_some());
+        node.with(|w| w.silence_legacy = None);
+        let id = failed().unwrap().id;
+        session.list(Action::RetryWork { id });
+        session.wait_rooms("the room is shown", |r, _, _| names(r) == ["A"]);
+        never_taken_for_a_newcomer(&session);
     }
 
     /// An earlier store that answers with an error stops the walk the same way, without a new

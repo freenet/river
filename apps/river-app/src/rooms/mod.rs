@@ -106,7 +106,7 @@ use std::sync::{Arc, Mutex};
 
 pub use identity::IdentityToken;
 pub use outbox::{Action, Command, InviteCode};
-pub use session::{Access, Issues, LinkStatus, RoomsUpdate};
+pub use session::{Access, Issues, LinkStatus, OlderRooms, RoomsUpdate};
 
 /// The node's client API on this computer, which River uses unless told another
 /// ([`crate::address`]).

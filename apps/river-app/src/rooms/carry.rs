@@ -545,6 +545,9 @@ pub struct Carry {
     pub carried: usize,
     /// Tombstones written.
     pub tombstones: usize,
+    /// Rooms not written because their key held something by then: another writer's, stored
+    /// since this app read the store.
+    pub taken: usize,
     /// Whether the room list was empty when the walk began, and no room was written since.
     list_was_empty: bool,
     /// When the walk sent its first request ([`super::work::WALK_BUDGET`]).
@@ -619,6 +622,7 @@ impl Carry {
             not_installed: 0,
             carried: 0,
             tombstones: 0,
+            taken: 0,
             list_was_empty,
             began: None,
         }
@@ -1256,6 +1260,7 @@ impl Carry {
             return;
         };
         self.list_was_empty &= !room;
+        self.taken += usize::from(room && !stored);
         match (found.item, self.write_step) {
             (Item::Room(..), WriteStep::Slot) if stored => {
                 self.carried += 1;

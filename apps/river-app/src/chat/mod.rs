@@ -511,6 +511,8 @@ pub struct Chat {
     /// Whether rooms from the node have been shown yet, so the room the web UI had open opens
     /// only the first time.
     node_rooms_shown: bool,
+    /// The node's list of rooms arrived, even an empty one.
+    list_arrived: bool,
     /// What the rooms from the node are missing, for the room list and the empty screen.
     pub issues: crate::rooms::Issues,
     /// Replying, editing or deleting in the open room.
@@ -1042,6 +1044,7 @@ impl Chat {
             read: HashMap::new(),
             seen_ahead: HashMap::new(),
             node_rooms_shown: false,
+            list_arrived: false,
             issues: Default::default(),
             mode: Mode::Write,
             picker: None,
@@ -1354,6 +1357,7 @@ impl Chat {
         self.full_list = status == LinkStatus::Live && !self.catching_up;
         self.catching_up = status != LinkStatus::Live;
         self.source = Source::Node(status);
+        self.list_arrived = true;
         // The menu belongs to what was on screen; a new list may have removed it.
         self.link_menu = None;
         self.now = now;
@@ -2154,6 +2158,14 @@ impl Chat {
     /// Whether rooms can be created, joined and invited to: only rooms from the node.
     pub fn can_change_rooms(&self) -> bool {
         matches!(self.source, Source::Node(_))
+    }
+
+    /// Whether the rooms the user has are still being read or carried over, so an empty list
+    /// does not mean there are none.
+    pub fn looking_for_rooms(&self) -> bool {
+        let arrived = self.list_arrived || self.source == Source::Node(LinkStatus::Live);
+        self.can_change_rooms()
+            && (!arrived || self.issues.older_rooms == crate::rooms::OlderRooms::Looking)
     }
 
     /// Open the create or join dialog, empty.

@@ -8,7 +8,7 @@ import { callRiverTest, RoomsLoadState } from "./river-test";
 // them entirely inside the rooms rail. Below the 768px breakpoint that panel is
 // `display:none` rather than unmounted, and the default mobile view is Chat, so
 // for the whole load window the only thing a phone user could see was the
-// conversation panel's no-room screen — which rendered "Welcome to River /
+// conversation panel's no-room screen — which rendered the then "Welcome to River /
 // Create a new room, or get invited to an existing one" regardless of state.
 //
 // So mobile affirmatively told a mid-load user they had no rooms, and a FAILED
@@ -65,6 +65,8 @@ for (const { label, viewport, isMobile } of [
 
       // The bug: the false-empty invitation to create a room.
       await expect(page.getByText(WELCOME)).toHaveCount(0);
+      for (const id of ["welcome-lobby-button", "welcome-create-button", "welcome-code-button"])
+        await expect(page.getByTestId(id)).toHaveCount(0);
 
       // The connection pill must SURVIVE this state, not be hidden by it.
       // A node that never connects leaves the load state at its `Loading`

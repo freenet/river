@@ -1002,6 +1002,9 @@ enum Space {
 /// The tasks, oldest first. Only the oldest one still working works.
 #[derive(Default)]
 pub struct Work {
+    /// A carry finished with rooms in the store that are not read into the list yet. Outlives
+    /// the task, which [`Work::forget_done`] drops before that read.
+    carry_unread: bool,
     /// There is a message history that can give up space, so a refused write is not the end.
     pub(super) history_kept: bool,
     space: Space,
@@ -2669,10 +2672,10 @@ impl Work {
             // A leave that failed before the tombstone was stored: the room was taken off the
             // screen, so the stored rooms are read to show it again.
             let restored = t.is_leave() && t.failed.is_some() && t.step == Step::Slot;
-            // A carry that wrote nothing did not change the current store; reloading would only
-            // add an unnecessary store read that can race with early user updates.
-            let noop_carry =
-                matches!(&t.kind, Kind::Carry(c) if c.carried == 0 && c.tombstones == 0);
+            // A carry that wrote nothing, and found no room another writer stored meanwhile, leaves
+            // the store as it was read; reloading would only add an unnecessary store read that
+            // can race with early user updates.
+            let noop_carry = matches!(&t.kind, Kind::Carry(c) if c.carried == 0 && c.tombstones == 0 && c.taken == 0);
             if t.step == Step::Done
                 && t.failed.is_none()
                 && !t.reload_asked
@@ -2684,6 +2687,7 @@ impl Work {
             {
                 t.reload_asked = true;
                 self.reload = true;
+                self.carry_unread |= t.is_carry();
             }
         }
     }
@@ -2732,9 +2736,23 @@ impl Work {
             .collect()
     }
 
+    /// Whether rooms of earlier River versions may still be missing from the list.
+    pub fn older_rooms(&self) -> super::OlderRooms {
+        use super::OlderRooms::{Failed, Looking, Settled};
+        let carry = self.tasks.iter().find(|t| t.is_carry());
+        if carry.is_some_and(|t| matches!(t.failed, Some((_, true)))) {
+            Failed
+        } else if self.carry_unread || carry.is_some_and(Task::running) {
+            Looking
+        } else {
+            Settled
+        }
+    }
+
     /// The stored rooms were just read, and say which rooms there are: a finished leave has
     /// done its work (the read does not list the room, or a rejoin since put it back).
     pub fn rooms_read(&mut self) {
+        self.carry_unread = false;
         self.tasks
             .retain(|t| !(t.is_leave() && t.step == Step::Done && t.failed.is_none()));
     }

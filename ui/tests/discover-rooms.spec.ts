@@ -128,6 +128,15 @@ test("search and tag chips narrow the list", async ({ page }) => {
   await search.fill("");
   await expect(titles(page)).toHaveCount(4);
 
+  // One short row until the rest are asked for.
+  const tags = page.getByTestId("discover-tag");
+  const more = page.getByTestId("discover-tags-more");
+  await expect(tags).toHaveCount(3);
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await more.click();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  expect(await tags.count()).toBeGreaterThan(3);
+
   // "chat" is on two rooms.
   await page.getByTestId("discover-tag").filter({ hasText: /^chat$/ }).click();
   await expect(titles(page)).toHaveText(["Atlas Open Room", "Atlas Quiet Room"]);
@@ -318,6 +327,10 @@ test.describe("narrow screens", () => {
     const card = await page.getByTestId("discover-card").first().boundingBox();
     expect(card!.x).toBeGreaterThanOrEqual(0);
     expect(card!.x + card!.width).toBeLessThanOrEqual(360);
+    // The tags keep to one row.
+    const tags = await page.getByTestId("discover-tags").boundingBox();
+    const tag = await page.getByTestId("discover-tag").first().boundingBox();
+    expect(tags!.height).toBeLessThan(tag!.height * 2);
     await shot(page, "phone-list");
     await page.getByTestId("discover-card").first().click();
     await expect(page.getByTestId("viewed-room")).toBeVisible();
