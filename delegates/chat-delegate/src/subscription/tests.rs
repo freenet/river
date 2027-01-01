@@ -32,15 +32,16 @@
 //! - **Notification handler with a store that can refuse writes**:
 //!   `handle_contract_notification` takes the `SecretStore` trait, so the
 //!   `RefusingStore` tests at the end of this file drive it end to end
-//!   (rotation stores the secret and member set; a refused write publishes
-//!   nothing and advances nothing; a retry succeeds). The host `DelegateCtx`
+//!   (rotation stores the secret and member set; a refused write does not stop
+//!   the rotation; one that never landed is sent again). The host `DelegateCtx`
 //!   itself is still a stub.
 
 use super::*;
 use ed25519_dalek::SigningKey;
 use freenet_stdlib::prelude::{
     ApplicationMessage, ContractInstanceId, ContractNotification, DelegateCtx, DelegateInterface,
-    InboundDelegateMsg, MessageOrigin, OutboundDelegateMsg, Parameters, UpdateData,
+    InboundDelegateMsg, MessageOrigin, OutboundDelegateMsg, Parameters, UpdateContractResponse,
+    UpdateData,
 };
 use rand::rngs::OsRng;
 use river_core::chat_delegate::ChatDelegateRequestMsg;
@@ -1488,6 +1489,7 @@ fn banning_a_deputy_removes_its_invitee_too_and_rotates_the_secret() {
 #[test]
 fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let (mut store, n, room) = rotation_fixture();
+    let private = n.clone();
     // Re-state the notification as a public room.
     let mut state: ChatRoomStateV1 = ciborium::from_reader(n.new_state.as_ref()).unwrap();
     let mut config = state.configuration.configuration.clone();
@@ -1515,6 +1517,11 @@ fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let out = handle_contract_notification(&mut healthy, n.clone()).unwrap();
     assert!(out.is_empty());
     assert!(healthy.map.contains_key(&secret_keys::member_set(&room)));
+    // Nothing is owed if the room then turns private with the same members.
+    let out = handle_contract_notification(&mut healthy, private).unwrap();
+    assert!(sent_secrets(&out)
+        .iter()
+        .all(|s| s.current_version.is_none() && s.new_versions.is_empty()));
 
     store.refuse_prefixes = vec![secret_keys::member_set(&room)];
     let out = handle_contract_notification(&mut store, n).unwrap();
@@ -1625,5 +1632,89 @@ fn a_backfill_waits_for_the_owners_key() {
                 );
             }
         }
+    }
+}
+
+/// The secrets part of each update in `out`.
+fn sent_secrets(out: &[OutboundDelegateMsg]) -> Vec<SecretsDelta> {
+    out.iter()
+        .filter_map(|m| match m {
+            OutboundDelegateMsg::UpdateContractRequest(req) => match &req.update {
+                UpdateData::Delta(d) => {
+                    let delta: river_core::room_state::ChatRoomStateV1Delta =
+                        ciborium::from_reader(d.as_ref()).unwrap();
+                    delta.secrets
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// A rotation whose update never reaches the room is sent again on the next
+/// notification, although the member set has not changed since, and stops
+/// once the room shows the new version.
+#[test]
+fn a_rotation_that_never_landed_is_sent_again_until_the_room_shows_it() {
+    let (mut store, rotated, _, keys) = rotated_room_ab();
+    let b_id = MemberId::from(&keys[2].verifying_key());
+    let removed = renotify(&rotated, |s| {
+        s.members
+            .members
+            .retain(|m| MemberId::from(&m.member.member_vk) != b_id);
+        s.secrets
+            .encrypted_secrets_v2
+            .retain(|b| b.secret.member_id != b_id);
+        s.secrets
+            .member_key_wraps
+            .retain(|w| w.wrap.member_id != b_id);
+    });
+
+    let first = sent_secrets(&handle_contract_notification(&mut store, removed.clone()).unwrap());
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].current_version, Some(2));
+
+    // The update was lost: the room is still at v1 with the same members.
+    for _ in 0..2 {
+        let again =
+            sent_secrets(&handle_contract_notification(&mut store, removed.clone()).unwrap());
+        assert_eq!(
+            again, first,
+            "the same rotation is sent again, byte for byte"
+        );
+    }
+
+    // It lands: nothing more is owed.
+    let out = handle_contract_notification(&mut store, removed.clone()).unwrap();
+    let landed = apply_rotation(&removed, &out);
+    let out = handle_contract_notification(&mut store, landed.clone()).unwrap();
+    assert!(out.is_empty(), "a rotation that landed is not repeated");
+
+    // Nor when the room has moved past it (a manual rotation in the UI).
+    let past = renotify(&landed, |s| s.secrets.current_version = 3);
+    let out = handle_contract_notification(&mut store, past).unwrap();
+    assert!(sent_secrets(&out)
+        .iter()
+        .all(|s| s.current_version.is_none() && s.new_versions.is_empty()));
+}
+
+/// The node reports the outcome of every update the delegate sends. That is
+/// expected, whether it succeeded or not, so it is never an error.
+#[test]
+fn the_outcome_of_an_update_is_accepted() {
+    for result in [Ok(()), Err("refused".to_string())] {
+        let out = crate::ChatDelegate::process(
+            &mut DelegateCtx::default(),
+            Parameters::from(vec![]),
+            None,
+            InboundDelegateMsg::UpdateContractResponse(UpdateContractResponse {
+                contract_id: ContractInstanceId::new([9u8; 32]),
+                result,
+                context: Default::default(),
+            }),
+        )
+        .expect("an update's outcome is not an error");
+        assert!(out.is_empty());
     }
 }
