@@ -10471,6 +10471,22 @@ pub fn save_outbound_dm_now(
     });
 }
 
+/// The `(recipient, token)` of every direct message in `room` that its recipient
+/// purged. No plaintext copy of these may be shown or kept.
+pub(crate) fn purged_dms(room: &RoomData) -> impl Iterator<Item = (MemberId, PurgeToken)> + '_ {
+    room.room_state
+        .direct_messages
+        .purges
+        .iter()
+        .flat_map(|envelope| {
+            envelope
+                .state
+                .purged
+                .iter()
+                .map(|token| (envelope.recipient_id, *token))
+        })
+}
+
 /// Drop cached outbound-DM entries whose token appears in some
 /// recipient's purge envelope on a loaded room. This is the explicit
 /// tombstone signal — the recipient signed an `AuthorizedRecipientPurges`
@@ -10513,11 +10529,7 @@ pub fn prune_outbound_dms_for_purges() {
         };
         let mut keys = std::collections::HashSet::new();
         for (owner_vk, room_data) in &rooms.map {
-            for envelope in &room_data.room_state.direct_messages.purges {
-                for token in &envelope.state.purged {
-                    keys.insert((*owner_vk, envelope.recipient_id, *token));
-                }
-            }
+            keys.extend(purged_dms(room_data).map(|(to, token)| (*owner_vk, to, token)));
         }
         keys
     };
@@ -12069,6 +12081,15 @@ pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt
     recovery_latch != u64::from(attempt) + 1
 }
 
+/// Sweep the older generations over rooms already loaded, whatever this session
+/// or a stored marker concluded about them. Call after [`mark_recovery_sweep`],
+/// so the answers stay off the load state.
+pub(crate) async fn sweep_older_generations_again() {
+    LEGACY_MIGRATION_ATTEMPTED.store(false, Ordering::Relaxed);
+    super::legacy_sweep_marker::request_fresh_sweep();
+    fire_legacy_migration_request().await;
+}
+
 /// Fire requests to load rooms from all known legacy delegates, newest
 /// generation first, in waves (freenet/river#809). Only the first wave is sent
 /// before this returns; the rest follow from a background task, each once the
@@ -12079,7 +12100,9 @@ pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt
 /// rooms_data** (see freenet/river#253). Firing this while the current delegate
 /// may have data is unsafe because a legacy response can trigger a save that
 /// overwrites the current delegate's storage before its GET response arrives,
-/// destroying rooms the user created after the last legacy snapshot.
+/// destroying rooms the user created after the last legacy snapshot. The one
+/// other caller is [`sweep_older_generations_again`], after a per-room load has
+/// settled: the rooms are in memory by then, and each answer merges into them.
 ///
 /// Returns `true` if it actually dispatched legacy probes, `false` if it skipped
 /// (already attempted this session). The journaled walk is driven separately,
