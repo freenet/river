@@ -839,12 +839,14 @@ fn NumericConfigField(
     // What the owner has typed and not yet had saved. None shows the stored value,
     // so the field follows the room's state, not only what was last typed.
     let mut typed = use_signal(|| None::<String>);
-    let mut config_error = use_signal(|| None::<String>);
+    let config_error = use_signal(|| None::<String>);
 
     let update_value = move |evt: Event<FormData>| {
         let new_val_str = evt.value().to_string();
         typed.set(Some(new_val_str.clone()));
-        crate::util::defer(move || config_error.set(None));
+        crate::util::defer(move || {
+            crate::util::try_set(config_error, None);
+        });
 
         let Ok(new_val) = new_val_str.parse::<usize>() else {
             return;
@@ -1036,7 +1038,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
     // What the owner was asked (true: turn on). The question is withdrawn when
     // the room's policy already is what it asked for (changed from elsewhere),
     // which also keeps an unrelated edit that lands meanwhile from dropping it.
-    let mut confirming = use_signal(|| None::<bool>);
+    let confirming = use_signal(|| None::<bool>);
     let is_on = config.public_admission.is_some();
     let pending = confirming().filter(|on| *on != is_on);
     // A question the room has already answered (its policy changed elsewhere)
@@ -1074,7 +1076,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
                     is_on,
                     on_toggle: move |want_on: bool| {
                         // Nothing is signed until the owner confirms.
-                        crate::util::defer(move || confirming.set(Some(want_on)));
+                        crate::util::defer(move || { crate::util::try_set(confirming, Some(want_on)); });
                     },
                 }
                 span { class: "text-sm font-medium text-text", "Anyone can join (needs moderation)" }
@@ -1102,7 +1104,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
                             class: "px-3 py-1.5 rounded-lg text-sm font-semibold bg-danger text-white",
                             onclick: move |_| {
                                 crate::util::defer(move || {
-                                    confirming.set(None);
+                                    crate::util::try_set(confirming, None);
                                     commit(want_on);
                                 });
                             },
@@ -1112,7 +1114,7 @@ fn AnyoneCanJoinField(config: Configuration) -> Element {
                             "data-testid": "edit-room-anyone-can-join-cancel-button",
                             class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
                             onclick: move |_| {
-                                crate::util::defer(move || confirming.set(None));
+                                crate::util::defer(move || { crate::util::try_set(confirming, None); });
                             },
                             "Cancel"
                         }
@@ -1236,7 +1238,7 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
     };
     let config_error = use_signal(|| None::<String>);
     let note = use_signal(|| None::<String>);
-    let mut confirming = use_signal(|| None::<RaidQuestion>);
+    let confirming = use_signal(|| None::<RaidQuestion>);
     let Some(current) = config
         .public_admission
         .as_ref()
@@ -1368,7 +1370,7 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
                                     if confirming.try_peek().ok().map(|g| *g) != Some(Some(q)) {
                                         return;
                                     }
-                                    confirming.set(None);
+                                    crate::util::try_set(confirming, None);
                                     commit(q);
                                 });
                             },
@@ -1382,7 +1384,7 @@ fn MakeJoiningHarderField(config: Configuration) -> Element {
                             "data-testid": "edit-room-raid-cancel-button",
                             class: "px-3 py-1.5 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface-hover",
                             onclick: move |_| {
-                                crate::util::defer(move || confirming.set(None));
+                                crate::util::defer(move || { crate::util::try_set(confirming, None); });
                             },
                             "Cancel"
                         }
@@ -1473,7 +1475,7 @@ fn MaxMembersField(
     config: Configuration,
 ) -> Element {
     let mut max_members_input = use_signal(|| max_members.to_string());
-    let mut config_error = use_signal(|| None::<String>);
+    let config_error = use_signal(|| None::<String>);
 
     let update_max_members = move |evt: Event<FormData>| {
         if !is_owner {
@@ -1481,7 +1483,9 @@ fn MaxMembersField(
         }
         let new_val_str = evt.value().to_string();
         max_members_input.set(new_val_str.clone());
-        crate::util::defer(move || config_error.set(None));
+        crate::util::defer(move || {
+            crate::util::try_set(config_error, None);
+        });
 
         let Ok(new_max) = new_val_str.parse::<usize>() else {
             return;
@@ -2322,7 +2326,7 @@ mod tests {
         let squashed: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             squashed.contains(
-                "if confirming.try_peek().ok().map(|g| *g) != Some(Some(q)) { return; } confirming.set(None); commit(q);"
+                "if confirming.try_peek().ok().map(|g| *g) != Some(Some(q)) { return; } crate::util::try_set(confirming, None); commit(q);"
             ),
             "the confirm must check the question is still pending, clear it, then apply it"
         );

@@ -783,7 +783,7 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
         if let Some(current) = code.peek().clone() {
             crate::util::defer(move || {
                 mark_invitation_processed(&current);
-                code.set(None);
+                crate::util::try_set(code, None);
             });
         }
     });
@@ -799,7 +799,7 @@ pub fn DamagedInvitationModal(code: Signal<Option<String>>) -> Element {
             // from the address bar and dismissed, and an evicted valid entry
             // only means that old link prompts again if it is reopened.
             mark_invitation_processed(&current);
-            code.set(None);
+            crate::util::try_set(code, None);
         });
     };
     let dismiss_on_backdrop = dismiss.clone();
@@ -1053,10 +1053,7 @@ fn render_error_state(
 
 /// Renders the state when room is successfully subscribed and retrieved.
 /// Cleans up the invitation and returns empty to dismiss the modal.
-fn render_subscribed_state(
-    inv: &Invitation,
-    mut invitation: Signal<Option<Invitation>>,
-) -> Element {
+fn render_subscribed_state(inv: &Invitation, invitation: Signal<Option<Invitation>>) -> Element {
     let room_key = inv.room;
     // Mark the invitation processed NOW — at terminal success — rather than up
     // front in `accept_invitation`. This is the gravestone fix: marking on
@@ -1090,7 +1087,7 @@ fn render_subscribed_state(
         PENDING_INVITES.with_mut(|pending| {
             pending.map.remove(&room_key);
         });
-        invitation.set(None);
+        crate::util::try_set(invitation, None);
         info!(
             "Invitation accepted, closing modal for {:?}",
             MemberId::from(room_key)

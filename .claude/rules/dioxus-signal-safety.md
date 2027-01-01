@@ -179,6 +179,29 @@ let signing_keys = loaded_rooms.iter().map(|r| r.signing_key()).collect();
 crate::util::defer(move || { ROOMS.with_mut(|r| r.merge(loaded_rooms)); });
 ```
 
+**The component may be gone**: it can unmount before the closure runs (a
+viewed public room replaces `Conversation` and `MemberList`; a dialog closes).
+`set`, `peek` and the rest then panic on its own signals, and so does calling
+a handler it owns. Use `try_peek()` and `crate::util::try_set()`, and check
+`ReactionSurfaces::mounted()` before calling one of `Conversation`'s handlers.
+Global signals are never dropped.
+`deferred_uses_of_a_components_own_signals_are_fallible` checks this.
+
+```rust
+// WRONG: panics if the component unmounted since
+crate::util::defer(move || open.set(!*open.peek()));
+
+// RIGHT
+crate::util::defer(move || {
+    if let Ok(now) = open.try_peek().map(|open| *open) {
+        crate::util::try_set(open, !now);
+    }
+});
+```
+
+For the same reason a DOM listener or observer that a component installs must
+be owned by it and removed in `use_drop`, never leaked with `forget()`.
+
 See `defer()` in `util.rs`, `capture_runtime()` in `util.rs`,
 `mark_needs_sync()` in `app.rs`.
 

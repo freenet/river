@@ -209,9 +209,9 @@ impl ReactionSurfaces {
         }
         self.close();
         self.close_owner_list_now();
-        let mut slot = self.mobile;
-        slot.set(Some(opening));
-        dom::hold_background(true);
+        if crate::util::try_set(self.mobile, Some(opening)) {
+            dom::hold_background(true);
+        }
     }
 
     /// Close the open sheet and let go of what it held: the dialog and the

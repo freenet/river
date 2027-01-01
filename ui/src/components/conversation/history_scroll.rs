@@ -1000,7 +1000,7 @@ pub(super) fn follow_arrival_at_end(
 #[cfg(target_arch = "wasm32")]
 pub(super) fn complete_scroll_request(
     reader: &ReaderPosition,
-    mut opening_snap_done: Signal<bool>,
+    opening_snap_done: Signal<bool>,
 ) -> bool {
     let Some(request) = reader.request.borrow().clone() else {
         return false;
@@ -1048,8 +1048,10 @@ pub(super) fn complete_scroll_request(
     // The strips wait for the view to reach the end once (#501). Deferred:
     // this can run from a raw observer callback, and the signal is rendered.
     crate::util::defer(move || {
-        if CURRENT_ROOM.peek().owner_key == request.room && !*opening_snap_done.peek() {
-            opening_snap_done.set(true);
+        if CURRENT_ROOM.peek().owner_key == request.room
+            && opening_snap_done.try_peek().is_ok_and(|done| !*done)
+        {
+            crate::util::try_set(opening_snap_done, true);
         }
     });
     true
@@ -1117,19 +1119,18 @@ fn trim_is_due(container: &web_sys::Element, overgrown: bool, reader: &ReaderPos
 /// Listen for the history's scroll settling. Each settle remembers the reading
 /// position, and a settle at the exact bottom trims a grown window.
 ///
-/// Returns whether the listener was installed; `false` means the container was
-/// not in the DOM yet and the caller should try again.
+/// `None` means the container was not in the DOM yet and the caller should try
+/// again. The listeners last as long as what this returns, which the
+/// conversation keeps until it unmounts (a viewed public room replaces it).
 #[cfg(target_arch = "wasm32")]
 #[must_use]
 pub(super) fn install_scroll_settle_listener(
     window_items: Signal<usize>,
     reader: Rc<ReaderPosition>,
-) -> bool {
+) -> Option<ScrollListeners> {
     use wasm_bindgen::prelude::*;
 
-    let Some(container) = ROOM_HISTORY.container() else {
-        return false;
-    };
+    let container = ROOM_HISTORY.container()?;
 
     // Passive throughout: none of these handlers call `preventDefault`, and the
     // jank this replaces (#151) came from doing work on the scroll path.
@@ -1162,7 +1163,6 @@ pub(super) fn install_scroll_settle_listener(
                 reader.window_overgrown.set(false);
                 let reader = reader.clone();
                 let epoch = reader.room_epoch.get();
-                let mut window_items = window_items;
                 crate::util::defer(move || {
                     // Re-check: the reader may have moved, switched rooms or hidden
                     // the panel since the settle.
@@ -1178,7 +1178,7 @@ pub(super) fn install_scroll_settle_listener(
                         return;
                     }
                     *reader.window_anchor.borrow_mut() = None;
-                    window_items.set(INITIAL_WINDOW_ITEMS);
+                    crate::util::try_set(window_items, INITIAL_WINDOW_ITEMS);
                 });
             }
             // A reader who scrolled back to the end by hand is held there, as a
@@ -1199,29 +1199,20 @@ pub(super) fn install_scroll_settle_listener(
         }) as Box<dyn FnMut()>)
     };
     let settle_fn: js_sys::Function = settle.as_ref().unchecked_ref::<js_sys::Function>().clone();
-    // Leaked deliberately, on the same reasoning as the IntersectionObserver
-    // below: `Conversation` mounts once for the app's lifetime (rooms are
-    // swapped by CSS, not by unmount) and `use_effect` has no cleanup hook, so
-    // there is nothing to disconnect these from.
-    settle.forget();
+    let debounce: Rc<std::cell::Cell<Option<i32>>> = Rc::default();
 
     // `scrollend` fires once, when the position has settled. Where it is
     // missing, a trailing debounce on `scroll` stands in; that listener still
     // measures nothing per event, it only resets a timer.
     let has_scrollend =
         js_sys::Reflect::has(&container, &JsValue::from_str("onscrollend")).unwrap_or(false);
-    if has_scrollend {
+    let (settle_event, on_settle_event) = if has_scrollend {
         let cb = Closure::wrap(Box::new(move |_: web_sys::Event| {
             let _ = settle_fn.call0(&JsValue::NULL);
         }) as Box<dyn FnMut(web_sys::Event)>);
-        let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
-            "scrollend",
-            cb.as_ref().unchecked_ref(),
-            &passive,
-        );
-        cb.forget();
+        ("scrollend", cb)
     } else {
-        let pending: Rc<std::cell::Cell<Option<i32>>> = Rc::new(std::cell::Cell::new(None));
+        let pending = debounce.clone();
         let cb = Closure::wrap(Box::new(move |_: web_sys::Event| {
             let Some(window) = web_sys::window() else {
                 return;
@@ -1236,13 +1227,8 @@ pub(super) fn install_scroll_settle_listener(
                 pending.set(Some(handle));
             }
         }) as Box<dyn FnMut(web_sys::Event)>);
-        let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
-            "scroll",
-            cb.as_ref().unchecked_ref(),
-            &passive,
-        );
-        cb.forget();
-    }
+        ("scroll", cb)
+    };
 
     // Release the hold only on a move the reader made: an upward scroll that
     // raises both of the view's edges, the top more than 4px above the end,
@@ -1272,14 +1258,50 @@ pub(super) fn install_scroll_settle_listener(
             .end_hold
             .set(end_hold_after_scroll(held, now, from_end));
     }) as Box<dyn FnMut(web_sys::Event)>);
-    let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
-        "scroll",
-        release_hold.as_ref().unchecked_ref(),
-        &passive,
-    );
-    release_hold.forget();
+    let on_scroll = vec![(settle_event, on_settle_event), ("scroll", release_hold)];
+    for (event, cb) in &on_scroll {
+        let _ = container.add_event_listener_with_callback_and_add_event_listener_options(
+            event,
+            cb.as_ref().unchecked_ref(),
+            &passive,
+        );
+    }
+    Some(ScrollListeners {
+        container,
+        on_scroll,
+        debounce,
+        _settle: settle,
+    })
+}
 
-    true
+/// The history's scroll listeners. Dropping this removes them and cancels a
+/// settle still waiting, so none can call a closure that has gone.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct ScrollListeners {
+    container: web_sys::Element,
+    on_scroll: Vec<(
+        &'static str,
+        wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>,
+    )>,
+    /// The timer of the trailing debounce, where `scrollend` is missing.
+    debounce: Rc<std::cell::Cell<Option<i32>>>,
+    /// What the settle event (or the timer) calls.
+    _settle: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ScrollListeners {
+    fn drop(&mut self) {
+        use wasm_bindgen::JsCast;
+        for (event, cb) in &self.on_scroll {
+            let _ = self
+                .container
+                .remove_event_listener_with_callback(event, cb.as_ref().unchecked_ref());
+        }
+        if let (Some(timer), Some(window)) = (self.debounce.take(), web_sys::window()) {
+            window.clear_timeout_with_handle(timer);
+        }
+    }
 }
 
 /// A patch landed while the history had no layout, and the ResizeObserver has
@@ -1362,28 +1384,24 @@ fn on_history_resize(reader: &ReaderPosition, opening_snap_done: Signal<bool>) {
 }
 
 /// Observe the history container and `#chat-content` with
-/// [`on_history_resize`]. Returns whether the observer was installed; `false`
-/// means the container was not in the DOM yet and the caller should try again.
+/// [`on_history_resize`]. `None` means the container was not in the DOM yet and
+/// the caller should try again. Observes as long as what this returns is kept.
 #[cfg(target_arch = "wasm32")]
 #[must_use]
 pub(super) fn observe_history_resize(
     reader: Rc<ReaderPosition>,
     opening_snap_done: Signal<bool>,
-) -> bool {
+) -> Option<ResizeWatch> {
     use wasm_bindgen::prelude::*;
 
-    let Some(container) = ROOM_HISTORY.container() else {
-        return false;
-    };
+    let container = ROOM_HISTORY.container()?;
     let callback_reader = reader.clone();
     let cb = Closure::wrap(Box::new(move |_: js_sys::Array| {
         on_history_resize(&callback_reader, opening_snap_done);
         // A reveal can put a mention on screen with no scroll and no render.
         super::mention_jump::note_mentions_on_screen(&callback_reader);
     }) as Box<dyn FnMut(js_sys::Array)>);
-    let Ok(observer) = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()) else {
-        return false;
-    };
+    let observer = web_sys::ResizeObserver::new(cb.as_ref().unchecked_ref()).ok()?;
     observer.observe(&container);
     if let Some(content) = web_sys::window()
         .and_then(|w| w.document())
@@ -1391,10 +1409,25 @@ pub(super) fn observe_history_resize(
     {
         observer.observe(&content);
     }
-    // Leaked for the same reason as the settle listener's closures.
-    cb.forget();
-    *reader.resize_observer.borrow_mut() = Some(observer);
-    true
+    *reader.resize_observer.borrow_mut() = Some(observer.clone());
+    Some(ResizeWatch {
+        observer,
+        _callback: cb,
+    })
+}
+
+/// The history's ResizeObserver and its callback. Dropping this disconnects it.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct ResizeWatch {
+    observer: web_sys::ResizeObserver,
+    _callback: wasm_bindgen::closure::Closure<dyn FnMut(js_sys::Array)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ResizeWatch {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
 }
 
 #[cfg(test)]
@@ -1923,7 +1956,7 @@ mod autoscroll_wiring_pins {
     fn the_settle_listener_has_a_debounced_fallback() {
         let prod = production_source();
         assert!(
-            prod.contains("listening.set(install_scroll_settle_listener("),
+            prod.contains("*listening = install_scroll_settle_listener("),
             "`install_scroll_settle_listener` must actually be called from `Conversation`"
         );
         assert!(

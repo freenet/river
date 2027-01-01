@@ -316,7 +316,10 @@ pub fn InviteViaDmPickerModal() -> Element {
             .and_then(|(_, room)| candidates_for_send.iter().find(|c| c.room_vk == room))
         else {
             crate::util::defer(move || {
-                send_error.set(Some("Pick a room to invite them to first.".into()));
+                crate::util::try_set(
+                    send_error,
+                    Some("Pick a room to invite them to first.".into()),
+                );
             });
             return;
         };
@@ -337,9 +340,10 @@ pub fn InviteViaDmPickerModal() -> Element {
         else {
             error!("invite-via-DM: candidate room data missing");
             crate::util::defer(move || {
-                send_error.set(Some(
-                    "The room you picked is no longer loaded. Try again.".into(),
-                ));
+                crate::util::try_set(
+                    send_error,
+                    Some("The room you picked is no longer loaded. Try again.".into()),
+                );
             });
             return;
         };
@@ -392,7 +396,7 @@ pub fn InviteViaDmPickerModal() -> Element {
                     Err(e) => {
                         warn!("invite-via-DM: send failed: {}", e);
                         if still_mine {
-                            send_error.set(Some(e));
+                            crate::util::try_set(send_error, Some(e));
                         } else {
                             // Same rationale — this pick has been
                             // superseded; the failure is logged but not

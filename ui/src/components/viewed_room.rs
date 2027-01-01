@@ -623,7 +623,7 @@ fn ViewedRoomDescription(text: String) -> Element {
     let html = use_memo(use_reactive!(|text| {
         crate::components::conversation::room_description_to_html(&text)
     }));
-    let mut expanded = use_signal(|| false);
+    let expanded = use_signal(|| false);
     let overflows = use_signal(|| false);
     // The overflow check reads the DOM, so it runs after the render that
     // changed the text or the expansion.
@@ -705,7 +705,7 @@ fn ViewedRoomDescription(text: String) -> Element {
                     title: label,
                     onclick: move |_| {
                         let next = !*expanded.peek();
-                        crate::util::defer(move || expanded.set(next));
+                        crate::util::defer(move || { crate::util::try_set(expanded, next); });
                     },
                     if is_expanded {
                         {line_icon(CHEVRON_UP_ICON_PATH, 14)}
@@ -767,7 +767,7 @@ fn PublicRoomView(
         queued: queued_len,
     };
     let mut end_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
-    let mut handled = use_signal(|| None::<HistoryMark>);
+    let handled = use_signal(|| None::<HistoryMark>);
     if handled.peek().as_ref() != Some(&history_size) {
         // Measured now, before this render's rows reach the page: the pane
         // still has the old content, so this says whether the reader was at
@@ -786,7 +786,7 @@ fn PublicRoomView(
             if previous.as_ref() == Some(&history_size) {
                 return;
             }
-            handled.set(Some(history_size.clone()));
+            crate::util::try_set(handled, Some(history_size.clone()));
             if follow_to_end(previous.map(|m| m.queued), history_size.queued, near) {
                 if let Some(element) = element {
                     crate::util::safe_spawn_local(async move {

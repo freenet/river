@@ -96,7 +96,7 @@ pub fn MentionsInbox() -> Element {
 fn MentionsPanel() -> Element {
     // `None` until the user picks a tab: Unread if there is anything unread
     // when the inbox opens, else All recent.
-    let mut picked = use_signal(|| None::<bool>);
+    let picked = use_signal(|| None::<bool>);
     let on_close = use_callback(move |_| close());
     let opened_on_all = use_hook(|| {
         MENTIONS_LOG
@@ -181,7 +181,7 @@ fn MentionsPanel() -> Element {
                         "data-testid": "mentions-tab-unread",
                         "aria-pressed": "{!show_all}",
                         class: tab(!show_all),
-                        onclick: move |_| crate::util::defer(move || picked.set(Some(false))),
+                        onclick: move |_| crate::util::defer(move || { crate::util::try_set(picked, Some(false)); }),
                         if unread > 0 { "Unread ({unread})" } else { "Unread" }
                     }
                     button {
@@ -189,7 +189,7 @@ fn MentionsPanel() -> Element {
                         "data-testid": "mentions-tab-all",
                         "aria-pressed": "{show_all}",
                         class: tab(show_all),
-                        onclick: move |_| crate::util::defer(move || picked.set(Some(true))),
+                        onclick: move |_| crate::util::defer(move || { crate::util::try_set(picked, Some(true)); }),
                         "All recent"
                     }
                     if unread > 0 {
