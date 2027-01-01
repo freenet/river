@@ -765,6 +765,29 @@ impl SyncInfo {
         rooms_needing_update
     }
 
+    /// What the network last held of a `Subscribed` room, as far as we know:
+    /// what an update may be a difference from.
+    pub fn subscribed_baseline(&self, owner_key: &VerifyingKey) -> Option<&ChatRoomStateV1> {
+        let info = self.map.get(owner_key)?;
+        (info.sync_status == RoomSyncStatus::Subscribed)
+            .then_some(info.last_synced_state.as_ref())
+            .flatten()
+    }
+
+    /// `state_updated` for an update sent a macrotask ago as a difference from
+    /// `baseline`. Does nothing if the baseline has moved or the room is no
+    /// longer subscribed: `process_rooms` then decides what is still unsent.
+    pub fn advance_baseline(
+        &mut self,
+        owner_key: &VerifyingKey,
+        baseline: &ChatRoomStateV1,
+        sent: ChatRoomStateV1,
+    ) {
+        if self.subscribed_baseline(owner_key) == Some(baseline) {
+            self.state_updated(owner_key, sent);
+        }
+    }
+
     /// Register that the state's current value has been sent to the network
     pub fn state_updated(&mut self, owner_key: &VerifyingKey, new_state: ChatRoomStateV1) {
         if let Some(sync_info) = self.map.get_mut(owner_key) {

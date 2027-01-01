@@ -6,11 +6,12 @@
 //! closure; `discard` and `discard_failed_send` defer themselves.
 
 use super::outbox::{NewMessage, PendingEntry, PendingKind, SigningWork, OUTBOX};
+use super::send_ahead::{self, SentAhead};
 use crate::components::app::ROOMS;
 use crate::room_data::RoomData;
 use dioxus::logger::tracing::{error, info, warn};
 use dioxus::prelude::*;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use freenet_scaffold::ComposableState;
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
 
@@ -143,32 +144,50 @@ fn start_signing(
                 }
             }
             crate::util::defer(move || {
-                #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
-                crate::test_hooks::note_message_sign_recorded();
-                OUTBOX.with_mut(|o| match result {
-                    Ok((sig, _)) => {
-                        #[cfg(all(
-                            target_arch = "wasm32",
-                            feature = "example-data",
-                            feature = "no-sync"
-                        ))]
-                        let sig = crate::test_hooks::forge_if_requested(sig);
-                        o.record_signature(&room, id, index, sig)
-                    }
-                    Err(e) => o.record_failure(&room, id, e),
-                });
-                report_failed_actions_now(room);
-                commit_ready_now(room);
+                let sent = match &result {
+                    Ok((sig, _)) => send_ahead::try_send(room, id, index, *sig),
+                    Err(_) => None,
+                };
+                if sent.is_some() {
+                    // Let the update leave the page before the commit renders.
+                    crate::util::defer(move || record_result_now(room, id, index, result, sent));
+                } else {
+                    record_result_now(room, id, index, result, None);
+                }
             });
         });
     }
 }
 
+/// Record one signing result and commit what is now ready. `sent` is the update
+/// that already went out with it, if one did.
+fn record_result_now(
+    room: VerifyingKey,
+    id: u64,
+    index: usize,
+    result: Result<(Signature, crate::signing::MessageSigner), String>,
+    sent: Option<SentAhead>,
+) {
+    #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+    crate::test_hooks::note_message_sign_recorded();
+    OUTBOX.with_mut(|o| match result {
+        Ok((sig, _)) => {
+            #[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+            let sig = crate::test_hooks::forge_if_requested(sig);
+            o.record_signature(&room, id, index, sig)
+        }
+        Err(e) => o.record_failure(&room, id, e),
+    });
+    report_failed_actions_now(room);
+    commit_ready_now(room, sent);
+}
+
 /// Commit, in order, every entry of `room` that is ready, in the same tick
 /// that removes it from the outbox: the composer clears (or pending action
 /// overlay drops) and the committed message shows in one render, so neither a
-/// gap nor a duplicate shows.
-pub(crate) fn commit_ready_now(room: VerifyingKey) {
+/// gap nor a duplicate shows. `sent` is the update that already carried them
+/// to the node, if one did.
+pub(crate) fn commit_ready_now(room: VerifyingKey, sent: Option<SentAhead>) {
     if !ROOMS.peek().map.contains_key(&room) {
         // Left (on any path) while these were signing: there is nowhere to
         // commit them or show them, so they go with the room.
@@ -223,8 +242,13 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
     // watched, not only sends.
     let sealed_floor = OUTBOX.peek().sealed_high(&room);
     let mut cap_dropped: Vec<super::newcomer_limit::OwnMessage> = Vec::new();
+    let mut synced = None;
     let outcomes: Option<Vec<Result<(), String>>> = ROOMS.with_mut(|rooms| {
         let room_data = rooms.map.get_mut(&room)?;
+        if let Some(sent) = sent.filter(|s| s.commit_to(room_data, &ready)) {
+            synced = Some(sent);
+            return Some(vec![Ok(()); ready.len()]);
+        }
         Some(
             ready
                 .iter()
@@ -266,6 +290,9 @@ pub(crate) fn commit_ready_now(room: VerifyingKey) {
         )
     });
     super::newcomer_limit::record_dropped(room, cap_dropped);
+    if let Some(sent) = synced {
+        sent.record_synced_now(&room);
+    }
     let Some(outcomes) = outcomes else {
         // Unreachable: checked above, in the same synchronous call.
         warn!("Room left with {} unsent message(s); dropped", ready.len());
@@ -374,7 +401,7 @@ fn apply_entry(room_data: &mut RoomData, entry: &PendingEntry) -> Result<(), Str
     apply_entry_with_floor(room_data, entry, None)
 }
 
-fn apply_entry_with_floor(
+pub(super) fn apply_entry_with_floor(
     room_data: &mut RoomData,
     entry: &PendingEntry,
     sealed_floor: Option<u32>,
