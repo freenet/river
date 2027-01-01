@@ -10,7 +10,7 @@
 
 /// Connection control state: the current connection attempt and its phase.
 pub mod control {
-    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
     /// Identifies one call of `initialize_connection`, allocated before its
     /// socket exists, so every callback that socket fires can say which
@@ -52,6 +52,10 @@ pub mod control {
     pub struct ConnectionControl {
         attempt: AtomicU64,
         phase: AtomicU8,
+        /// The newest attempt whose auth token the node rejected (0: none).
+        auth_rejected_attempt: AtomicU64,
+        /// Attempts rejected that way since the node last answered one.
+        auth_rejections: AtomicU32,
     }
 
     // Attempts begin and end only in the WASM connection manager.
@@ -61,6 +65,8 @@ pub mod control {
             Self {
                 attempt: AtomicU64::new(0),
                 phase: AtomicU8::new(Phase::Disconnected.to_u8()),
+                auth_rejected_attempt: AtomicU64::new(0),
+                auth_rejections: AtomicU32::new(0),
             }
         }
 
@@ -103,11 +109,62 @@ pub mod control {
         pub fn set_phase(&self, phase: Phase) {
             self.phase.store(phase.to_u8(), Ordering::SeqCst);
         }
+
+        /// The node rejected `attempt`'s auth token: the attempt is `Failed`.
+        /// Returns how many attempts in a row that makes, or `None` if there is
+        /// nothing to do: the attempt was replaced, or already rejected.
+        pub fn note_auth_rejected(&self, attempt: AttemptId) -> Option<u32> {
+            if self.auth_rejected_attempt.load(Ordering::SeqCst) == attempt
+                || !self.set_phase_for(attempt, Phase::Failed)
+            {
+                return None;
+            }
+            self.auth_rejected_attempt.store(attempt, Ordering::SeqCst);
+            Some(self.auth_rejections.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+
+        /// The node answered `attempt`, so it accepts the token. An open socket
+        /// alone does not say that: the rejection comes after it.
+        pub fn note_answered(&self, attempt: AttemptId) {
+            if self.is_current(attempt) && !self.auth_rejected() {
+                self.auth_rejections.store(0, Ordering::SeqCst);
+            }
+        }
+
+        /// Whether the current attempt ended in an auth rejection, whose report
+        /// says more than a bare "Disconnected".
+        pub fn auth_rejected(&self) -> bool {
+            self.auth_rejected_attempt.load(Ordering::SeqCst) == self.current_attempt()
+                && self.current_attempt() != 0
+        }
     }
 
     impl Default for ConnectionControl {
         fn default() -> Self {
             Self::new()
+        }
+    }
+
+    /// What River does about a rejected auth token.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // the WASM socket callbacks only
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AuthResponse {
+        /// The gateway shell reloads itself, and River with it.
+        WaitForShell,
+        /// River is the top-level page, so it reloads itself.
+        ReloadSelf,
+        /// No reload came, or it did not help.
+        AskForRefresh,
+    }
+
+    /// `rejections` is [`ConnectionControl::note_auth_rejected`]'s count. A
+    /// second one in the same page means the reload never came.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // the WASM socket callbacks only
+    pub(super) fn auth_rejection_response(framed: bool, rejections: u32) -> AuthResponse {
+        match (framed, rejections) {
+            (_, 2..) => AuthResponse::AskForRefresh,
+            (true, _) => AuthResponse::WaitForShell,
+            (false, _) => AuthResponse::ReloadSelf,
         }
     }
 
@@ -204,6 +261,47 @@ pub mod control {
                 control.is_connected(),
                 "a stale callback took the connection down"
             );
+        }
+
+        #[test]
+        fn a_framed_page_never_reloads_itself_for_a_rejected_token() {
+            use AuthResponse::*;
+            assert_eq!(auth_rejection_response(true, 1), WaitForShell);
+            assert_eq!(auth_rejection_response(false, 1), ReloadSelf);
+            for framed in [true, false] {
+                assert_eq!(auth_rejection_response(framed, 2), AskForRefresh);
+                assert_eq!(auth_rejection_response(framed, 9), AskForRefresh);
+            }
+        }
+
+        #[test]
+        fn auth_rejections_count_once_per_attempt_until_the_node_answers() {
+            let control = ConnectionControl::new();
+            assert!(!control.auth_rejected());
+            let first = control.begin_attempt();
+            assert_eq!(control.note_auth_rejected(first), Some(1));
+            assert_eq!(control.phase(), Phase::Failed);
+            assert!(control.auth_rejected());
+            // The same socket again: nothing new, and no answer on it counts.
+            assert_eq!(control.note_auth_rejected(first), None);
+            control.note_answered(first);
+
+            // Opening the next socket does not mean its token was accepted.
+            let second = control.begin_attempt();
+            assert!(control.set_phase_for(second, Phase::Connected));
+            assert!(
+                !control.auth_rejected(),
+                "this attempt was not rejected yet"
+            );
+            control.note_answered(first);
+            assert_eq!(control.note_auth_rejected(second), Some(2));
+
+            let third = control.begin_attempt();
+            assert_eq!(control.note_auth_rejected(second), None, "replaced");
+            assert_eq!(control.phase(), Phase::Connecting);
+            control.note_answered(third);
+            let fourth = control.begin_attempt();
+            assert_eq!(control.note_auth_rejected(fourth), Some(1));
         }
 
         #[test]
@@ -398,7 +496,6 @@ mod imp {
     use dioxus::prelude::ReadableExt;
     use freenet_stdlib::client_api::{ClientError, HostResponse, WebApi};
     use futures::channel::mpsc::UnboundedSender;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use wasm_bindgen_futures::spawn_local;
 
@@ -406,9 +503,78 @@ mod imp {
     /// This typically happens after a node restart when the in-memory token map is cleared.
     const AUTH_TOKEN_INVALID_ERROR: &str = "AUTH_TOKEN_INVALID";
 
-    /// Guard to prevent multiple page reload tasks from being spawned.
-    /// Once a reload is scheduled, subsequent AUTH_TOKEN_INVALID errors are ignored.
-    static RELOAD_SCHEDULED: AtomicBool = AtomicBool::new(false);
+    /// When this page last reloaded itself for a new token (`Date.now()`).
+    const LAST_AUTH_RELOAD_KEY: &str = "river_last_auth_reload";
+    /// A rejection this soon after such a reload means the reload did not help
+    /// (a cache is serving the old page), so it is not repeated.
+    const AUTH_RELOAD_LOOP_MS: f64 = 10_000.0;
+
+    /// The node rejected the auth token of `attempt`'s socket. Only loading the
+    /// gateway's page again brings a new one.
+    ///
+    /// Framed, that is the shell's job: the node closes the rejected socket
+    /// with code 4401 and the shell reloads itself (freenet/river#522). River
+    /// navigating its own frame instead lands on a page that refuses to be
+    /// framed. So the close is left to start the normal reconnect, which must
+    /// go on: once the shell's limit on reloads has expired, the 4401 of a later
+    /// reconnect is what recovers the page.
+    pub fn on_auth_rejected(attempt: control::AttemptId, error: &str) {
+        let Some(rejections) = control::get().note_auth_rejected(attempt) else {
+            return;
+        };
+        let origin = StatusOrigin::Attempt(attempt);
+        let report = match control::auth_rejection_response(crate::util::is_framed(), rejections) {
+            control::AuthResponse::WaitForShell => {
+                warn!("Auth token rejected (node may have restarted); the shell reloads the page");
+                ErrorReport::auth_expired(error)
+            }
+            control::AuthResponse::ReloadSelf if !reloaded_recently() => {
+                warn!("Auth token rejected (node may have restarted); reloading the page");
+                spawn_local(reload_self());
+                ErrorReport::auth_expired(error)
+            }
+            control::AuthResponse::ReloadSelf | control::AuthResponse::AskForRefresh => {
+                warn!("Auth token rejected again and no reload has helped");
+                ErrorReport::auth_reload_loop(format!("{error} (again; not reloading)"))
+            }
+        };
+        set_sync_status(SynchronizerStatus::Error(report), origin);
+    }
+
+    /// Whether this page reloaded itself within `AUTH_RELOAD_LOOP_MS`. If not,
+    /// records that it does now.
+    fn reloaded_recently() -> bool {
+        let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+            return false;
+        };
+        let now = js_sys::Date::now();
+        let last = storage.get_item(LAST_AUTH_RELOAD_KEY).ok().flatten();
+        if last
+            .and_then(|last| last.parse::<f64>().ok())
+            .is_some_and(|last| now - last < AUTH_RELOAD_LOOP_MS)
+        {
+            return true;
+        }
+        let _ = storage.set_item(LAST_AUTH_RELOAD_KEY, &now.to_string());
+        false
+    }
+
+    async fn reload_self() {
+        // Let messages already being queued (delegate registration) go out.
+        sleep(Duration::from_millis(500)).await;
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let path = window
+            .location()
+            .pathname()
+            .unwrap_or_else(|_| "/".to_string());
+        // The parameter keeps a cached page, with the old token, from answering.
+        let url = format!("{}?_reload={}", path, js_sys::Date::now() as u64);
+        if let Err(e) = window.location().set_href(&url) {
+            error!("Failed to navigate for auth reload: {:?}", e);
+        }
+    }
 
     /// Manages the connection to the Freenet node
     pub struct ConnectionManager;
@@ -481,89 +647,18 @@ mod imp {
                     // (freenet/river#382). Recorded before any early return.
                     crate::components::app::freenet_api::connection_watchdog::record_ws_activity();
 
-                    // Check for AUTH_TOKEN_INVALID error - this means the node was restarted
-                    // and we need to refresh the page to get a new valid token
-                    if let Err(ref e) = result {
-                        let error_str = e.to_string();
-                        if error_str.contains(AUTH_TOKEN_INVALID_ERROR) {
-                            // Guard against multiple reload tasks being spawned
-                            if RELOAD_SCHEDULED.swap(true, Ordering::SeqCst) {
-                                info!("Page reload already scheduled, ignoring duplicate AUTH_TOKEN_INVALID");
+                    match &result {
+                        // The node no longer knows this page's auth token,
+                        // usually because it restarted. Nothing else about
+                        // this error is processed.
+                        Err(e) => {
+                            let error = e.to_string();
+                            if error.contains(AUTH_TOKEN_INVALID_ERROR) {
+                                on_auth_rejected(attempt, &error);
                                 return;
                             }
-                            warn!(
-                                "Auth token is no longer valid (node may have restarted). \
-                                 Scheduling page refresh to get a new token."
-                            );
-                            // Don't reload immediately - this would interrupt any pending
-                            // async operations like delegate registration. Instead, schedule
-                            // the reload with a small delay to allow current operations to
-                            // complete or fail gracefully.
-                            let error_str = error_str.clone();
-                            spawn_local(async move {
-                                // Check localStorage to prevent reload loops: if we
-                                // reloaded recently (within 10s) and still get
-                                // AUTH_TOKEN_INVALID, the cache is likely serving stale
-                                // HTML. Stop reloading and tell the user to refresh.
-                                if let Some(window) = web_sys::window() {
-                                    if let Ok(Some(storage)) = window.local_storage() {
-                                        let now = js_sys::Date::now();
-                                        if let Ok(Some(last)) =
-                                            storage.get_item("river_last_auth_reload")
-                                        {
-                                            if let Ok(ts) = last.parse::<f64>() {
-                                                if now - ts < 10_000.0 {
-                                                    warn!("Auth reload loop detected — stopping automatic reload");
-                                                    control::get()
-                                                        .set_phase_for(attempt, Phase::Failed);
-                                                    set_sync_status(
-                                                        SynchronizerStatus::Error(
-                                                            ErrorReport::auth_reload_loop(format!(
-                                                                "{error_str} (again within 10 s of an automatic reload; not reloading again)"
-                                                            )),
-                                                        ),
-                                                        origin,
-                                                    );
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        let _ = storage
-                                            .set_item("river_last_auth_reload", &now.to_string());
-                                    }
-                                }
-
-                                control::get().set_phase_for(attempt, Phase::Failed);
-                                set_sync_status(
-                                    SynchronizerStatus::Error(ErrorReport::auth_expired(
-                                        error_str.clone(),
-                                    )),
-                                    origin,
-                                );
-                                // Wait for pending delegate registration to complete.
-                                // This is needed because set_up_chat_delegate() might be
-                                // running concurrently, and we need its WebSocket messages
-                                // to be sent before we trigger a page reload.
-                                // 500ms should be enough for the messages to be queued and
-                                // sent over the WebSocket.
-                                sleep(Duration::from_millis(500)).await;
-                                // Navigate with cache-busting param to ensure the browser
-                                // fetches fresh HTML (with a new auth token) from the
-                                // gateway instead of serving a cached copy.
-                                if let Some(window) = web_sys::window() {
-                                    let path = window
-                                        .location()
-                                        .pathname()
-                                        .unwrap_or_else(|_| "/".to_string());
-                                    let bust = js_sys::Date::now() as u64;
-                                    let url = format!("{}?_reload={}", path, bust);
-                                    if let Err(e) = window.location().set_href(&url) {
-                                        error!("Failed to navigate for auth reload: {:?}", e);
-                                    }
-                                }
-                            });
-                            return; // Don't process this error further
                         }
+                        Ok(_) => control::get().note_answered(attempt),
                     }
 
                     // An UPDATE failure ends its room's wait feedback. Read
@@ -646,13 +741,6 @@ mod imp {
                         // opposed to a straggler message on the old condemned
                         // socket (freenet/river#382; Codex #384 review).
                         crate::components::app::freenet_api::connection_watchdog::record_ws_connected();
-                        // Clear the reload-loop guard so a future node restart can
-                        // trigger a fresh reload without being falsely detected as a loop.
-                        if let Some(window) = web_sys::window() {
-                            if let Ok(Some(storage)) = window.local_storage() {
-                                let _ = storage.remove_item("river_last_auth_reload");
-                            }
-                        }
                         let _ = ready_tx.send(());
                     }
                 },
@@ -715,6 +803,9 @@ mod imp {
 
 #[cfg(target_arch = "wasm32")]
 pub use imp::ConnectionManager;
+// For the `rejectAuthToken` test hook.
+#[cfg(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync"))]
+pub use imp::on_auth_rejected;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {

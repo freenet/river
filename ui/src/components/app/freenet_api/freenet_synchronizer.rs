@@ -428,10 +428,14 @@ impl FreenetSynchronizer {
                                 // the pill follows a macrotask later.
                                 WEB_API.write().take();
                                 connection_control::get().set_phase(Phase::Disconnected);
-                                set_sync_status(
-                                    SynchronizerStatus::Disconnected,
-                                    StatusOrigin::current(),
-                                );
+                                // An auth rejection's report stays up: it
+                                // says what happens next, or what to do.
+                                if !connection_control::get().auth_rejected() {
+                                    set_sync_status(
+                                        SynchronizerStatus::Disconnected,
+                                        StatusOrigin::current(),
+                                    );
+                                }
                                 // No generation reload until the reconnect has
                                 // caught up, and keep the update banner honest
                                 // about it (freenet/river#580). Only here, where

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <!-- dx uses this file as the template for the built page and adds the
+             app's script to it. -->
+        <title>River</title>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            /* Shown until the app renders into #main. The WASM can take many
+               seconds to arrive, for example just after a node restart. The
+               app's stylesheet is not here yet, so the colours repeat
+               --color-bg and --color-text from assets/tailwind.css. */
+            #river-boot {
+                position: fixed;
+                inset: 0;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 24px;
+                text-align: center;
+                font: 16px system-ui, sans-serif;
+                background: #f5f5f7;
+                color: #1a1a1a;
+            }
+            @media (prefers-color-scheme: dark) {
+                #river-boot {
+                    background: #0a0a0b;
+                    color: #f0f0f2;
+                }
+            }
+            #main:not(:empty) ~ #river-boot {
+                display: none;
+            }
+        </style>
+        <script>
+            (function () {
+                var failed = false;
+                function show(text) {
+                    var boot = document.getElementById("river-boot");
+                    if (boot) boot.textContent = text;
+                }
+                function fail() {
+                    failed = true;
+                    show("River could not load. Refresh the page to try again.");
+                }
+                // The app's script did not load. Such errors do not bubble.
+                window.addEventListener("error", function (event) {
+                    if (event.target && event.target.tagName === "SCRIPT") fail();
+                }, true);
+                // Its WASM did not: nothing catches the loader's promise.
+                window.addEventListener("unhandledrejection", fail);
+                setTimeout(function () {
+                    if (!failed) show("Still loading River. If nothing happens, refresh the page.");
+                }, 20000);
+            })();
+        </script>
+    </head>
+    <body>
+        <!-- Keep #main empty: Dioxus adds to what is there, and the message
+             below goes away when #main has content. -->
+        <div id="main"></div>
+        <div id="river-boot" role="status" data-testid="boot-message">Loading River...</div>
+    </body>
+</html>

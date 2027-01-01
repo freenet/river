@@ -1252,16 +1252,6 @@ mod runtime {
             .then(|| state.observed.target(&WATCHED))
     }
 
-    fn is_framed() -> bool {
-        let Some(window) = web_sys::window() else {
-            return false;
-        };
-        match window.parent() {
-            Ok(Some(parent)) => !js_sys::Object::is(parent.as_ref(), window.as_ref()),
-            _ => false,
-        }
-    }
-
     /// Hand the reload to the shell (framed) or do it (top level). Returns
     /// whether it was issued.
     fn navigate(param: &str) -> bool {
@@ -1279,7 +1269,7 @@ mod runtime {
             param,
         );
         info!("generation watch: reloading to {href}");
-        if is_framed() {
+        if crate::util::is_framed() {
             // The shell silently ignores a `navigate` href over 4096 UTF-16
             // units. Count that as never posted, so the page may reconnect.
             // (Byte length is never smaller, so this errs on the safe side.)
