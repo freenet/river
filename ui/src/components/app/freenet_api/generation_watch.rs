@@ -1006,6 +1006,7 @@ pub use runtime::{
     is_reloading, mark_ready, note_sync_queued, on_connected, on_disconnected, on_page_visible,
     reload_now, snooze, UPDATE_NOTICE,
 };
+pub(crate) use runtime::{open_path, user_is_busy_now};
 
 #[cfg(target_arch = "wasm32")]
 mod runtime {
@@ -1269,6 +1270,30 @@ mod runtime {
             param,
         );
         info!("generation watch: reloading to {href}");
+        open_href(&location, &href)
+    }
+
+    /// [`user_is_busy`] for River's move to its new address (`app_move`).
+    pub(crate) fn user_is_busy_now() -> bool {
+        user_is_busy()
+    }
+
+    /// Open the path `path_for` makes of this page's query and fragment.
+    /// Returns whether it was issued.
+    pub(crate) fn open_path(path_for: impl FnOnce(&str, &str) -> String) -> bool {
+        let Some(location) = location() else {
+            return false;
+        };
+        let hash = reload_fragment(
+            &location.hash().unwrap_or_default(),
+            &crate::components::room_list::receive_invitation_modal::processed_hash_for_reload(),
+        );
+        let href = path_for(&location.search().unwrap_or_default(), &hash);
+        open_href(&location, &href)
+    }
+
+    /// Hand `href` to the shell (framed) or open it (top level).
+    fn open_href(location: &web_sys::Location, href: &str) -> bool {
         if crate::util::is_framed() {
             // The shell silently ignores a `navigate` href over 4096 UTF-16
             // units. Count that as never posted, so the page may reconnect.
@@ -1280,7 +1305,7 @@ mod runtime {
             let msg = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &JsValue::TRUE);
             let _ = js_sys::Reflect::set(&msg, &"type".into(), &"navigate".into());
-            let _ = js_sys::Reflect::set(&msg, &"href".into(), &href.as_str().into());
+            let _ = js_sys::Reflect::set(&msg, &"href".into(), &href.into());
             let posted = web_sys::window()
                 .and_then(|w| w.parent().ok().flatten())
                 .map(|parent| parent.post_message(&msg, "*").is_ok())
@@ -1290,7 +1315,7 @@ mod runtime {
             }
             posted
         } else {
-            match location.replace(&href) {
+            match location.replace(href) {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("generation watch: reload failed: {e:?}");
@@ -1618,6 +1643,12 @@ mod runtime {
     pub fn on_page_visible() {}
     pub fn reload_now() {}
     pub fn snooze() {}
+    pub(crate) fn user_is_busy_now() -> bool {
+        false
+    }
+    pub(crate) fn open_path(_path_for: impl FnOnce(&str, &str) -> String) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

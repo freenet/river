@@ -20,7 +20,8 @@
 //! For each entry: hash-verify the bytes, instantiate on the core runtime with a
 //! real file-backed SecretsStore, probe an empty store (`value: None`), store a
 //! secret through River's CBOR StoreRequest, read it back, then drop the runtime,
-//! reopen the same data dir and read it again.
+//! reopen the same data dir and read it again. A second test asks each one from both
+//! of River's web addresses and from another app.
 
 use super::*;
 use ciborium::Value;
@@ -76,7 +77,18 @@ fn call(
     key: &DelegateKey,
     payload: Vec<u8>,
 ) -> Result<Option<Option<Vec<u8>>>, String> {
-    let origin = MessageOrigin::WebApp(ContractInstanceId::new([7u8; 32]));
+    call_from(rt, key, ContractInstanceId::new([7u8; 32]), payload)
+}
+
+/// [`call`] from the app at `app`. Also returns the `public_key` of a
+/// GetPublicKeyResponse.
+fn call_from(
+    rt: &mut Runtime,
+    key: &DelegateKey,
+    app: ContractInstanceId,
+    payload: Vec<u8>,
+) -> Result<Option<Option<Vec<u8>>>, String> {
+    let origin = MessageOrigin::WebApp(app);
     let params: Parameters = vec![].into();
     let out = rt
         .inbound_app_message(
@@ -94,10 +106,17 @@ fn call(
                 .map_err(|e| format!("reply is not CBOR: {e}"))?;
             if let Value::Map(outer) = v {
                 for (k, body) in outer {
-                    if k == Value::Text("GetResponse".into()) {
+                    let field = if k == Value::Text("GetResponse".into()) {
+                        Some("value")
+                    } else if k == Value::Text("GetPublicKeyResponse".into()) {
+                        Some("public_key")
+                    } else {
+                        None
+                    };
+                    if let Some(field) = field {
                         if let Value::Map(fields) = body {
                             for (fk, fv) in fields {
-                                if fk == Value::Text("value".into()) {
+                                if fk == Value::Text(field.into()) {
                                     got = Some(if fv == Value::Null {
                                         None
                                     } else {
@@ -309,4 +328,85 @@ async fn legacy_gate_goes_red_on_mangled_wasm() {
     // secret, so tier 3 genuinely reads what tier 2 wrote to disk.
     let err = exercise_with(&good, e.enc, true).await.expect_err("fresh reopen passed");
     assert!(err.starts_with("after reopen"), "fresh reopen failed in the wrong place: {err}");
+}
+
+/// River's web addresses, as in `delegates/chat-delegate/src/app_address.rs`.
+const RIVER_APP: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
+const RIVER_APP_NEXT: &str = "GG5tGcBPGmRpGhNsyyo961pwxzjch4TmFBFkPtpvQacF";
+
+/// Who can read what River stored from its first address (freenet-core#6568).
+/// The current build: both of River's addresses, and no other app. Every older
+/// one: the first address only, so what a page at the next address gets from it
+/// must never be taken for "no rooms".
+async fn exercise_addresses(bytes: &[u8], enc: Enc, current: bool) -> Result<(), String> {
+    let id = |b58: &str| ContractInstanceId::try_from(b58.to_string()).expect("an address");
+    let (first, next) = (id(RIVER_APP), id(RIVER_APP_NEXT));
+    let other = ContractInstanceId::new([7u8; 32]);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let delegate = DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(Delegate::from((
+        &bytes.to_vec().into(),
+        &vec![].into(),
+    ))));
+    let key = delegate.key().clone();
+    let mut rt = open_runtime(temp.path()).await?;
+    rt.delegate_store.store_delegate(delegate.clone()).map_err(|e| format!("store_delegate: {e}"))?;
+    let _ = rt.secret_store.register_delegate(
+        key.clone(),
+        XChaCha20Poly1305::new(&XChaCha20Poly1305::generate_key(&mut OsRng)),
+        XChaCha20Poly1305::generate_nonce(&mut OsRng),
+    );
+    let mut ask = |app: ContractInstanceId, variant: &str, enc: Enc, fields: &[(&str, &[u8])]| {
+        call_from(&mut rt, &key, app, request(variant, enc, fields))
+    };
+    let expect = |what: &str, got: Option<Option<Vec<u8>>>, want: Option<&[u8]>| match got {
+        Some(v) if v.as_deref() == want => Ok(()),
+        got => Err(format!("{what}: expected {want:?}, got {got:?}")),
+    };
+
+    let rooms: &[u8] = b"rooms_data";
+    ask(first, "StoreRequest", enc, &[("key", rooms), ("value", b"my-rooms")])?;
+    let get = [("key", rooms)];
+    let seen_next: Option<&[u8]> = if current { Some(b"my-rooms") } else { None };
+    expect("rooms, next address", ask(next, "GetRequest", enc, &get)?, seen_next)?;
+    expect("rooms, other app", ask(other, "GetRequest", enc, &get)?, None)?;
+    expect("rooms, first address", ask(first, "GetRequest", enc, &get)?, Some(b"my-rooms"))?;
+    if !current {
+        return Ok(());
+    }
+
+    // A room's signing key, which is filed under another name than the rooms.
+    let room: &[u8] = &[5; 32];
+    ask(first, "StoreSigningKey", Enc::Array, &[("room_key", room), ("signing_key_bytes", &[6; 32])])?;
+    let get_key = [("room_key", room)];
+    let Some(Some(public)) = ask(first, "GetPublicKey", Enc::Array, &get_key)? else {
+        return Err("the first address cannot read its own signing key".into());
+    };
+    expect("key, next address", ask(next, "GetPublicKey", Enc::Array, &get_key)?, Some(&public))?;
+    expect("key, other app", ask(other, "GetPublicKey", Enc::Array, &get_key)?, None)?;
+
+    // And what the next address and another app write.
+    ask(next, "StoreRequest", enc, &[("key", rooms), ("value", b"newer")])?;
+    ask(other, "StoreRequest", enc, &[("key", rooms), ("value", b"not-river")])?;
+    expect("rewritten, first address", ask(first, "GetRequest", enc, &get)?, Some(b"newer"))?;
+    expect("rewritten, next address", ask(next, "GetRequest", enc, &get)?, Some(b"newer"))?;
+    expect("rewritten, other app", ask(other, "GetRequest", enc, &get)?, Some(b"not-river"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn river_addresses_share_storage_only_in_the_current_build() {
+    let corpus = env("LEGACY_GATE_CORPUS");
+    let mut failures = Vec::new();
+    let mut ran = 0usize;
+    for e in manifest().into_iter().filter(|e| e.works) {
+        let bytes = std::fs::read(std::path::Path::new(&corpus).join(format!("{}.wasm", e.hash))).unwrap();
+        verify_hash(&bytes, &e.hash).unwrap();
+        let res = exercise_addresses(&bytes, e.enc, e.version == "CURRENT").await;
+        eprintln!("LEGACY-GATE addresses {} -> {res:?}", e.version);
+        match res {
+            Ok(()) => ran += 1,
+            Err(m) => failures.push(format!("{}: {m}", e.version)),
+        }
+    }
+    assert!(ran > 1 || !failures.is_empty(), "nothing ran");
+    assert!(failures.is_empty(), "legacy delegate gate failed:\n  {}", failures.join("\n  "));
 }

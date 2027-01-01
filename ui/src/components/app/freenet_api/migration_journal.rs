@@ -52,7 +52,7 @@ use super::delegate_migration::{
     NodeDelegateChannel, RiverDelegateChannel, RiverImportSeam, SweepWrite, TopUpOutcome,
     TopUpWindow,
 };
-use crate::components::app::chat_delegate;
+use crate::components::app::{app_move, chat_delegate};
 
 // ---------------------------------------------------------------------------
 // Session state
@@ -313,7 +313,57 @@ pub(crate) fn current_journal_work_in_flight() -> bool {
 
 /// The gate as it stands now.
 pub(crate) fn current_import_gate() -> ImportGate {
-    import_gate(&session(), GATE_OVERRIDE.load(Ordering::Relaxed))
+    let override_on = GATE_OVERRIDE.load(Ordering::Relaxed);
+    let gate = import_gate(&session(), override_on);
+    // At River's new address the session knows only the generations that answer
+    // there. Rooms still to be fetched from the old address gate like any
+    // other generation that has not answered.
+    if gate == ImportGate::Open && !override_on && app_move::show_first_address_link() {
+        return ImportGate::Unresolved;
+    }
+    gate
+}
+
+/// What the stored journal says about every generation that River's first
+/// address asks, including those this page cannot ask. Reads only.
+pub(crate) async fn stored_status_for_every_generation() -> Result<JournalStatus, String> {
+    super::archived_recovery::ensure_loaded().await?;
+    stored_status(
+        &NodeDelegateChannel,
+        &chat_delegate::current_delegate_key(),
+        &super::archived_recovery::every_asked_lineage(),
+    )
+    .await
+}
+
+pub(crate) async fn stored_status<C: RiverDelegateChannel>(
+    channel: &C,
+    successor: &DelegateKey,
+    lineage: &[DelegateLineageEntry],
+) -> Result<JournalStatus, String> {
+    let key = freenet_migrate::MIGRATION_JOURNAL_KEY.to_vec();
+    let stored = super::delegate_migration::get_current(channel, successor, key).await?;
+    Ok(freenet_migrate::journal_status(
+        stored.as_deref(),
+        lineage,
+        &freenet_migrate::JournalBinding::new(
+            &super::delegate_migration::river_secret_policy(),
+            super::delegate_migration::RIVER_IMPORT_REVISION,
+        ),
+    ))
+}
+
+/// Whether this page load has finished loading and copying, and what the
+/// journal then says ([`app_move::leave`]).
+pub(crate) fn settled_now() -> app_move::Settled {
+    let s = session();
+    app_move::Settled {
+        loaded: chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
+            && chat_delegate::pending_load_workers() == 0
+            && !chat_delegate::legacy_sweep_pacing(),
+        copying: s.walk_in_flight || s.walk_status_unknown || s.sweep_flagged_since_status,
+        copied: s.status.as_ref().map(app_move::copied),
+    }
 }
 
 /// Test hook (`__riverTest.completeMigrationJournal`): this page load's journal
@@ -587,6 +637,7 @@ pub(crate) fn start_journal_load() {
             LOAD_ARMED.store(false, Ordering::Relaxed);
             return;
         };
+        app_move::on_journal_begun();
         let decision = {
             let _ops = JOURNAL_OPS.lock().await;
             let channel = NodeDelegateChannel;

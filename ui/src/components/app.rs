@@ -1,3 +1,4 @@
+pub mod app_move;
 pub mod chat_delegate;
 pub mod document_title;
 pub mod freenet_api;
@@ -814,6 +815,7 @@ pub fn App() -> Element {
         crate::components::user_wait_dots::UserWaitStatus {}
         MentionsRecorder {}
         update_banner::UpdateBanner {}
+        app_move::MoveBanner {}
         // Last, so it paints above the ordinary modals and the banner.
         crate::components::toast::ToastHost {}
     }

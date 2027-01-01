@@ -6851,12 +6851,16 @@ mod tests {
     /// Updated for V43 (join events get their own window, river-core 0.7.0 ->
     /// 0.8.0): the delegate links the room-state code that change edits. V43
     /// (`d9f64f34…`) is the outgoing generation.
+    ///
+    /// Updated for V44 (the delegate gives River's next web address the storage
+    /// of its first, freenet/freenet-core#6568). V44 (`c104ed88…`) is the
+    /// outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3",
+            "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"
@@ -8246,6 +8250,41 @@ pub async fn flush_rooms_to_delegate() -> Result<(), String> {
         do_save_rooms_to_delegate(true)
     })
     .await
+}
+
+/// Save every room, then check that the current delegate returns a readable
+/// record for each. River's new address reads the same store, so this is what
+/// it will find.
+pub(crate) async fn save_rooms_and_read_back() -> Result<(), String> {
+    use super::freenet_api::delegate_migration::NodeDelegateChannel;
+    flush_rooms_to_delegate().await?;
+    let rooms: Vec<ed25519_dalek::VerifyingKey> = ROOMS
+        .try_read()
+        .map_err(|_| "the room list is in use".to_string())?
+        .map
+        .keys()
+        .copied()
+        .collect();
+    read_back(&NodeDelegateChannel, &current_delegate_key(), &rooms).await
+}
+
+pub(crate) async fn read_back<C: super::freenet_api::delegate_migration::RiverDelegateChannel>(
+    channel: &C,
+    delegate: &DelegateKey,
+    rooms: &[ed25519_dalek::VerifyingKey],
+) -> Result<(), String> {
+    for owner in rooms {
+        let key = room_storage_key(owner);
+        let stored =
+            super::freenet_api::delegate_migration::get_current(channel, delegate, key).await?;
+        let slot = stored.and_then(|bytes| {
+            ciborium::from_reader::<crate::room_data::RoomSlot, _>(bytes.as_slice()).ok()
+        });
+        if slot.is_none() {
+            return Err("a saved room did not read back".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Minimum interval between writes that carry ONLY room-state cache changes
@@ -12063,6 +12102,13 @@ pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt
 /// (probes fired — a migration might still arrive) or resolve to `Loaded`
 /// (nothing more is coming) — see [`load_state_after_probe_legacy`].
 pub(crate) async fn fire_legacy_migration_request() -> bool {
+    // At River's new address no generation may be able to answer yet: nothing
+    // goes out, and nothing is concluded or recorded about them.
+    if super::app_move::here() == super::app_move::Address::Next
+        && super::freenet_api::archived_recovery::asked_generations().is_empty()
+    {
+        return false;
+    }
     // A previous sweep with this delegate and generation set proved every
     // generation empty (freenet/river#972): nothing to find, so resolve as a
     // sweep that found nothing. The read comes FIRST, before the session guard

@@ -56,6 +56,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use crate::components::app::app_move;
 use dioxus::logger::tracing::{info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -177,7 +178,19 @@ fn asked_in(table: &[([u8; 32], [u8; 32])], boundary: usize, active: &[[u8; 32]]
 }
 
 /// The registry indexes the sweep, the journal and the walk ask, oldest first.
+/// At River's new address, only the generations that know that address
+/// ([`app_move::answering`]): any other answers as if it held nothing.
 pub(crate) fn asked_generations() -> Vec<usize> {
+    app_move::answering(
+        app_move::here(),
+        legacy_delegate_pairs(),
+        every_asked_generation(),
+    )
+}
+
+/// The registry indexes asked at River's first address, which every generation
+/// answers.
+fn every_asked_generation() -> Vec<usize> {
     asked_in(
         legacy_delegate_pairs(),
         archive_boundary(),
@@ -194,7 +207,15 @@ pub(crate) fn asked_pairs() -> Vec<([u8; 32], [u8; 32])> {
 /// The lineage every journal operation is given: the asked generations, each at
 /// its REGISTRY index, which is the rank scale of every merge.
 pub(crate) fn asked_lineage() -> Vec<DelegateLineageEntry> {
-    let asked = asked_generations();
+    lineage_of(asked_generations())
+}
+
+/// [`asked_lineage`] as it is at River's first address.
+pub(crate) fn every_asked_lineage() -> Vec<DelegateLineageEntry> {
+    lineage_of(every_asked_generation())
+}
+
+fn lineage_of(asked: Vec<usize>) -> Vec<DelegateLineageEntry> {
     river_delegate_lineage(legacy_delegate_pairs())
         .into_iter()
         .filter(|e| asked.contains(&(e.generation as usize)))
@@ -875,6 +896,11 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Called when a load lists the current delegate, on every load attempt: a run
 /// that failed is tried again after a reconnect or a Retry.
 pub(crate) fn on_load_begun() {
+    if app_move::here() == app_move::Address::Next {
+        // No archived generation answers this address. Asking would record, in
+        // the store the old address shares, that they hold nothing.
+        return;
+    }
     if !RUNNING.swap(true, Ordering::Relaxed) {
         crate::util::safe_spawn_local(run());
     }

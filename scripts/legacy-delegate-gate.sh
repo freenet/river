@@ -118,5 +118,5 @@ if [ $rc -ne 0 ]; then
   fi
   echo "SETUP ERROR: harness did not compile/run against this core (log: $LOG)" >&2; tail -30 "$LOG" >&2; exit 2
 fi
-grep -q 'test result: ok. 2 passed' "$LOG" || die "expected exactly the 2 gate tests to run; got something else (log: $LOG)"
+grep -q 'test result: ok. 3 passed' "$LOG" || die "expected exactly the 3 gate tests to run; got something else (log: $LOG)"
 echo "GATE PASSED"

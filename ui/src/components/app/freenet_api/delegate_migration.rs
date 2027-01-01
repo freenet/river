@@ -5950,6 +5950,91 @@ mod tests {
         assert!(seam.rooms.map.is_empty());
     }
 
+    /// River opened at its new address before the older generations' data was
+    /// copied (freenet/freenet-core#6568): a user who skipped the release that
+    /// copies it. The new page begins a journal that names none of them, because
+    /// none can answer it. That must leave the old page's migration whole, and
+    /// the new page must be able to tell before and after.
+    #[test]
+    fn a_visit_to_the_new_address_first_hides_nothing_from_the_old_page() {
+        use super::super::migration_journal::stored_status;
+        use crate::components::app::app_move::{copied, Copied};
+        let seen_from_new = |channel: &MockChannel| {
+            let status = block_on(stored_status(channel, &successor_key(), &lineage3()));
+            copied(&status.expect("the journal is readable"))
+        };
+        let channel = channel_with_gen0(gen0_with_blob());
+        assert_eq!(seen_from_new(&channel), Copied::No, "nothing begun yet");
+
+        block_on(begin_with(&channel, successor_key(), &[])).expect("begin at the new address");
+        block_on(walk_with(&channel, MemorySeam::new(), successor_key(), &[]));
+        assert_eq!(channel.requests_to_predecessors(""), 0, "none is asked");
+        assert_eq!(seen_from_new(&channel), Copied::No, "still not copied");
+
+        let (walked, seam) = walk_j(&channel, MemorySeam::new());
+        assert!(
+            !seam.rooms.map.is_empty(),
+            "the old page still copies the rooms"
+        );
+        assert!(walked.status.expect("status").is_complete());
+        assert_eq!(seen_from_new(&channel), Copied::ForGood);
+
+        // Another visit to the new address must not undo what was recorded.
+        block_on(begin_with(&channel, successor_key(), &[])).expect("begin again");
+        assert_eq!(seen_from_new(&channel), Copied::ForGood);
+    }
+
+    /// The old page was closed between flagging an import and saving it: the
+    /// new page must still send the user back.
+    #[test]
+    fn an_interrupted_copy_is_not_reported_as_copied_at_the_new_address() {
+        use super::super::migration_journal::stored_status;
+        use crate::components::app::app_move::{copied, Copied};
+        let channel = channel_with_gen0(gen0_with_blob());
+        block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
+        assert_eq!(note(&channel, 0, Some(1)), SweepWrite::Merge);
+        let mut failing = MemorySeam::new();
+        failing.fail_flush = true;
+        walk_j(&channel, failing);
+        let status = block_on(stored_status(&channel, &successor_key(), &lineage3())).unwrap();
+        assert!(status.interrupted_import(), "{status:?}");
+        assert_eq!(copied(&status), Copied::No);
+
+        walk_j(&channel, MemorySeam::new());
+        let status = block_on(stored_status(&channel, &successor_key(), &lineage3())).unwrap();
+        assert_eq!(copied(&status), Copied::ForGood);
+    }
+
+    /// A silent delegate is not an unwritten journal.
+    #[test]
+    fn an_unread_journal_is_an_error_not_a_status() {
+        let channel = channel_with_gen0(gen0_with_blob());
+        channel.silence(&successor_key(), true);
+        let (current, lineage) = (successor_key(), lineage3());
+        let read = super::super::migration_journal::stored_status(&channel, &current, &lineage);
+        assert!(block_on(read).is_err());
+    }
+
+    /// What the old page checks before it sends the user on.
+    #[test]
+    fn rooms_read_back_only_when_every_one_is_stored_and_readable() {
+        let read_back = |channel: &MockChannel, rooms: &[VerifyingKey]| {
+            block_on(chat_delegate::read_back(channel, &successor_key(), rooms))
+        };
+        let (sim, rooms) = gen0_with_four_rooms();
+        let channel = MockChannel::default().with_delegate(&successor_key(), sim);
+        assert_eq!(read_back(&channel, &rooms), Ok(()));
+        assert!(
+            read_back(&channel, &[vk(1), vk(9)]).is_err(),
+            "one is missing"
+        );
+        let key = chat_delegate::room_storage_key(&rooms[2]);
+        channel.put(&successor_key(), &key, b"not a room");
+        assert!(read_back(&channel, &rooms).is_err(), "one is damaged");
+        channel.silence(&successor_key(), true);
+        assert!(read_back(&channel, &rooms[..1]).is_err(), "no answer");
+    }
+
     /// A predecessor's own migration bookkeeping (its journal, its markers, its
     /// cadence counter: what this delegate will hold once it is a predecessor)
     /// is never fetched, imported or counted.
