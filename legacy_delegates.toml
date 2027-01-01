@@ -338,3 +338,10 @@ description = "Chat delegate before River's post-quantum web address could reach
 date = "2026-12-31"
 delegate_key = "586a64181e334b723553fc025298215d91a3446c8da44eed291ec0ff7a80b610"
 code_hash = "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3"
+
+[[entry]]
+version = "V45"
+description = "Chat delegate before river-core 0.8.1 (room merge fixes)"
+date = "2027-01-01"
+delegate_key = "616cd35464c91e2bb83844855fbf0e88dc6e89679a897d6bb05d5182a8544dfb"
+code_hash = "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e"

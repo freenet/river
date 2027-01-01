@@ -212,7 +212,9 @@ impl ComposableState for RoomSecretsV1 {
             && new_encrypted_secrets.is_empty()
             && new_member_key_wraps.is_empty()
             && new_encrypted_secrets_v2.is_empty()
-            && self.current_version == old_state_summary.current_version
+            // Not `==`: a sender behind the receiver has nothing to offer, and
+            // an empty delta's bytes would mark the receiver stale.
+            && self.current_version <= old_state_summary.current_version
         {
             None
         } else {
@@ -375,29 +377,6 @@ impl ComposableState for RoomSecretsV1 {
                     None => working.encrypted_secrets_v2.push(blob.clone()),
                 }
             }
-
-            // Update current version if provided. One at or below the held
-            // version is a no-op: `current_version` only moves up, and a delta
-            // computed against a stale summary of this peer carries an older
-            // one (freenet/river#703 defect 2).
-            if let Some(new_version) = delta
-                .current_version
-                .filter(|v| *v > working.current_version)
-            {
-                // Verify the new version exists in versions
-                if !working
-                    .versions
-                    .iter()
-                    .any(|v| v.record.version == new_version)
-                {
-                    return Err(format!(
-                        "Cannot set current version to non-existent version: {}",
-                        new_version
-                    ));
-                }
-
-                working.current_version = new_version;
-            }
         }
 
         // Normalize what is held, on every apply and not only one carrying a
@@ -410,6 +389,15 @@ impl ComposableState for RoomSecretsV1 {
         working.versions = keep_best(std::mem::take(&mut working.versions), |v| {
             (v.record.version, v.digest())
         });
+        // Derived, never read from the delta: the delta's `current_version` is
+        // unsigned, and `verify` requires the highest version held. It only
+        // moves up, because a version record is never dropped.
+        working.current_version = working
+            .versions
+            .iter()
+            .map(|v| v.record.version)
+            .max()
+            .unwrap_or(0);
         working.encrypted_secrets =
             keep_best(std::mem::take(&mut working.encrypted_secrets), |b| {
                 ((b.secret.secret_version, b.secret.member_id), b.digest())
@@ -584,6 +572,8 @@ pub struct SecretsSummary {
 /// Delta for room secrets state
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SecretsDelta {
+    /// Ignored by `apply_delta`, which derives the version from the records
+    /// held. Still written, as part of the wire format.
     pub current_version: Option<SecretVersion>,
     pub new_versions: Vec<AuthorizedSecretVersionRecord>,
     pub new_encrypted_secrets: Vec<AuthorizedEncryptedSecretForMember>,
@@ -799,7 +789,7 @@ impl RoomSecretsV1 {
         &self,
         members: &HashMap<MemberId, &crate::room_state::member::AuthorizedMember>,
     ) -> bool {
-        if self.current_version == 0 {
+        if self.versions.is_empty() {
             return true; // No secrets yet
         }
 
@@ -1069,6 +1059,50 @@ mod tests {
 
         let delta = secrets.delta(&state, &params, &summary);
         assert!(delta.is_none());
+    }
+
+    /// A peer one rotation behind has nothing to offer a peer that is ahead.
+    /// An empty `Some` would serialize to non-empty bytes, which freenet-core
+    /// reads as "the other peer is stale".
+    #[test]
+    fn test_delta_from_a_peer_behind_is_none() {
+        let (state, params, owner_sk) = create_test_state_and_params();
+        let owner_id = params.owner_id();
+        let behind = RoomSecretsV1 {
+            current_version: 1,
+            versions: vec![create_version_record(1, &owner_sk)],
+            encrypted_secrets: vec![create_encrypted_secret(owner_id, 1, &owner_sk)],
+            ..Default::default()
+        };
+        let mut ahead = behind.clone();
+        ahead.current_version = 2;
+        ahead.versions.push(create_version_record(2, &owner_sk));
+        ahead
+            .encrypted_secrets
+            .push(create_encrypted_secret(owner_id, 2, &owner_sk));
+
+        assert_eq!(
+            behind.delta(&state, &params, &ahead.summarize(&state, &params)),
+            None
+        );
+
+        // The other direction still carries the rotation.
+        let delta = ahead
+            .delta(&state, &params, &behind.summarize(&state, &params))
+            .expect("the peer ahead has a rotation to offer");
+        let mut caught_up = behind.clone();
+        caught_up
+            .apply_delta(&state, &params, &Some(delta))
+            .unwrap();
+        assert_eq!(caught_up, ahead);
+
+        // A peer behind that holds a record the other lacks still offers it.
+        ahead.versions.remove(0);
+        let delta = behind
+            .delta(&state, &params, &ahead.summarize(&state, &params))
+            .expect("a missing record is offered from behind");
+        assert_eq!(delta.current_version, None);
+        assert_eq!(delta.new_versions, behind.versions);
     }
 
     #[test]
@@ -1407,23 +1441,64 @@ mod tests {
         assert_eq!(secrets.current_version, 2);
     }
 
+    /// `current_version` follows the version records held, whatever the delta's
+    /// own unsigned `current_version` says: one that leaves it out, or names an
+    /// older or an unknown version, still ends in a state `verify` accepts.
     #[test]
-    fn test_apply_delta_rejects_nonexistent_current_version() {
+    fn test_apply_delta_derives_current_version_from_the_records() {
+        let (state, params, owner_sk) = create_test_state_and_params();
+        let held = RoomSecretsV1 {
+            current_version: 1,
+            versions: vec![create_version_record(1, &owner_sk)],
+            ..Default::default()
+        };
+
+        for claimed in [None, Some(0), Some(1), Some(2), Some(3), Some(99)] {
+            for (new_versions, expected) in [
+                (vec![], 1),
+                (vec![create_version_record(0, &owner_sk)], 1),
+                (
+                    vec![
+                        create_version_record(3, &owner_sk),
+                        create_version_record(2, &owner_sk),
+                    ],
+                    3,
+                ),
+            ] {
+                let delta = SecretsDelta {
+                    current_version: claimed,
+                    new_versions,
+                    new_encrypted_secrets: vec![],
+                    new_encrypted_secrets_v2: Default::default(),
+                    new_member_key_wraps: Default::default(),
+                };
+                let mut secrets = held.clone();
+                secrets
+                    .apply_delta(&state, &params, &Some(delta))
+                    .unwrap_or_else(|e| panic!("claimed {claimed:?}: {e}"));
+                assert_eq!(secrets.current_version, expected, "claimed {claimed:?}");
+                secrets
+                    .verify(&state, &params)
+                    .unwrap_or_else(|e| panic!("claimed {claimed:?}: {e}"));
+            }
+        }
+    }
+
+    /// With no version record held, a claimed `current_version` changes nothing.
+    #[test]
+    fn test_apply_delta_ignores_a_current_version_without_records() {
         let (state, params, _owner_sk) = create_test_state_and_params();
-
         let mut secrets = RoomSecretsV1::default();
-
         let delta = SecretsDelta {
-            current_version: Some(99), // Version 99 doesn't exist!
+            current_version: Some(99),
             new_versions: vec![],
             new_encrypted_secrets: vec![],
             new_encrypted_secrets_v2: Default::default(),
             new_member_key_wraps: Default::default(),
         };
-
-        let result = secrets.apply_delta(&state, &params, &Some(delta));
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("non-existent version"));
+        secrets.apply_delta(&state, &params, &Some(delta)).unwrap();
+        assert_eq!(secrets, RoomSecretsV1::default());
+        secrets.verify(&state, &params).unwrap();
     }
 
     #[test]
@@ -1484,6 +1559,32 @@ mod tests {
         let secrets = RoomSecretsV1::default();
         let members = HashMap::new();
 
+        assert!(secrets.has_complete_distribution(&members));
+    }
+
+    /// A private room's first secret is version 0, so version 0 is checked
+    /// like any other once the room holds a record for it.
+    #[test]
+    fn test_has_complete_distribution_checks_version_zero() {
+        let (_state, params, owner_sk) = create_test_state_and_params();
+        let member = AuthorizedMember::new(
+            Member {
+                owner_member_id: params.owner_id(),
+                invited_by: params.owner_id(),
+                member_vk: SigningKey::generate(&mut OsRng).verifying_key(),
+            },
+            &owner_sk,
+        );
+        let id = member.member.id();
+        let members = HashMap::from([(id, &member)]);
+
+        let mut secrets = RoomSecretsV1::default();
+        assert!(secrets.has_complete_distribution(&members));
+        secrets.versions.push(create_version_record(0, &owner_sk));
+        assert!(!secrets.has_complete_distribution(&members));
+        secrets
+            .encrypted_secrets
+            .push(create_encrypted_secret(id, 0, &owner_sk));
         assert!(secrets.has_complete_distribution(&members));
     }
 

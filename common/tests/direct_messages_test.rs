@@ -1331,6 +1331,44 @@ fn purge_list_cap_just_over_rejected() {
     assert!(err.contains("exceed cap"), "got: {err}");
 }
 
+/// A delta refused for one of its purge envelopes changes nothing, whichever
+/// of its envelopes is the bad one.
+#[test]
+fn a_refused_purge_delta_leaves_the_field_unchanged() {
+    let f = make_fixture();
+    let sign = |sk, id, purged| {
+        sign_recipient_purges(
+            sk,
+            id,
+            &f.params.owner,
+            RecipientPurges { version: 1, purged },
+        )
+        .unwrap()
+    };
+    let good = sign(&f.bob_sk, f.bob_id, vec![tok(1)]);
+    let over_cap = (0..MAX_PURGED_TOMBSTONES_PER_RECIPIENT as u32 + 1)
+        .map(|i| {
+            let mut t = [0u8; 16];
+            t[0..4].copy_from_slice(&i.to_le_bytes());
+            PurgeToken(t)
+        })
+        .collect();
+    let bad = sign(&f.alice_sk, f.alice_id, over_cap);
+    for advanced_purges in [vec![good.clone(), bad.clone()], vec![bad, good]] {
+        let mut dms = f.state.direct_messages.clone();
+        dms.apply_delta(
+            &f.state,
+            &f.params,
+            &Some(DirectMessagesDelta {
+                new_messages: vec![],
+                advanced_purges,
+            }),
+        )
+        .expect_err("an envelope over the cap refuses the delta");
+        assert_eq!(dms, f.state.direct_messages);
+    }
+}
+
 #[test]
 fn duplicate_recipient_purges_envelope_rejected() {
     let f = make_fixture();

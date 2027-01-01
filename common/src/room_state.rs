@@ -546,6 +546,12 @@ impl ChatRoomStateV1 {
     /// records than its own owner-signed configuration allows, every
     /// incoming record is applied, and the merged room's caps decide what is
     /// kept. Returns the delta applied (`None` when the two already agree).
+    ///
+    /// On an error the fields applied before the failing one stay, without
+    /// cleanup. Both apps rely on that for what the network sends: the same
+    /// state comes again with every notification, so rolling back would keep
+    /// everything in it out for good (freenet/river#971). A caller that needs
+    /// all or nothing merges into a copy.
     pub fn merge_through_summary(
         &mut self,
         parameters: &ChatRoomParametersV1,
@@ -793,6 +799,9 @@ impl ChatRoomStateV1 {
         let depth_cap = crate::room_state::ban_evidence::evidence_depth_cap(
             self.configuration.configuration.max_members,
         );
+        // One record per member, as every members apply leaves them, before
+        // anything reads or counts them: a whole state can hold two.
+        self.members.normalize_held_records(parameters);
         // Every key a `members` or ban-evidence record holds for an id at the
         // start of the pass, before anything below drops a record: the
         // records the field applies read when they resolved a provisional
