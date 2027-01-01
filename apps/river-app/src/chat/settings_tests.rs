@@ -1834,6 +1834,57 @@ fn keep_device_settings_preserves_spellcheck_and_languages() {
     );
 }
 
+fn switch_node(s: &mut RiverApp) {
+    s.apply_node(crate::address::NodeChoice::saved(
+        crate::address::NodeAddress::parse("other.example:7509").unwrap(),
+    ));
+}
+
+/// What the shell offers (background and startup, the log) is the device's: switching node
+/// leaves every Settings section where it was.
+#[test]
+fn switching_node_keeps_the_sections_the_shell_offers() {
+    let (mut s, host) = with_shell(true);
+    let before = Section::shown(&s.chat);
+    assert!(before.contains(&Section::Background) && before.contains(&Section::Diagnostics));
+    switch_node(&mut s);
+    assert_eq!(Section::shown(&s.chat), before);
+    // Still the same shell behind it.
+    s.chat.toggle_close_to_tray();
+    assert!(!*host.close_to_tray.lock().unwrap());
+}
+
+/// River's own updates are the device's too: a downloaded update is still offered after
+/// switching node. Only what was said about the previous node, and the restart question, which
+/// names what was unsent there, go.
+#[test]
+fn switching_node_keeps_rivers_own_update() {
+    let mut s = connected();
+    let kept = crate::update::UpdateUi {
+        status: crate::update::UpdateStatus::UpToDate,
+        support: crate::update::UpdateSupport::Automatic,
+        version: "0.1.0".into(),
+        auto: false,
+        notice: Some("River 0.2.0 did not start, so River went back to 0.1.0.".into()),
+        checked: Some(std::time::Instant::now()),
+        announced: Some("0.2.0".into()),
+        staged: Some("0.2.0".into()),
+        restart_error: Some("River 0.2.0 did not start.".into()),
+        node_version: None,
+        node_note: None,
+        confirm_restart: None,
+    };
+    s.chat.update = crate::update::UpdateUi {
+        node_version: Some("0.2.160".into()),
+        node_note: Some("Freenet updated itself from 0.2.159 to 0.2.160.".into()),
+        confirm_restart: Some("1 message is not sent yet.".into()),
+        ..kept.clone()
+    };
+    switch_node(&mut s);
+    assert_eq!(s.chat.update, kept);
+    assert_eq!(s.chat.update.ready(), Some("0.2.0"));
+}
+
 #[test]
 fn spellcheck_dictionary_helpers_and_linux_note() {
     assert!(
