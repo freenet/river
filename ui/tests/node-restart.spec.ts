@@ -96,6 +96,7 @@ test.describe("A rejected auth token", () => {
     await waitForApp(page);
 
     const reloaded = page.url();
+    expect(await page.evaluate(() => localStorage.getItem("river_last_auth_reload"))).not.toBeNull();
     // As if the reload had only just happened, however slow this run is.
     await page.evaluate(() => localStorage.setItem("river_last_auth_reload", String(Date.now())));
     await callRiverTest(page, "rejectAuthToken");
