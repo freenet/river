@@ -1180,8 +1180,8 @@ fn follow_on(
             rooms.report(status, report);
             return SocketError::Failed("the delegate did not answer about a signing key".into());
         }
-        // Not beside a room read either: an error naming nothing could be either's, and taken
-        // for the read of the stored rooms it would abort it ([`super::resync`]). The wait is
+        // Not beside a room read either: an error naming nothing could be either's, so neither
+        // would take it, and one that failed would wait out its limit ([`super::resync`]). The wait is
         // at most `resync_wait`, and only on a node that answers no GET; this read runs in the
         // background. The same holds for the create or join and the signing key sweep.
         if reload.is_none()
@@ -1455,7 +1455,8 @@ fn follow_on(
                 let late_reads = (names_nothing(&e)
                     && (resyncs.any_late()
                         || rooms.outbox.work.has_late()
-                        || rooms.short_resolver.has_late(now)))
+                        || (rooms.short_resolver.has_late(now)
+                            && !rooms.short_resolver.has_out())))
                     || failed_contract(&e).is_some_and(|id| {
                         resyncs.is_late(&id)
                             && !resyncs.is_out(&id)
