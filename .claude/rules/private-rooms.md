@@ -369,11 +369,12 @@ room itself holds nicknames only to a fixed 1000-byte ceiling).
 
 That applies when the room holds no record for the member. A record it kept
 (a stored ban not signed by the owner was issued by, or targets, the member or
-someone below them in the invite tree) wins over the stored nickname: `rejoin_member_info` republishes it unchanged, or
-re-signs it one version up, deputies included, when it lacks the post-quantum
-key or its nickname cannot be used. Never sign a different record at the kept
-version: the signature digest would pick the winner, and bans by the member's
-deputies would be dropped half the time.
+someone below them in the invite tree) wins over the stored nickname:
+`rejoin_member_info` republishes it unchanged, or re-signs it one version up,
+deputies included, when it lacks the post-quantum key or its nickname cannot be
+used. Never sign a different record at the kept version: the signature digest
+would pick the winner, and bans by the member's deputies would be dropped half
+the time.
 
 This is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
 full #304 heal: it only restores the nickname on the rejoin/send path,
