@@ -201,12 +201,14 @@ A member who left can have two valid invite records. `BanEvidenceV1` keeps the
 one at the least invite depth, then the lower digest, chosen by one walk from
 the owner over the members, the held records and the arriving ones
 (`choose_records`). Depth comes first because the depth cap judges it: a record
-taken only brings members nearer the owner, so nobody who has a record within
-the cap loses it, and their bans stay. The earlier rule (lowest digest) could
+taken only brings members nearer the owner, so choosing among evidence records
+never costs a member their last record within the cap, or the bans they issued. The earlier rule (lowest digest) could
 push others past the cap, and which bans were lost depended on who merged
 first. Peers with the same members and the same `max_members` choose the same
-records. Peers that each keep a different record for a PRESENT member can still
-choose differently below that member. Taking a shallower record also changes
+records. A PRESENT member's own record always wins over evidence for them, even
+when it is deeper: members below them can then pass the cap, and their bans go,
+on every peer alike. Peers that each keep a different record for a present
+member can still choose differently below that member. Taking a shallower record also changes
 the target's ancestors: a ban whose only authority was an inviter on the
 deeper path stops taking effect.
 

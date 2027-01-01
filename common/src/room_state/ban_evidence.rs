@@ -255,10 +255,10 @@ impl BanEvidenceV1 {
     /// and then which bans were lost depended on which peer merged first.
     ///
     /// Two peers with the same members and the same cap therefore choose the
-    /// same records from the same union, and a member's (depth, digest) only
-    /// falls from merge to merge. Peers that hold different records for a
-    /// PRESENT member (each keeps its own) can still choose differently below
-    /// that member.
+    /// same records from the same union, and a (depth, digest) only falls from
+    /// merge to merge. All this is for given PRESENT members: a merge can add
+    /// one whose record is deeper than their evidence was, which can push those
+    /// below past the cap, and peers can hold different records for one.
     ///
     /// An arriving record's signature is checked against the key the walk
     /// settled for its inviter, once. One that fails is skipped and the next

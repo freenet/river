@@ -5,6 +5,7 @@ use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use river_core::room_state::ban::{AuthorizedUserBan, BansV1, UserBan};
+use river_core::room_state::ban_evidence::evidence_digest;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId};
 use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1};
@@ -106,7 +107,12 @@ impl Left {
 /// owner, and with a member they invited, who is too deep below the old one.
 #[test]
 fn a_shallower_record_brings_the_members_below_it() {
-    let room = Left::new(&mut StdRng::seed_from_u64(1), 5);
+    // The deep record has the lower digest, so a rule that goes by digest
+    // alone keeps it and fails here.
+    let room = (0..)
+        .map(|seed| Left::new(&mut StdRng::seed_from_u64(seed), 5))
+        .find(|r| evidence_digest(&r.record(3, Some(2))) < evidence_digest(&r.record(3, None)))
+        .unwrap();
     let deep = room.peer(&[(0, None), (1, Some(0)), (2, Some(1)), (3, Some(2))]);
     let shallow = room.peer(&[(3, None), (4, Some(3))]);
     let one = room.merge(&deep, &shallow, "deep first");
