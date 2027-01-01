@@ -49,6 +49,7 @@
 //! and stay four different values ([`Unavailable`], [`DiscoverIndex::Empty`]).
 //! A good list is never replaced by a later failure.
 
+pub mod activity;
 pub mod atlas;
 pub mod view;
 
@@ -1017,6 +1018,7 @@ mod tests {
             landing: Some("general".into()),
             has_adult_sections: Some(false),
             config_version: None,
+            activity: None,
         };
         let ready = DiscoverIndex::Ready(vec![hit]);
         let bad = || Err(Unavailable::IndexInvalid("x".into()));

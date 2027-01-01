@@ -535,6 +535,7 @@ pub fn EditRoomModal() -> Element {
                                                     // legacy-delegate merges (freenet/river#247).
                                                     drop_queued_edits(&room_vk);
                                                     ROOMS.write().leave_room(room_vk);
+                                                    crate::message_history::forget(room_vk);
                                                     // Unsent messages go with the room.
                                                     crate::components::conversation::clear_outbox_for_room_now(room_vk);
 

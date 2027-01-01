@@ -267,6 +267,7 @@ pub(crate) fn is_migration_bookkeeping_key(key: &[u8]) -> bool {
         || key == KEY_INDEX_STORAGE_KEY
         || key == KV_INTENT_STORAGE_KEY
         || key == super::super::legacy_sweep_marker::LEGACY_SWEEP_MARKER_KEY
+        || key == super::super::app_move::MOVE_RECORD_KEY
 }
 
 /// The delegate's crash-recovery intent record, as a plain `GetRequest` key
@@ -349,29 +350,44 @@ pub(crate) trait RiverDelegateChannel {
 /// markers make the next page load retry it.
 pub(crate) struct NodeDelegateChannel;
 
+/// Await one request's answer.
+async fn answer_to(
+    pending: chat_delegate::PendingDelegateRequest,
+) -> Result<Option<ChatDelegateResponseMsg>, String> {
+    match chat_delegate::await_delegate_response_outcome(pending).await {
+        DelegateAwaitOutcome::Response(resp) => Ok(Some(resp)),
+        // Timeout: the delegate never answered. Silence, NOT absence.
+        DelegateAwaitOutcome::TimedOut => Ok(None),
+        // Cancelled: our waiter was displaced by a concurrent request for
+        // the same correlation key (the hand-rolled sweep). Not an answer
+        // about the data at all: surface as a transport fault so the
+        // driver records Unresponsive and a later run retries.
+        DelegateAwaitOutcome::Cancelled => {
+            Err("delegate response waiter was displaced by a concurrent request".to_string())
+        }
+    }
+}
+
 impl RiverDelegateChannel for NodeDelegateChannel {
     async fn request(
         &self,
         target: &DelegateKey,
         request: ChatDelegateRequestMsg,
     ) -> Result<Option<ChatDelegateResponseMsg>, String> {
-        let pending = if chat_delegate::is_current_delegate_key(target) {
-            chat_delegate::enqueue_delegate_request(request).await?
-        } else {
-            chat_delegate::enqueue_delegate_request_to(target.clone(), request).await?
-        };
-        match chat_delegate::await_delegate_response_outcome(pending).await {
-            DelegateAwaitOutcome::Response(resp) => Ok(Some(resp)),
-            // Timeout: the delegate never answered. Silence, NOT absence.
-            DelegateAwaitOutcome::TimedOut => Ok(None),
-            // Cancelled: our waiter was displaced by a concurrent request for
-            // the same correlation key (the hand-rolled sweep). Not an answer
-            // about the data at all — surface as a transport fault so the
-            // driver records Unresponsive and a later run retries.
-            DelegateAwaitOutcome::Cancelled => {
-                Err("delegate response waiter was displaced by a concurrent request".to_string())
-            }
+        use crate::message_history::{make_room, send_before_history};
+        if !chat_delegate::is_current_delegate_key(target) {
+            let pending = chat_delegate::enqueue_delegate_request_to(target.clone(), request);
+            return answer_to(pending.await?).await;
         }
+        send_before_history(
+            request,
+            async |request| {
+                answer_to(chat_delegate::enqueue_delegate_request(request).await?).await
+            },
+            |answer| answer.as_ref().ok()?.as_ref(),
+            make_room,
+        )
+        .await
     }
 
     /// Enqueue every request SEQUENTIALLY, then await the replies together.
@@ -782,7 +798,9 @@ pub(crate) fn candidate_keys(listed: &[ChatDelegateKey]) -> Vec<Vec<u8>> {
     let mut keys: Vec<Vec<u8>> = vec![ROOMS_META_KEY.to_vec()];
     for k in listed {
         let b = k.as_bytes();
-        if is_migration_bookkeeping_key(b) {
+        // Saved messages are up to 32 MiB that nothing here needs:
+        // `message_history::carry_over` moves them, after the walk.
+        if is_migration_bookkeeping_key(b) || river_core::history::is_history_key(b) {
             continue;
         }
         if !keys.iter().any(|existing| existing == b) {
@@ -1257,6 +1275,10 @@ pub(crate) trait RiverImportSeam {
         record: super::archived_recovery::Record,
     ) -> impl Future<Output = Result<(), String>>;
 
+    /// Whether the newest archived-generation record was carried, or there is
+    /// none.
+    fn note_record_carried(&mut self, _carried: bool) {}
+
     /// Persist everything merged so far; `Ok` only when the save REALLY
     /// landed. This is the durability boundary the crate's flush contract
     /// exists for — a failure here re-counts this predecessor's optimistic
@@ -1338,6 +1360,10 @@ impl RiverImportSeam for LiveImportSeam {
         record: super::archived_recovery::Record,
     ) -> Result<(), String> {
         super::archived_recovery::carry_record(from, record).await
+    }
+
+    fn note_record_carried(&mut self, carried: bool) {
+        super::archived_recovery::note_record_carried(carried);
     }
 
     async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -2634,32 +2660,46 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
 }
 
 /// Carry the archived-generation record of the newest predecessor in `lineage`
-/// that has one. `reader` must be pre-warmed for `lineage`.
+/// that has one, and tell `seam` whether that one is known. `reader` must be
+/// pre-warmed for `lineage`.
 async fn carry_newest_record<C: RiverDelegateChannel, S: RiverImportSeam>(
     reader: &mut RiverPredecessorIo<'_, C>,
     seam: &mut S,
     lineage: &[DelegateLineageEntry],
 ) -> Result<(), String> {
-    match newest_archived_record(reader, lineage).await? {
-        Some((from, record)) => seam.carry_archived_record(from, record).await,
-        None => Ok(()),
+    let mut passed_over = false;
+    let result = match newest_archived_record(reader, lineage, &mut passed_over).await {
+        Ok(Some((from, record))) => seam.carry_archived_record(from, record).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if !lineage.is_empty() {
+        seam.note_record_carried(result.is_ok() && !passed_over);
     }
+    result
 }
 
 /// The archived-generation record of the newest predecessor that has one, with
 /// that predecessor's key (freenet/river#1276). Asks only a predecessor whose
 /// pre-warm listing names one, so without one it sends nothing. `Err` when that
 /// record could not be read; an older one must not stand in for it.
+/// `passed_over`: a newer predecessor is installed or silent, and did not say
+/// whether it has one.
 async fn newest_archived_record<C: RiverDelegateChannel>(
     reader: &mut RiverPredecessorIo<'_, C>,
     lineage: &[DelegateLineageEntry],
+    passed_over: &mut bool,
 ) -> Result<Option<([u8; 32], super::archived_recovery::Record)>, String> {
     let mut newest_first: Vec<&DelegateLineageEntry> = lineage.iter().collect();
     newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
     for entry in newest_first {
         let listed = match reader.prewarmed.get(&entry.delegate_key[..]) {
             Some(Prewarmed::Listed(keys)) => keys.clone(),
-            _ => continue,
+            Some(Prewarmed::NotInstalled) => continue,
+            _ => {
+                *passed_over = true;
+                continue;
+            }
         };
         let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
         if let Some(record) = read_archived_record(reader, &key, &listed).await? {
@@ -3466,6 +3506,8 @@ mod tests {
         mentions: Vec<crate::mentions_log::MentionsLog>,
         archived_records: Vec<([u8; 32], super::super::archived_recovery::Record)>,
         fail_record: bool,
+        /// What the walk said about carrying the record.
+        record_carried: Option<bool>,
     }
 
     impl MemorySeam {
@@ -3488,6 +3530,7 @@ mod tests {
                 mentions: Vec::new(),
                 archived_records: Vec::new(),
                 fail_record: false,
+                record_carried: None,
             }
         }
     }
@@ -3508,6 +3551,10 @@ mod tests {
             }
             self.archived_records.push((from, record));
             Ok(())
+        }
+
+        fn note_record_carried(&mut self, carried: bool) {
+            self.record_carried = Some(carried);
         }
 
         async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -3712,6 +3759,28 @@ mod tests {
     }
 
     // ---------------- classification ----------------
+
+    /// Saved messages are up to 32 MiB: the walk must not download them. A
+    /// build without this rule reads them and ignores them (`Unrecognized`).
+    #[test]
+    fn the_walk_never_fetches_message_history() {
+        let key = |k: &[u8]| ChatDelegateKey::new(k.to_vec());
+        let listed = [
+            key(b"history:index"),
+            key(b"history:tail:abc"),
+            key(b"outbound_dms"),
+            key(b"history:chunk:abc:def"),
+            key(b"some_future_key"),
+        ];
+        let asked = candidate_keys(&listed);
+        assert!(!asked.iter().any(|k| river_core::history::is_history_key(k)));
+        assert!(asked.contains(&b"outbound_dms".to_vec()));
+        assert!(asked.contains(&b"some_future_key".to_vec()));
+        assert!(matches!(
+            classify_recovered(b"history:index", b"anything"),
+            RecoveredItem::Unrecognized
+        ));
+    }
 
     #[test]
     fn classify_recovered_maps_each_key_family() {
@@ -4774,12 +4843,29 @@ mod tests {
             journaled.status.is_some_and(|s| s.is_complete()),
             "no later walk would try again"
         );
+        assert_eq!(seam.record_carried, Some(false), "the page must know");
         let newest = &lineage3()[2];
         assert!(block_on(top_up_from_with(&channel, &mut seam, newest, &[])).is_err());
         assert!(seam.archived_records.is_empty());
         seam.fail_record = false;
         block_on(top_up_from_with(&channel, &mut seam, newest, &[])).unwrap();
         assert_eq!(seam.archived_records, [(newest.delegate_key, record)]);
+    }
+
+    /// A predecessor that did not say whether it has a record may have one.
+    #[test]
+    fn a_silent_predecessor_leaves_the_record_unknown() {
+        let channel = MockChannel::default()
+            .with_delegate(&pred_key(0), DelegateSim::default())
+            .with_delegate(&pred_key(1), DelegateSim::default())
+            .with_delegate(&pred_key(2), DelegateSim::default())
+            .with_delegate(&successor_key(), DelegateSim::default());
+        channel.silence(&pred_key(1), true);
+        let (_, seam) = walk_j(&channel, MemorySeam::new());
+        assert_eq!(seam.record_carried, Some(false));
+        channel.silence(&pred_key(1), false);
+        let (_, seam) = walk_j(&channel, MemorySeam::new());
+        assert_eq!(seam.record_carried, Some(true));
     }
 
     /// As above, for a record only an OLDER predecessor has: the newest is
@@ -5948,6 +6034,50 @@ mod tests {
         assert_eq!(second.status, Some(status));
         assert_eq!(channel.requests_to_predecessors("get:"), 0);
         assert!(seam.rooms.map.is_empty());
+    }
+
+    /// A page at River's new address begins a journal that names no older
+    /// generation, because none can answer it (freenet/freenet-core#6568). That
+    /// must leave the old page's copying whole, in either order.
+    #[test]
+    fn a_journal_begun_at_the_new_address_hides_nothing_from_the_old_page() {
+        use crate::components::app::app_move::{tests::copying_ended, Copying};
+        let channel = channel_with_gen0(gen0_with_blob());
+        block_on(begin_with(&channel, successor_key(), &[])).expect("begin at the new address");
+        block_on(walk_with(&channel, MemorySeam::new(), successor_key(), &[]));
+        assert_eq!(channel.requests_to_predecessors(""), 0, "none is asked");
+
+        let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
+        assert_eq!(copying_ended(Some(&begun)), Copying::Incomplete);
+        let (walked, seam) = walk_j(&channel, MemorySeam::new());
+        assert!(
+            !seam.rooms.map.is_empty(),
+            "the old page still copies the rooms"
+        );
+        assert_eq!(copying_ended(walked.status.as_ref()), Copying::Done);
+
+        block_on(begin_with(&channel, successor_key(), &[])).expect("begin again");
+        let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
+        assert_eq!(copying_ended(Some(&begun)), Copying::Done);
+    }
+
+    /// The old page was closed, or its save refused, between flagging an import
+    /// and saving it: nothing may say that it is done.
+    #[test]
+    fn an_interrupted_copy_is_not_done() {
+        use crate::components::app::app_move::{tests::copying_ended, Copying};
+        let channel = channel_with_gen0(gen0_with_blob());
+        block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
+        assert_eq!(note(&channel, 0, Some(1)), SweepWrite::Merge);
+        let mut failing = MemorySeam::new();
+        failing.fail_flush = true;
+        walk_j(&channel, failing);
+        let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
+        assert!(begun.interrupted_import(), "{begun:?}");
+        assert_eq!(copying_ended(Some(&begun)), Copying::Incomplete);
+
+        let (walked, _) = walk_j(&channel, MemorySeam::new());
+        assert_eq!(copying_ended(walked.status.as_ref()), Copying::Done);
     }
 
     /// A predecessor's own migration bookkeeping (its journal, its markers, its

@@ -1396,7 +1396,7 @@ fn header(chat: &Chat, shown: &Shown<'_>, narrow: bool, p: &Palette, k: &Kit) ->
 
 /// A message time (unix seconds) as the conversation's clock counts it: local minutes since the
 /// start of its day 0.
-fn minutes(chat: &Chat, ts: u64) -> u32 {
+pub(super) fn minutes(chat: &Chat, ts: u64) -> u32 {
     let offset = u32::try_from(chat.day_zero.max(0))
         .unwrap_or(u32::MAX)
         .saturating_mul(MINUTES_PER_DAY);

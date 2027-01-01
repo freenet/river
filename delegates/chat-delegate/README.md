@@ -32,6 +32,7 @@ The node attests which web app sent a request (`MessageOrigin::WebApp`).
 `check_origin` turns that contract ID into an `Origin` and rejects a missing origin or another delegate as caller.
 `create_origin_key` prefixes every key-value key with the origin in base58 and the `:` separator (`ORIGIN_KEY_SEPARATOR`).
 A web app with a different contract ID therefore reads and lists a different set of keys.
+The one exception is River itself: its next web address gets the `Origin` of its first (`src/app_address.rs`).
 
 With an origin of `abc123`:
 
@@ -60,7 +61,7 @@ Clients must use text keys: River encodes room keys and predecessor keys as base
 | `__river_migration_walk_skips__`, `__river_migration_topup_window__`, `__river_migration_short_index__` | Migration cadence and top-up bookkeeping | `delegate_migration.rs` |
 | `signing_key:<origin>:<room>` | The room's signing key | `store_signing_key` in `ui/src/signing.rs`, and the native app |
 | `room_sub:<room>`, `room_sub_by_cid:<contract>` | The subscription record and its reverse index | `handle_ensure_room_subscription` |
-| `room_members:<room>`, `room_secret:<room>:<version>` | The last member set seen, and each secret a rotation derived | `handle_contract_notification` |
+| `room_members:<room>`, `room_secret:<room>:<version>` | The last member set seen with the version rotated to, and each secret a rotation derived | `handle_contract_notification` |
 
 The first eight rows are key-value entries under the origin prefix, listed in the index.
 Signing keys and rotation state are written directly, outside the index, and `ListRequest` never returns them.
@@ -117,7 +118,7 @@ Signing keys and rotation state are single writes outside this scheme.
 The UI sends `EnsureRoomSubscription` for each room where it holds the owner's signing key.
 The delegate refuses it until `StoreSigningKey` has stored that key.
 The node then sends the delegate a `ContractNotification` whenever that room contract's state changes.
-`handle_contract_notification` rotates the room secret when the room is private and its member set differs from `room_members:<room>`.
+`handle_contract_notification` rotates the room secret when the room is private and its member set differs from `room_members:<room>`, or when the room does not show the version recorded there yet: an update that was lost is sent again on the next notification.
 It derives the next secret with `derive_room_secret` at `current_version + 1`, and signs a `SecretVersionRecordV1` with the owner's key.
 With the shared `river_core::pq_secrets::owner_distribution`, it seals each secret version a current member with a published post-quantum key, or the owner, is missing (a key wrap per member and a v2 blob per version); a member with no published key gets nothing until their client publishes one.
 It emits one `UpdateContractRequest` whose delta carries only the secrets.

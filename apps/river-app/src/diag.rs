@@ -250,7 +250,7 @@ mod tests {
             }
         }
         assert_eq!(
-            scrubbed, 55,
+            scrubbed, 57,
             "the scrubbed sites changed: update this count on purpose"
         );
     }

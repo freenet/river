@@ -73,7 +73,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -194,6 +194,8 @@ pub(super) struct Pace {
     /// How long an update's unanswered answer holds the signing key sweep back. After that the
     /// update is taken to be lost, and the sweep goes on.
     pub key_owed_cap: Duration,
+    /// How often the rooms that changed are handed to the message history.
+    pub history_every: Duration,
     pub grant: GrantPacing,
     /// Checking River's pointer records for a newer River ([`super::generation`]).
     pub pointers: CheckPace,
@@ -251,6 +253,7 @@ impl Default for Pace {
             key_retry_max: Duration::from_secs(30 * 60),
             key_delay: Duration::from_secs(5),
             key_owed_cap: Duration::from_secs(30),
+            history_every: Duration::from_secs(10),
             grant: GrantPacing::default(),
             pointers: CheckPace::default(),
             #[cfg(test)]
@@ -694,6 +697,9 @@ fn run_with(
     }
 }
 
+/// How long a refused write waits for the message history to give up space.
+const SPACE_WAIT: Duration = Duration::from_secs(60);
+
 const REFUSED_PREFIX: &str = "River's storage on this computer refused";
 
 /// Wait out the backoff (waking early to stop, and to call `idle`), then double it.
@@ -978,6 +984,10 @@ fn follow_on(
             .work
             .carry(super::carry::Carry::new(preds, current, empty).archive(loaded.archive));
     }
+    if let Some(history) = &rooms.outbox.history {
+        history.node(watching.authority, watching.token, watching.watch.gate());
+    }
+    rooms.outbox.work.history_kept = rooms.outbox.history.is_some();
     rooms.replace(loaded);
     rooms.update_required = watching.watch.is_stale();
     // Every room is subscribed afresh on every connection: subscriptions belong to it.
@@ -1093,6 +1103,10 @@ fn follow_on(
         }
         subs.keep_only(&rooms.contract_ids());
         rooms.archive_revival(unix_secs());
+        changed |= rooms.space_tick(Instant::now());
+        if writes {
+            rooms.history_tick(pace.history_every, Instant::now());
+        }
         rooms.dm_save_tick(writes, Instant::now());
         rooms.own_purges_tick();
         rooms.kem_key_tick(Instant::now());
@@ -1739,6 +1753,8 @@ struct Loaded {
     listed: usize,
     /// Those keys' rooms, by owner (tombstones included).
     listed_rooms: Vec<VerifyingKey>,
+    /// The rooms that were left: a tombstone is stored for them.
+    left: Vec<VerifyingKey>,
     /// Whether the archived chat delegates still have to be read ([`super::carry::Archive`]).
     archive: super::carry::Archive,
     /// The earlier room-contract keys each room's slot still owes a merge from (the web UI's
@@ -1759,6 +1775,7 @@ impl Loaded {
             store_missing: true,
             listed: 0,
             listed_rooms: Vec::new(),
+            left: Vec::new(),
             archive: super::carry::Archive::Skip,
             owed: HashMap::new(),
             unreadable: 0,
@@ -1866,6 +1883,7 @@ impl Loader {
             None => DmRead::NotListed,
         };
         let mut slots = Vec::new();
+        let mut left = Vec::new();
         let mut owed = HashMap::new();
         let mut unreadable = 0;
         for vk in &self.rooms {
@@ -1883,7 +1901,7 @@ impl Loader {
                     }
                     slots.push(*room)
                 }
-                Ok(StoredRoomSlot::Tombstone) => {}
+                Ok(StoredRoomSlot::Tombstone) => left.push(*vk),
                 // One unreadable room must not hide the others; the screen counts it.
                 Err(e) => {
                     crate::diag!("River: skipping a stored room: {}", crate::diag::scrub(&e));
@@ -1898,6 +1916,7 @@ impl Loader {
             store_missing: false,
             listed: self.rooms.len(),
             listed_rooms: self.rooms.clone(),
+            left,
             archive: self.archive,
             owed,
             unreadable,
@@ -2255,6 +2274,12 @@ struct Rooms {
     /// the sent text's: a write the store keeps refusing must not delay the text, and the text
     /// must not delay it.
     archive_saver: DmSaver,
+    /// The `state_rev` of each room as last handed to the message history, and when it is next
+    /// looked at ([`Rooms::history_tick`]).
+    history_seen: HashMap<VerifyingKey, u64>,
+    history_at: Option<Instant>,
+    /// The message history was asked to give up space: its answer, and when that is given up on.
+    space: Option<(Receiver<bool>, Instant)>,
     /// River's web app on the node, which invite links open.
     web_app: String,
     /// Invitations made since the last report, by room key.
@@ -2520,6 +2545,17 @@ impl Rooms {
             // on every re-read (`follow_on`).
             self.store_missing = loaded.store_missing;
             return Vec::new();
+        }
+        if let Some(history) = &self.outbox.history
+            && !loaded.left.is_empty()
+        {
+            history.left(
+                loaded
+                    .left
+                    .iter()
+                    .map(|vk| vk.to_bytes().to_vec())
+                    .collect(),
+            );
         }
         // The rooms stored now are the ones there are: a finished leave has done its work.
         self.outbox.work.rooms_read();
@@ -3847,6 +3883,53 @@ impl Rooms {
             }
             _ => None,
         }
+    }
+
+    /// Hand the rooms that changed to the message history, which saves their messages.
+    fn history_tick(&mut self, every: Duration, now: Instant) {
+        let Some(history) = &self.outbox.history else {
+            return;
+        };
+        if !self.loaded || self.store_missing || self.history_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.history_at = Some(now + every);
+        for room in &self.list {
+            let (owner, rev) = (room.stored.owner_vk, room.state_rev());
+            if self.history_seen.insert(owner, rev) == Some(rev) {
+                continue;
+            }
+            history.save(river_core::history::observe(
+                &room.stored.room_state,
+                &room.params(),
+                room.secrets(),
+            ));
+        }
+    }
+
+    /// A write River's storage refused may fit once the message history has given up space: ask
+    /// it, and pass its answer on. True when a task failed or goes on.
+    fn space_tick(&mut self, now: Instant) -> bool {
+        if let Some(history) = &self.outbox.history {
+            if let Some(bytes) = self.outbox.work.space_wanted() {
+                self.space = Some((history.make_room(bytes), now + SPACE_WAIT));
+            }
+            // The signing key sweep tries again by itself.
+            if self.keys.take_refused() {
+                history.make_room(0);
+            }
+        }
+        let made = match &self.space {
+            // Asked in an earlier run, whose answer went with it, or nothing was asked.
+            None => false,
+            Some((answer, by)) => match answer.try_recv() {
+                Ok(made) => made,
+                Err(TryRecvError::Empty) if now < *by => return false,
+                Err(_) => false,
+            },
+        };
+        self.space = None;
+        self.outbox.work.space_made(made)
     }
 
     /// While disconnected: take what the user did and show it. It is sent on reconnecting.

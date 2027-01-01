@@ -718,12 +718,25 @@ pub(super) fn search_panel(
     let status = label(status, st::SMALL, p.text_muted)
         .key("search-status")
         .px(2.0);
+    // The panel searches the messages in the room; the ones it dropped are in the history.
+    let saved = chat.history.offered().then(|| {
+        super::conversation::text_button(
+            "search-saved".into(),
+            "Search saved messages",
+            p.accent,
+            |s: &mut RiverApp| {
+                let words = s.chat.search.as_ref().map(|s| s.query.text.clone());
+                s.chat.open_message_history(&words.unwrap_or_default());
+            },
+        )
+    });
     let top = row().gap(8.0).center_y().child(input);
     let mut inner = col().w_full().max_w(PANEL_MAX_W).self_center().gap(8.0);
     if compact {
         // Only room for one line: the status sits beside the box and the list is left out.
         inner = inner.child(top.child(status.truncate().max_w(220.0)).child(close));
     } else {
+        let status = row().gap(8.0).center_y().child(status).children(saved);
         inner = inner.child(top.child(close)).child(status).child(list);
     }
     let panel = col()

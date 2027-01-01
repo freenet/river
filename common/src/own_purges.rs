@@ -107,8 +107,9 @@ impl OwnPurges {
     /// recipient: the winning envelope's tokens plus the missing ones, at the
     /// next version. `None` when nothing is missing, when the recipient is
     /// not a member of the room, or when this client already re-signed
-    /// against the winning envelope's version (recorded here, so the caller
-    /// persists this record afterwards). The re-signed envelope holds at most
+    /// against the winning envelope's version or a later one (recorded here,
+    /// so the caller persists this record afterwards; `state` can be older
+    /// than the one last healed). The re-signed envelope holds at most
     /// the tombstone cap; recorded tokens past it are left out. `Some(Err)`
     /// when the envelope cannot be built; the version is recorded then too.
     pub fn heal(
@@ -144,7 +145,7 @@ impl OwnPurges {
             return None;
         }
         let observed = held.map_or(0, |p| p.state.version);
-        if self.healed_at(me) == Some(observed) {
+        if self.healed_at(me).is_some_and(|healed| healed >= observed) {
             return None;
         }
         self.set_healed_at_max(me, observed);
@@ -315,6 +316,38 @@ mod tests {
         tab.record(bob, [t1]);
         tab.union(&rec);
         assert!(tab.heal(&r.bob_sk, &r.params.owner, &lost).is_none());
+    }
+
+    /// A state older than the one this client last re-signed against (a slow
+    /// peer's, or one read back from storage) does not make it sign again: the
+    /// envelope it signed then already outranks what that state holds.
+    #[test]
+    fn a_state_older_than_the_last_heal_is_not_healed_again() {
+        use crate::room_state::direct_messages::{sign_recipient_purges, RecipientPurges};
+        let r = room();
+        let bob = MemberId::from(&r.bob_sk.verifying_key());
+        let (t1, t2) = (PurgeToken([1; 16]), PurgeToken([2; 16]));
+        let at_version = |version| {
+            let env = sign_recipient_purges(
+                &r.bob_sk,
+                bob,
+                &r.params.owner,
+                RecipientPurges {
+                    version,
+                    purged: vec![t2],
+                },
+            )
+            .unwrap();
+            with_envelope(&r, &r.state, env)
+        };
+        let mut rec = OwnPurges::default();
+        rec.record(bob, [t1]);
+        let mut heal = |s: &ChatRoomStateV1| rec.heal(&r.bob_sk, &r.params.owner, s).is_some();
+        assert!(heal(&at_version(5)), "premise: a recorded token is missing");
+        assert!(!heal(&at_version(4)), "an older state");
+        assert!(!heal(&r.state), "a state holding no envelope");
+        assert!(!heal(&at_version(5)), "the same version");
+        assert!(heal(&at_version(6)), "a newer envelope that omits it");
     }
 
     /// A recipient that is no longer a member of the room (it left or was

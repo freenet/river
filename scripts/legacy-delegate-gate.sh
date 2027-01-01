@@ -103,6 +103,10 @@ cmp -s "$GATE/legacy_gate.rs" "$T/legacy_gate.rs" || cp "$GATE/legacy_gate.rs" "
 grep -q '^mod legacy_gate;' "$T/test.rs" || printf '\n#[path = "legacy_gate.rs"]\nmod legacy_gate;\n' >> "$T/test.rs"
 
 cd "$CORE"
+# `cargo make` runs under rustup, which exports RUSTUP_TOOLCHAIN (River's toolchain).
+# It would override the toolchain core pins in rust-toolchain.toml, so drop it here.
+unset RUSTUP_TOOLCHAIN
+echo "core toolchain: $(rustc --version || true)"
 export LEGACY_GATE_CORPUS="$CORPUS" LEGACY_GATE_MANIFEST="$RESOLVED" LEGACY_GATE_MIN_WORKING="$min"
 LOG="$WORK/run.log"
 set +e
@@ -118,5 +122,5 @@ if [ $rc -ne 0 ]; then
   fi
   echo "SETUP ERROR: harness did not compile/run against this core (log: $LOG)" >&2; tail -30 "$LOG" >&2; exit 2
 fi
-grep -q 'test result: ok. 2 passed' "$LOG" || die "expected exactly the 2 gate tests to run; got something else (log: $LOG)"
+grep -q 'test result: ok. 3 passed' "$LOG" || die "expected exactly the 3 gate tests to run; got something else (log: $LOG)"
 echo "GATE PASSED"

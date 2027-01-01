@@ -1,5 +1,6 @@
 #![allow(unexpected_cfgs)]
 
+mod app_address;
 mod context;
 mod handlers;
 mod models;
@@ -97,9 +98,18 @@ impl DelegateInterface for ChatDelegate {
                     "unexpected message type: UserResponse".into(),
                 ))
             }
+            // The outcome of an update the rotation pipeline sent: log and
+            // drop. A rotation that failed is sent again on the room's next
+            // notification (see `handle_contract_notification`).
+            InboundDelegateMsg::UpdateContractResponse(resp) => {
+                logging::info(&format!(
+                    "UpdateContractResponse for {:?}: {:?}",
+                    resp.contract_id, resp.result
+                ));
+                Ok(vec![])
+            }
             InboundDelegateMsg::GetContractResponse(_)
             | InboundDelegateMsg::PutContractResponse(_)
-            | InboundDelegateMsg::UpdateContractResponse(_)
             | InboundDelegateMsg::DelegateMessage(_) => {
                 logging::info(&format!(
                     "Received unexpected contract response: {message_type}"
@@ -144,7 +154,7 @@ fn check_origin(
     message_type: &str,
 ) -> Result<Origin, DelegateError> {
     match origin {
-        Some(MessageOrigin::WebApp(contract_id)) => Ok(Origin(contract_id.as_bytes().to_vec())),
+        Some(MessageOrigin::WebApp(contract_id)) => Ok(app_address::storage_origin(&contract_id)),
         Some(MessageOrigin::Delegate(caller_key)) => {
             logging::info(&format!(
                 "Rejecting inter-delegate call from caller {caller_key}"

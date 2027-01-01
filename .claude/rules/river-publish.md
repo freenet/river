@@ -21,6 +21,13 @@ Builds and deploys River to Freenet, handling delegate/contract key migration to
 
 **CRITICAL: CodeHash = BLAKE3(wasm), NOT SHA256(wasm).** A Feb 2026 incident produced wrong migration keys because SHA256 was used instead of BLAKE3, breaking delegate migration and losing user rooms.
 
+## Moving to the new web address
+
+River will move to another web address once. Until `docs/river-address-move.md` says
+otherwise, publish only at the current one. Never run `fdev website forward` on it, with
+or without `--final`: only a page at that address can read delegates up to V44, so rooms
+not yet copied would be out of reach, with `--final` for good.
+
 ## Pre-Publish Checklist
 
 ### Step 1: Determine if Delegate/Contract WASM Changed
@@ -157,7 +164,8 @@ cargo make publish-river  # bumps published-contract/contract-version.txt
 `cargo make legacy-delegate-gate` (river#630): every old chat-delegate WASM still
 in git history must run on the freenet-core runtime of the locally installed
 `freenet` (or `LEGACY_GATE_CORE_REV=<tag|sha>`). It needs `b3sum`, full git history
-and GitHub access. A cold run compiles freenet (20-45 min); keep the cache
+and GitHub access. It builds core with the toolchain core pins, not River's. A
+cold run compiles freenet (20-45 min); keep the cache
 (`CARGO_TARGET_DIR`, default `~/code/scratch/legacy-delegate-gate/target`, swept
 after 7 idle days). Exit 1 means a delegate broke: stop. Exit 2 means the harness
 does not build against that core or a guard tripped: fix
@@ -468,6 +476,9 @@ added to prevent.
 `direct-messages.md`) has no fixed probe and no sweep arm: the website's
 `outbound_dms` normally holds the same texts and more. The crate walk merges one a
 move left in a peer's predecessor, as sent DMs; an unreadable one is skipped.
+
+The `history:` keys (saved messages) are not carried by either importer, which skip
+them: `Archive::carry_from` moves them after the walk (`message-history.md`).
 
 Two keys are deliberate exceptions, with no fixed probe in either importer.
 

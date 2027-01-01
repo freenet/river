@@ -261,6 +261,12 @@ fn main() {
         let discover = river_app::discover::Reader::for_link(link.clone(), move |view| {
             discover_report.update(move |s, _| s.chat.discover.set_index(view))
         });
+        // The messages seen are saved on the node, for the Message history dialog.
+        let history_report = handle.clone();
+        let history = river_app::rooms::history::History::start(move |page| {
+            history_report.update(move |s, tx| s.chat.message_history_page(page, tx))
+        });
+        link.keep_history(history.clone());
         let inbox_dir = host.config_dir();
         let app = RiverApp::attached_at_startup(
             Controller::new(host, handle).with_node(node),
@@ -270,6 +276,7 @@ fn main() {
         .with_notifier(Box::new(notifier))
         .with_inbox_in(inbox_dir)
         .with_background(for_settings)
+        .with_history(Box::new(history))
         .with_window_shown(!windowless_in.load(std::sync::atomic::Ordering::Acquire));
         let app = app.with_log(Arc::new(diagnostics::DesktopLog::new(log_state)));
         let app = match discover {

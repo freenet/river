@@ -261,7 +261,7 @@ jobs:
       # `ecies-randomized` enables `ecies` transitively; `pq-kem-randomized`
       # gates the `pq_kem` and `pq_secrets` tests.
       # RIVER_EXPECT_PQ_TESTS: see pq_wire.rs's sentinel test.
-      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized
+      run: RIVER_EXPECT_PQ_TESTS=1 cargo test -p river-core --lib --features ecies-randomized,migration,mentions,pq-kem-randomized,history
 
     - name: Test river-discover (Atlas index reader shared by the UI and the native app)
       env:

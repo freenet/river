@@ -467,6 +467,8 @@ pub struct Room {
     pub messages: Vec<Message>,
     /// Join lines, shown between the messages at `Join::before`.
     pub joins: Vec<Join>,
+    /// The room holds as many messages as it keeps, so it has dropped older ones.
+    pub full: bool,
     /// Which member this device is in the room.
     pub me: MemberId,
     /// This device's [`Member::full_id`] in the room, known even when `members` has no entry for
@@ -1122,6 +1124,7 @@ mod tests {
             members: vec![],
             messages: vec![msg(7, 2, 900)],
             joins: Vec::new(),
+            full: false,
             me: 1,
             me_full_id: 1,
             unread: 0,

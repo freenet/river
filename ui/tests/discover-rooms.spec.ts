@@ -50,7 +50,7 @@ test("the header button is there with rooms, and the list shows listed rooms but
   await expect(page.getByTestId("room-list-empty")).toHaveCount(0);
   await openFromHeader(page);
 
-  await expect(titles(page)).toHaveText(["Atlas Open Room", "Atlas Quiet Room", "Atlas Faraway Room", "Atlas Team Room"]);
+  await expect(titles(page)).toHaveText(["Atlas Open Room", "Atlas Quiet Room", "Atlas Team Room", "Atlas Faraway Room"]);
   for (const hidden of ["Hidden Unclassified Room", "Hidden Adult Room", "Hidden Malformed Room"]) {
     await expect(page.getByTestId("discover")).not.toContainText(hidden);
   }
@@ -67,11 +67,18 @@ test("the header button is there with rooms, and the list shows listed rooms but
   await expect(cards.nth(0).getByTestId("discover-card-attribution")).toHaveText("Curated by Atlas");
   await expect(cards.nth(1).getByTestId("discover-card-attribution")).toHaveText("Summarised by Atlas (automated)");
   await expect(cards.nth(0).getByTestId("discover-card-snippet")).toContainText("decentralised software");
+  // How active each room is, most active first after featured ones. A room Atlas could not read is last and says nothing.
+  await expect(page.getByTestId("discover-card-activity")).toHaveText([
+    "Active today · 20+ people this week",
+    "Active this week · 5+ people",
+    "No recent messages",
+  ]);
+  await expect(cards.nth(3).getByTestId("discover-card-activity")).toHaveCount(0);
   // The owner's description is not on cards.
   await expect(page.getByTestId("discover")).not.toContainText("Anyone with the link can read this.");
   // A quiet note on the unreachable room only; it is still listed and never called dead.
   await expect(page.getByTestId("discover-card-unavailable")).toHaveCount(1);
-  await expect(cards.nth(2).getByTestId("discover-card-unavailable")).toHaveText("may be unavailable");
+  await expect(cards.nth(3).getByTestId("discover-card-unavailable")).toHaveText("may be unavailable");
   await expect(page.getByTestId("discover")).not.toContainText(/dead/i);
   // Valid markup: nothing but phrasing content inside a card's button.
   await expect(cards.first().locator("div, p")).toHaveCount(0);

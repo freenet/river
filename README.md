@@ -81,6 +81,8 @@ Those systems decentralize to different degrees, but each keeps servers somewher
 - Real-time group chat
 - Public rooms and private rooms (end-to-end encrypted)
 - One-click invite links
+- Message history and search on your own node, for messages the room no longer holds (River saves
+  what it sees while it is open)
 - Invitation-tree moderation (manage or ban anyone you invited, or anyone downstream)
 - Native desktop app (Windows, macOS, and Linux) and browser UI
 - Scriptable from the command line with `riverctl` (useful for bots and AI agents)

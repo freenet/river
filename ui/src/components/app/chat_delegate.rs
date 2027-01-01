@@ -6851,12 +6851,19 @@ mod tests {
     /// Updated for V43 (join events get their own window, river-core 0.7.0 ->
     /// 0.8.0): the delegate links the room-state code that change edits. V43
     /// (`d9f64f34…`) is the outgoing generation.
+    ///
+    /// Updated for V44 (the delegate gives River's next web address the storage
+    /// of its first, freenet/freenet-core#6568). V44 (`c104ed88…`) is the
+    /// outgoing generation.
+    ///
+    /// Updated for V46 (a lost room-secret rotation is sent again). V46
+    /// (`db04db63…`) is the outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3",
+            "3462542cb45c4a51b36d296a6f084118b8ff533a1de1455f1e829052221f3349",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"
@@ -9258,6 +9265,8 @@ async fn fire_load_outbound_dms_request(attempt: u32) {
     crate::avatar_salt::current_delegate_present();
     // And the Mentions & Replies log is read, by its first merge-and-save.
     crate::mentions_log::current_delegate_present();
+    // And the message history may be saved.
+    crate::message_history::current_delegate_present();
 
     let request = ChatDelegateRequestMsg::GetRequest {
         key: ChatDelegateKey::new(OUTBOUND_DMS_STORAGE_KEY.to_vec()),
@@ -10899,7 +10908,23 @@ fn note_delegate_send() {
 #[cfg(not(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync")))]
 fn note_delegate_send() {}
 
+/// Send a request to the current delegate. If it is full, message history gives
+/// way to what the request stores.
 pub async fn send_delegate_request(
+    request: ChatDelegateRequestMsg,
+) -> Result<ChatDelegateResponseMsg, String> {
+    use crate::message_history::{make_room, send_before_history};
+    send_before_history(
+        request,
+        send_to_current_delegate,
+        |answer| answer.as_ref().ok(),
+        make_room,
+    )
+    .await
+}
+
+/// [`send_delegate_request`] for the message history itself.
+pub(crate) async fn send_to_current_delegate(
     request: ChatDelegateRequestMsg,
 ) -> Result<ChatDelegateResponseMsg, String> {
     // Current delegate: bare correlation (unchanged — keeps the proven path,
@@ -12063,6 +12088,13 @@ pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt
 /// (probes fired — a migration might still arrive) or resolve to `Loaded`
 /// (nothing more is coming) — see [`load_state_after_probe_legacy`].
 pub(crate) async fn fire_legacy_migration_request() -> bool {
+    // At River's new address no generation may be able to answer yet: nothing
+    // goes out, and nothing is concluded or recorded about them.
+    if super::app_move::here() == super::app_move::Address::Next
+        && super::freenet_api::archived_recovery::asked_generations().is_empty()
+    {
+        return false;
+    }
     // A previous sweep with this delegate and generation set proved every
     // generation empty (freenet/river#972): nothing to find, so resolve as a
     // sweep that found nothing. The read comes FIRST, before the session guard

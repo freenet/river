@@ -296,6 +296,41 @@ fn the_list_renders_from_a_fixture_index_and_search_and_chips_narrow_it() {
 }
 
 #[test]
+fn cards_say_how_active_rooms_are_and_list_the_most_active_first() {
+    let now = super::node_status::now_secs();
+    let listing = |n: u8, title: &str, reading: Option<(u64, u32)>| {
+        let mut e = room(n, 1, title, owner(10 + n));
+        e.ext = reading.map(|(ago, people)| {
+            let value = format!("{now}.{}.{people}", now - ago);
+            [("ac".to_string(), value)].into()
+        });
+        e
+    };
+    let index = build(vec![
+        listing(1, "Quiet", Some((20 * 86_400, 0))),
+        listing(2, "Unmeasured", None),
+        listing(3, "Lively", Some((600, 20))),
+    ]);
+    let (mut w, views) = worker(
+        Some(river_discover::atlas::fixtures::encode(&index.state)),
+        false,
+    );
+    run(&mut w, 1);
+    let (rt, _) = open(last(&views));
+    let top = |n: u8| {
+        let (_, y) = rt.find(&format!("discover-card-{}", owner(n))).unwrap();
+        y
+    };
+    assert!(top(13) < top(12) && top(12) < top(11));
+    assert!(shows(&rt, "Active today · 20+ people this week"));
+    assert!(shows(&rt, "Quiet this week"));
+    assert!(
+        rt.find(&format!("discover-card-activity-{}", owner(12)))
+            .is_none()
+    );
+}
+
+#[test]
 fn an_empty_or_never_published_index_shows_no_rooms_yet_not_a_failure() {
     // Verified, with nothing listed.
     let (mut w, views) = worker(

@@ -88,6 +88,12 @@ pub static BELL: Icon = Icon {
     body: r#"<path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8L4 11Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.5 14a1.7 1.7 0 0 0 3 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+pub static SEARCH: Icon = Icon {
+    name: "river-search",
+    view: 16.0,
+    body: r#"<circle cx="7" cy="7" r="4.2" stroke="currentColor" stroke-width="1.4"/><path d="m10.2 10.2 3 3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
 pub static COPY: Icon = Icon {
     name: "river-copy",
     view: 16.0,

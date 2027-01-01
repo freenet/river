@@ -107,6 +107,16 @@ fn ext(source: &str) -> Option<std::collections::BTreeMap<String, String>> {
     Some([("ss".to_string(), source.to_string())].into())
 }
 
+/// Atlas's reading of a room a minute ago: its newest message was sent `ago`
+/// seconds before.
+fn activity(ago: u64, people: u32) -> (String, String) {
+    let now = crate::util::get_current_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let read = now - 60;
+    ("ac".to_string(), format!("{read}.{}.{people}", read - ago))
+}
+
 /// Entries: public rooms (one listed though now private, one the reader is
 /// already in), one unreachable, and three that safe search must hide
 /// (unclassified, adult, malformed).
@@ -117,18 +127,31 @@ fn entries() -> Vec<super::atlas::IndexEntry> {
     public.featured = true;
     public.added_at = 30;
     public.ext = ext("c");
+    public
+        .ext
+        .get_or_insert_default()
+        .extend([activity(60, 20)]);
 
     let mut private = room(2, 1, "Atlas Quiet Room", owner_of("private"));
     private.snippet = "Gardening and slow living.".into();
     private.tags = vec!["hobby".into(), "chat".into()];
     private.added_at = 20;
     private.ext = ext("l");
+    private
+        .ext
+        .get_or_insert_default()
+        .extend([activity(3 * 86_400, 5)]);
 
     let mut unreachable = room(3, 1, "Atlas Faraway Room", owner_of("missing"));
     unreachable.snippet = "Local history from long ago.".into();
     unreachable.tags = vec!["history".into()];
     unreachable.added_at = 10;
     unreachable.ext = ext("c");
+    // From before it became unreachable: not shown.
+    unreachable
+        .ext
+        .get_or_insert_default()
+        .extend([activity(60, 50)]);
     unreachable.verified = Some(Verification {
         last_verified_at: 1,
         status: verify_status("unreachable"),
@@ -137,8 +160,13 @@ fn entries() -> Vec<super::atlas::IndexEntry> {
     let mut member = room(7, 1, "Atlas Team Room", owner_of("member"));
     member.snippet = "A room the reader already belongs to.".into();
     member.tags = vec!["team".into()];
-    member.added_at = 5;
+    // Listed later than the quiet room, yet below it: nobody has posted lately.
+    member.added_at = 25;
     member.ext = ext("c");
+    member
+        .ext
+        .get_or_insert_default()
+        .extend([activity(60 * 86_400, 0)]);
 
     let mut unclassified = room(4, 1, "Hidden Unclassified Room", owner_b58(0x61));
     unclassified.class = None;

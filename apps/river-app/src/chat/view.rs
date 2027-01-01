@@ -87,6 +87,7 @@ pub fn view(chat: &Chat, logo: Option<&Pixels>, cx: &mut Cx<RiverApp>) -> El {
     {
         let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);
         super::discover::discover_dialog(chat, win_h, &k, &mut layer);
+        super::message_history::message_history_dialog(chat, win_h, &k, &mut layer);
     }
     if chat.shortcuts_open {
         let win_h = cx.layout_with("chat", |r| r[3]).unwrap_or(800.0);

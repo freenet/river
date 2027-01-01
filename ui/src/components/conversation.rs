@@ -93,7 +93,9 @@ use self::markdown::{
     clean_reply_preview, description_to_html, member_names_fingerprint, prune_message_html_cache,
     render_message_html_and_snippet_cached, running_behind_freenet_gateway,
 };
-pub(crate) use self::markdown::{message_to_html, room_description_to_html};
+pub(crate) use self::markdown::{
+    message_to_html, message_to_html_with_mentions, room_description_to_html,
+};
 use self::mobile_message_actions::{MobileActionsEntry, RowTarget};
 use self::mobile_message_sheet::{MobileAction, MobileMessageSheet};
 use self::mobile_surface::MobileSurfaceGuard;
@@ -3116,6 +3118,15 @@ pub fn Conversation() -> Element {
                                 // Members view on a phone).
                                 div { class: "flex items-center gap-1 flex-shrink-0",
                                         button {
+                                            "data-testid": "message-history-button",
+                                            class: "flex-shrink-0 p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
+                                            title: "Search and older messages",
+                                            "aria-label": "Search and older messages",
+                                            "aria-haspopup": "dialog",
+                                            onclick: move |_| crate::components::message_history_view::open_current(),
+                                            {line_icon(SEARCH_ICON_PATH, 19)}
+                                        }
+                                        button {
                                             "data-testid": "room-info-button",
                                             class: "flex-shrink-0 p-1.5 rounded-lg text-text-muted hover:text-text hover:bg-surface transition-colors",
                                             title: "Room details",
@@ -3355,6 +3366,13 @@ pub fn Conversation() -> Element {
                                         reader_position.capture_before_patch();
                                     }
                                     let withheld_newer = groups.len() - history_window.end;
+                                    let room_is_full = current_room_data.as_ref().is_some_and(|rd| {
+                                        let state = &rd.room_state;
+                                        state.recent_messages.messages.iter()
+                                            .filter(|m| !m.message.content.is_event())
+                                            .count()
+                                            >= state.configuration.configuration.max_recent_messages
+                                    });
                                     let groups =
                                         groups[history_window.start..history_window.end].to_vec();
                                     let self_member_id = *self_member_id;
@@ -3474,6 +3492,20 @@ pub fn Conversation() -> Element {
                                                             }
                                                         }
                                                     },
+                                                }
+                                            }
+                                        }
+                                        // The room drops its oldest messages once it
+                                        // is full: the rest are in the saved history.
+                                        if room_is_full && !history_window.has_older {
+                                            div { class: "flex justify-center pb-3",
+                                                button {
+                                                    r#type: "button",
+                                                    "data-testid": "older-messages-button",
+                                                    class: "px-3 py-1.5 rounded-lg text-[13px] text-link hover:bg-surface transition-colors",
+                                                    "aria-haspopup": "dialog",
+                                                    onclick: move |_| crate::components::message_history_view::open_current(),
+                                                    "Older messages"
                                                 }
                                             }
                                         }
