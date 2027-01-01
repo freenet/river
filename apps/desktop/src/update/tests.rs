@@ -662,6 +662,67 @@ fn two_applies_cannot_run_at_once() {
     assert!(Lock::take(&path).is_ok());
 }
 
+/// Make the lock file look as if it was made two hours ago, longer than any download may take.
+fn backdate(lock: &Path) {
+    // A file time; nothing is signed.
+    #[allow(clippy::disallowed_methods)]
+    let then = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    let file = fs::OpenOptions::new().write(true).open(lock).unwrap();
+    file.set_modified(then).unwrap();
+}
+
+#[test]
+fn a_held_apply_lock_never_goes_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.lock");
+    let held = Lock::take(&path).unwrap();
+    backdate(&path);
+    assert!(Lock::take(&path).unwrap_err().contains("another River"));
+    // The refused attempt took nothing away from the holder.
+    assert!(Lock::take(&path).unwrap_err().contains("another River"));
+    drop(held);
+    assert!(Lock::take(&path).is_ok());
+}
+
+#[test]
+fn a_lock_file_left_by_a_crash_does_not_block_the_next_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apply.lock");
+    // Just made, and held by no process: what a River that was killed leaves.
+    fs::write(&path, b"").unwrap();
+    let held = Lock::take(&path).unwrap();
+    assert!(Lock::take(&path).unwrap_err().contains("another River"));
+    drop(held);
+}
+
+/// A download may take up to an hour. A second River (`river --self-update`, say) that comes
+/// along late in it must not clear the folder the first is downloading into.
+#[test]
+fn a_second_river_cannot_wipe_a_slow_download() {
+    let ports = Ports::lock();
+    let server = ports.serve(vec![]);
+    Release::new("0.2.0", 10, healthy("0.2.0")).publish(&server);
+    let rig = Rig::new();
+    let slow = rig.updater("0.1.0", &server.url("/manifest.json"), 1);
+    let second = rig.updater("0.1.0", &server.url("/manifest.json"), 1);
+    offer(slow.check(&KeyRecord::Unavailable).unwrap());
+    offer(second.check(&KeyRecord::Unavailable).unwrap());
+    let part = rig.data.path().join("update/staged/download.part");
+    let mut refused = None;
+    let downloaded = slow.download(&mut |_, _| {
+        if refused.is_none() {
+            backdate(&rig.data.path().join("update/apply.lock"));
+            refused = Some((second.download(&mut |_, _| {}), part.exists()));
+        }
+    });
+    let (second_download, part_kept) = refused.expect("the download reported progress");
+    assert!(second_download.unwrap_err().contains("another River"));
+    assert!(part_kept, "the partial download is still there");
+    downloaded.unwrap();
+    slow.apply().unwrap();
+    assert_eq!(rig.installed(), healthy("0.2.0"));
+}
+
 #[test]
 fn a_build_with_no_keys_trusts_nothing() {
     // Built without the key sets in the environment, this binary has none.
