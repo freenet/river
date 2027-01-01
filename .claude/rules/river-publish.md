@@ -164,7 +164,8 @@ cargo make publish-river  # bumps published-contract/contract-version.txt
 `cargo make legacy-delegate-gate` (river#630): every old chat-delegate WASM still
 in git history must run on the freenet-core runtime of the locally installed
 `freenet` (or `LEGACY_GATE_CORE_REV=<tag|sha>`). It needs `b3sum`, full git history
-and GitHub access. A cold run compiles freenet (20-45 min); keep the cache
+and GitHub access. It builds core with the toolchain core pins, not River's. A
+cold run compiles freenet (20-45 min); keep the cache
 (`CARGO_TARGET_DIR`, default `~/code/scratch/legacy-delegate-gate/target`, swept
 after 7 idle days). Exit 1 means a delegate broke: stop. Exit 2 means the harness
 does not build against that core or a guard tripped: fix
