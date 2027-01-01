@@ -38,6 +38,14 @@ pub enum SendMessageError {
     IdentityUnavailable,
 }
 
+/// Whether `state` holds `vk` as a member, or as an open (proof-of-work) one.
+fn in_room(state: &ChatRoomStateV1, vk: &VerifyingKey) -> bool {
+    let members = &state.members.members;
+    let open = &state.provisional.entries;
+    members.iter().any(|m| m.member.member_vk == *vk)
+        || open.iter().any(|e| e.provisional.member_vk == *vk)
+}
+
 /// Rank of an identity the user chose DELIBERATELY (identity import,
 /// invitation-accept) rather than one loaded from a delegate. Outranks every
 /// delegate generation, so no load can overwrite an explicit choice
@@ -1550,6 +1558,61 @@ impl RoomData {
         self.self_nickname = Some(nickname);
     }
 
+    /// Publish `record`, a new record of our own, in the room, re-adding us
+    /// when we were pruned for inactivity. The caller then marks the room for
+    /// sync. An error leaves the room as it was: the room would refuse the
+    /// record, or would not keep it and us (someone banned, or a newcomer the
+    /// room no longer holds).
+    ///
+    /// The room prunes a member nothing anchors on every update, this one
+    /// included, which would hide the change and remove us again. When it
+    /// would, the update carries a join event too, as accepting an invitation
+    /// does. Twin of riverctl's `own_record_update`.
+    pub fn publish_own_record(&mut self, record: AuthorizedMemberInfo) -> Result<(), String> {
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        use river_core::room_state::ChatRoomStateV1Delta;
+
+        let self_sk = self
+            .signing_key()
+            .ok_or("no local signing key for this room")?;
+        let self_vk = self_sk.verifying_key();
+        let self_id = MemberId::from(&self_vk);
+        if record.member_info.member_id != self_id {
+            return Err("the record is not the local user's".to_string());
+        }
+        let params = self.parameters();
+        let applied = |delta: &ChatRoomStateV1Delta| -> Result<Option<ChatRoomStateV1>, String> {
+            let mut after = self.room_state.clone();
+            after.apply_delta(&self.room_state, &params, &Some(delta.clone()))?;
+            let shown = (self_vk == self.owner_vk || in_room(&after, &self_vk))
+                && after.member_info.canonical(self_id) == Some(&record);
+            Ok(shown.then_some(after))
+        };
+
+        let mut delta = ChatRoomStateV1Delta {
+            member_info: Some(vec![record.clone()]),
+            members: self.build_rejoin_delta().0,
+            ..Default::default()
+        };
+        let after = match applied(&delta)? {
+            Some(after) => after,
+            None => {
+                let now = get_current_system_time().into();
+                let newest = crate::util::send_time::newest_message_time(&self.room_state, now);
+                let join_event = MessageV1 {
+                    room_owner: self.owner_id(),
+                    author: self_id,
+                    content: RoomMessageBody::join_event(),
+                    time: crate::util::send_time::send_time(now, newest),
+                };
+                delta.recent_messages = Some(vec![AuthorizedMessageV1::new(join_event, self_sk)]);
+                applied(&delta)?.ok_or("the room would not keep this change")?
+            }
+        };
+        self.room_state = after;
+        Ok(())
+    }
+
     /// Add or remove `target` from the local user's own `deputies` grant list,
     /// republishing our signed `member_info` at `version + 1` and applying the
     /// resulting delta to `room_state` (re-adding ourselves if we were pruned
@@ -1797,9 +1860,18 @@ impl RoomData {
     /// but with no matching `member_info` entry, they render as
     /// "Unknown" to every other peer. Returns a self-signed
     /// `AuthorizedMemberInfo` to re-publish so the entry is restored;
-    /// returns `None` when there is nothing to heal — the user is the
-    /// owner, is not a member of `state`, or already has a `member_info`
-    /// entry.
+    /// returns `None` when there is nothing to heal — the user is not in
+    /// the room in `state`, or has a `member_info` entry that needs no
+    /// repair.
+    ///
+    /// Two more repairs go the same way: a record without our post-quantum
+    /// key is re-signed with it, and a placeholder nickname sealed at join
+    /// becomes the chosen one. An owner gets the key, or a first record.
+    ///
+    /// A non-owner who would not survive `post_apply_cleanup` gets none of
+    /// them: the contract runs it on every update, so publishing the repair
+    /// would remove the member instead. They are repaired once a message of
+    /// theirs anchors them.
     ///
     /// The room contract only accepts a non-owner's `member_info` when
     /// it is self-signed by that member's own key, so a stranded member
@@ -1833,19 +1905,47 @@ impl RoomData {
         // for a private room whose secret has not arrived.
         let self_sk = self.signing_key()?;
         let self_vk = self_sk.verifying_key();
-        // A record without our post-quantum key (one signed before
-        // freenet/river#43) is re-published with it, the owner's included:
-        // without it nobody can send us DMs, nor (a member) new room secrets.
-        if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
-            return Some(upgraded);
-        }
         if self_vk == self.owner_vk {
+            if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+                return Some(upgraded);
+            }
             // The owner's record is otherwise managed by the owner's own
             // edits. One with no record at all gets one here: until its
             // record carries its key the owner seals no secret version
             // (`pq_secrets::owner_holds_key`), and nobody else may sign it.
             return self.owner_record_if_missing(state, self_sk);
         }
+        // The room can keep a pruned member's record as ban evidence:
+        // repairing that one is an update that helps nobody, and a rejoin
+        // repairs it anyway.
+        if !in_room(state, &self_vk) {
+            return None;
+        }
+        let repaired = self.repaired_member_info(state, self_sk)?;
+        // The contract's own cleanup, run on a copy, says whether we survive
+        // the update. Checked last, so the copy is made only when there is
+        // something to publish.
+        let mut after = state.clone();
+        after.post_apply_cleanup(&self.parameters()).ok()?;
+        in_room(&after, &self_vk).then_some(repaired)
+    }
+
+    /// The record [`Self::build_member_info_heal`] would publish for a
+    /// non-owner who is in the room: the key upgrade, the placeholder reseal,
+    /// or a first record. `None` when the held record needs no repair or the
+    /// nickname cannot be sealed yet.
+    fn repaired_member_info(
+        &self,
+        state: &ChatRoomStateV1,
+        self_sk: &SigningKey,
+    ) -> Option<AuthorizedMemberInfo> {
+        // A record without our post-quantum key (one signed before
+        // freenet/river#43) is re-published with it: without it nobody can
+        // send us DMs or new room secrets.
+        if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+            return Some(upgraded);
+        }
+        let self_vk = self_sk.verifying_key();
         let member_id = MemberId::from(&self_vk);
 
         let in_members = state
@@ -1854,7 +1954,7 @@ impl RoomData {
             .iter()
             .any(|m| m.member.member_vk == self_vk);
         if !in_members {
-            return None; // not a member on the network — nothing to heal
+            return None; // an open member's join publishes its first record
         }
         // A placeholder sealed under an older secret at join (see
         // `seal_invitee_nickname`) becomes the chosen name once the current
@@ -4232,6 +4332,26 @@ mod tests {
         assert!(!synced_room.is_awaiting_initial_sync());
     }
 
+    /// `member_sk`'s join event, which anchors them against the cleanup that
+    /// follows every update.
+    fn push_join_event(
+        state: &mut ChatRoomStateV1,
+        owner_vk: &VerifyingKey,
+        member_sk: &SigningKey,
+    ) {
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        let join = MessageV1 {
+            room_owner: owner_vk.into(),
+            author: MemberId::from(&member_sk.verifying_key()),
+            content: RoomMessageBody::join_event(),
+            time: get_current_system_time().into(),
+        };
+        state
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(join, member_sk));
+    }
+
     /// Helper to build a RoomData for rejoin tests.
     fn make_rejoin_test_room(
         owner_sk: &SigningKey,
@@ -4256,6 +4376,8 @@ mod tests {
 
         if include_member {
             room_state.members.members.push(authorized_member.clone());
+            // As every join publishes: it keeps the member through cleanup.
+            push_join_event(&mut room_state, &owner_vk, invitee_sk);
         }
 
         let params = ChatRoomParametersV1 { owner: owner_vk };
@@ -5591,12 +5713,11 @@ mod tests {
             },
             &old_identity,
         );
-        old_room.room_state.recent_messages.messages.push(msg);
-        let expected_messages = old_room.room_state.recent_messages.messages.len();
-        assert_eq!(
-            expected_messages, 1,
-            "precondition: old copy has the message"
-        );
+        old_room
+            .room_state
+            .recent_messages
+            .messages
+            .push(msg.clone());
 
         let mut local = empty_rooms_for_merge();
         let mut ranks = MergeRanks::default();
@@ -5623,9 +5744,8 @@ mod tests {
             Some(current_identity.to_bytes()),
             "identity comes from the newer generation"
         );
-        assert_eq!(
-            merged.room_state.recent_messages.messages.len(),
-            expected_messages,
+        assert!(
+            merged.room_state.recent_messages.messages.contains(&msg),
             "…but the older copy's messages are folded in, not discarded"
         );
     }
@@ -6658,6 +6778,225 @@ mod tests {
             .push(keyed_owner_record(&owner_sk));
         let network_state = room.room_state.clone();
         assert!(room.build_member_info_heal(&network_state).is_none());
+    }
+
+    /// A record of `sk`'s, public, with or without its post-quantum key.
+    fn own_record(sk: &SigningKey, version: u32, name: &str, keyed: bool) -> AuthorizedMemberInfo {
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: MemberId::from(&sk.verifying_key()),
+                version,
+                preferred_nickname: SealedBytes::public(name.as_bytes().to_vec()),
+                deputies: Vec::new(),
+                kem_public_key: keyed
+                    .then(|| river_core::pq_kem::published_kem_public_key(sk))
+                    .flatten(),
+            },
+            sk,
+        )
+    }
+
+    /// The room can keep a pruned member's record as ban evidence. Upgrading
+    /// it is a room update that helps nobody: the member is not there. Twin of
+    /// riverctl's `heal_does_not_upgrade_the_kept_record_of_a_pruned_member`.
+    #[test]
+    fn build_member_info_heal_does_not_upgrade_the_kept_record_of_a_pruned_member() {
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let member_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let record = own_record(&member_sk, 3, "Alice", false);
+        let heal = |include_member| {
+            let mut room = make_rejoin_test_room(&owner_sk, &member_sk, include_member);
+            room.room_state.member_info.member_info.push(record.clone());
+            room.build_member_info_heal(&room.room_state)
+        };
+        assert!(heal(true).is_some(), "control: a member's is upgraded");
+        assert!(heal(false).is_none(), "upgraded a non-member's record");
+    }
+
+    /// An open (proof-of-work) member is in the room too, so their record gets
+    /// the key; once the room no longer holds them it does not.
+    #[test]
+    fn build_member_info_heal_upgrades_an_open_members_record() {
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, PowPolicy, ProvisionalMember,
+            PublicRoomPolicy,
+        };
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let member_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let mut room = make_rejoin_test_room(&owner_sk, &member_sk, true);
+        room.self_authorized_member = None;
+        let owner_vk = room.owner_vk;
+        let state = &mut room.room_state;
+        state.members.members.clear();
+        state.configuration = AuthorizedConfigurationV1::new(
+            Configuration {
+                owner_member_id: owner_vk.into(),
+                public_admission: Some(PublicRoomPolicy {
+                    listed: false,
+                    max_provisional: 4,
+                    max_provisional_messages: 8,
+                    max_provisional_bans: 0,
+                    pow: Some(PowPolicy {
+                        difficulty_bits: 0,
+                        epoch: 1,
+                    }),
+                }),
+                ..Configuration::default()
+            },
+            &owner_sk,
+        );
+        let keyless = own_record(&member_sk, 3, "Alice", false);
+        state.member_info.member_info.push(keyless);
+        // The room keeps an open member for a message, not for a join event.
+        let mut said = state.recent_messages.messages.remove(0).message;
+        said.content =
+            river_core::room_state::message::RoomMessageBody::public("hello".to_string());
+        state.recent_messages.messages.push(
+            river_core::room_state::message::AuthorizedMessageV1::new(said, &member_sk),
+        );
+        state
+            .provisional
+            .entries
+            .push(AuthorizedProvisionalMember::new(
+                &owner_vk,
+                ProvisionalMember {
+                    member_vk: member_sk.verifying_key(),
+                    evidence: AdmissionEvidence::Pow { nonce: 0 },
+                },
+                &member_sk,
+            ));
+        let mut state = room.room_state.clone();
+        assert!(room.build_member_info_heal(&state).is_some());
+        // Their nickname edit needs no join event.
+        let record = own_record(&member_sk, 4, "New name", true);
+        room.publish_own_record(record).expect("kept");
+        assert_eq!(room.room_state.recent_messages.messages.len(), 1);
+
+        state.provisional.entries.clear();
+        assert!(room.build_member_info_heal(&state).is_none());
+    }
+
+    /// Every update prunes a member nothing anchors, a repair included: it
+    /// would remove the member it was meant to repair. So none of the three
+    /// repairs (first record, key upgrade, placeholder reseal) is published
+    /// for one.
+    #[test]
+    fn build_member_info_heal_repairs_nothing_for_an_unanchored_member() {
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let member_sk = SigningKey::from_bytes(&[52u8; 32]);
+
+        let stranded = make_rejoin_test_room(&owner_sk, &member_sk, true);
+        let mut keyless = make_rejoin_test_room(&owner_sk, &member_sk, true);
+        keyless
+            .room_state
+            .member_info
+            .member_info
+            .push(own_record(&member_sk, 3, "Alice", false));
+        let (v0_secret, mut placeholder) = make_private_invitee_room(&owner_sk, &member_sk);
+        placeholder.room_state.secrets.current_version = 1;
+        placeholder.invitation_secrets.insert(0, v0_secret);
+        placeholder.invitation_secrets.insert(1, [0x77u8; 32]);
+        placeholder.self_nickname = Some("Alice".to_string());
+        let sealed = seal_invitee_nickname(
+            &placeholder.room_state,
+            &member_sk,
+            &placeholder.owner_vk,
+            &HashMap::from([(0, v0_secret)]),
+            "Alice",
+        )
+        .expect("the placeholder is sealed under v0");
+        let mut record = own_record(&member_sk, 0, "", true).member_info;
+        record.preferred_nickname = sealed;
+        placeholder.room_state.member_info.member_info.push(
+            AuthorizedMemberInfo::new_with_member_key(record, &member_sk),
+        );
+
+        for (repair, room) in [
+            ("first record", stranded),
+            ("key upgrade", keyless),
+            ("reseal", placeholder),
+        ] {
+            let mut state = room.room_state.clone();
+            assert!(
+                room.build_member_info_heal(&state).is_some(),
+                "control: {repair} for an anchored member"
+            );
+            state.recent_messages.messages.clear();
+            assert!(
+                room.build_member_info_heal(&state).is_none(),
+                "{repair} would remove the member"
+            );
+        }
+    }
+
+    /// A nickname edit shows at once, whoever makes it: the update carries a
+    /// join event exactly when the room would otherwise prune the member in
+    /// the same apply and drop the name.
+    #[test]
+    fn publish_own_record_keeps_the_member_and_the_new_name() {
+        use river_core::room_state::message::RoomMessageBody;
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let member_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let me = MemberId::from(&member_sk.verifying_key());
+        let record = own_record(&member_sk, 4, "New name", true);
+
+        let public = |member| make_rejoin_test_room(&owner_sk, &member_sk, member);
+        let private = |member: bool| {
+            let (_, mut room) = make_private_invitee_room(&owner_sk, &member_sk);
+            room.self_authorized_member = room.room_state.members.members.first().cloned();
+            if !member {
+                room.room_state.members.members.clear();
+                room.room_state.recent_messages.messages.clear();
+            }
+            room
+        };
+        let mut unanchored = public(true);
+        unanchored.room_state.recent_messages.messages.clear();
+
+        for (who, mut room, joins) in [
+            ("pruned, public room", public(false), true),
+            ("pruned, private room", private(false), true),
+            ("about to be pruned", unanchored, true),
+            ("active, public room", public(true), false),
+            ("active, private room", private(true), false),
+        ] {
+            let before = room.room_state.recent_messages.messages.len();
+            room.publish_own_record(record.clone())
+                .unwrap_or_else(|e| panic!("{who}: {e}"));
+            let state = &room.room_state;
+            assert!(
+                state.members.members.iter().any(|m| m.member.id() == me),
+                "{who}: still a member"
+            );
+            assert_eq!(state.member_info.canonical(me), Some(&record), "{who}");
+            let messages = &state.recent_messages.messages;
+            assert_eq!(messages.len(), before + usize::from(joins), "{who}");
+            assert!(messages
+                .iter()
+                .all(|m| m.message.content == RoomMessageBody::join_event()));
+            // What is sent is the state's difference from the synced one, so
+            // the contract must leave the result as it is.
+            assert_eq!(&state.normalized(&room.parameters()).unwrap(), state);
+            state.verify(state, &room.parameters()).expect("verifies");
+        }
+    }
+
+    /// Someone the room would not take back is told so, and nothing changes.
+    #[test]
+    fn publish_own_record_refuses_what_the_room_would_not_keep() {
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let member_sk = SigningKey::from_bytes(&[52u8; 32]);
+        let mut room = make_rejoin_test_room(&owner_sk, &member_sk, false);
+        room.self_authorized_member = None;
+        let before = room.room_state.clone();
+        let record = own_record(&member_sk, 4, "New name", true);
+        assert!(room.publish_own_record(record).is_err());
+        assert_eq!(room.room_state, before);
+
+        // Nor is another member's record published as ours.
+        let mut room = make_rejoin_test_room(&owner_sk, &member_sk, true);
+        let other = own_record(&owner_sk, 4, "Not me", true);
+        assert!(room.publish_own_record(other).is_err());
     }
 
     /// An owner the room holds NO record for gets a first one carrying its
@@ -8615,6 +8954,7 @@ mod tests {
             .members
             .members
             .push(AuthorizedMember::new(member, owner_sk));
+        push_join_event(&mut room_state, &owner_vk, invitee_sk);
 
         let v0_secret =
             river_core::key_derivation::derive_room_secret(&owner_sk.to_bytes(), &owner_vk, 0);

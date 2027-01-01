@@ -5,10 +5,8 @@ use dioxus::logger::tracing::*;
 use dioxus::prelude::*;
 use dioxus_free_icons::icons::fa_solid_icons::FaPencil;
 use dioxus_free_icons::Icon;
-use freenet_scaffold::ComposableState;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
-use river_core::room_state::{ChatRoomParametersV1, ChatRoomStateV1Delta};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -156,6 +154,8 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     /// Another current member uses the name: nothing is
                     /// signed, and the field goes back to the saved name.
                     NameTaken,
+                    /// The room would not take or keep the change: nothing is
+                    /// published, and the field goes back to the saved name.
                     NotApplied,
                 }
 
@@ -188,11 +188,6 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     // before we take `&mut` below.
                     let is_private = room_data.is_private();
                     let current_secret_opt = room_data.get_secret().map(|(s, v)| (*s, v));
-                    // Re-add ourselves if pruned for inactivity. Only the
-                    // members element (`.0`) is used — the nickname change
-                    // itself is the member_info delta. `.0` carries no
-                    // plaintext nickname, so it is privacy-independent.
-                    let members_delta = room_data.build_rejoin_delta().0;
 
                     // Privacy guard (freenet/river#299): a private room with
                     // no locally-available secret MUST NOT publish a
@@ -261,29 +256,13 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                     };
                     let new_authorized_member_info =
                         AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
-                    let delta = ChatRoomStateV1Delta {
-                        member_info: Some(vec![new_authorized_member_info.clone()]),
-                        members: members_delta,
-                        ..Default::default()
-                    };
-
-                    info!("Saving changes to nickname with delta: {:?}", delta);
-                    info!(
-                        "State before applying nickname delta: {:?}",
-                        room_data.room_state
-                    );
-                    if let Err(e) = room_data.room_state.apply_delta(
-                        &room_data.room_state.clone(),
-                        &ChatRoomParametersV1 { owner: owner_key },
-                        &Some(delta),
-                    ) {
-                        error!("Failed to apply delta: {:?}", e);
+                    // Re-adds us when we were pruned for inactivity, so that
+                    // the new name holds.
+                    if let Err(e) = room_data.publish_own_record(new_authorized_member_info.clone())
+                    {
+                        error!("Nickname change not applied: {e}");
                         return SaveOutcome::NotApplied;
                     }
-                    info!(
-                        "State after applying nickname delta: {:?}",
-                        room_data.room_state
-                    );
                     // Keep the cached self_* fields in step with the edit so
                     // a self-heal or an inactivity-rejoin before the next
                     // sync republishes the edited nickname, not the pre-edit
@@ -305,12 +284,13 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
 
                 match outcome {
                     SaveOutcome::Applied => crate::components::app::mark_needs_sync(owner_key),
-                    SaveOutcome::DeferredNoSecret => temp_nickname.set(initial_nickname_for_revert),
+                    SaveOutcome::DeferredNoSecret | SaveOutcome::NotApplied => {
+                        temp_nickname.set(initial_nickname_for_revert)
+                    }
                     SaveOutcome::NameTaken => {
                         temp_nickname.set(initial_nickname_for_revert);
                         refused_name.set(Some(new_value));
                     }
-                    SaveOutcome::NotApplied => {}
                 }
             });
         }
@@ -481,6 +461,17 @@ fn length_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edit goes through `RoomData::publish_own_record`, which keeps a
+    /// member the room pruned. Applying a delta here instead would drop the
+    /// new name with the member.
+    #[test]
+    fn the_edit_is_published_through_publish_own_record() {
+        let src = crate::util::strip_comments(include_str!("nickname_field.rs"));
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(prod.matches(".publish_own_record(").count(), 1);
+        assert!(!prod.contains("apply_delta("));
+    }
 
     /// A nickname over the room's `max_nickname_size` is refused before
     /// signing, one at it is not, and with the room's configuration unknown
