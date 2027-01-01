@@ -185,6 +185,69 @@ pub fn mark_needs_sync(room_key: ed25519_dalek::VerifyingKey) {
     });
 }
 
+/// Watch `NEEDS_SYNC` and start a sync for user-initiated changes only, which
+/// prevents infinite loops from network response updates to `ROOMS`.
+#[cfg(not(feature = "no-sync"))]
+fn use_sync_on_user_changes() {
+    use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
+
+    use_effect(move || {
+        // freenet/river#559: anchor before the fallible ROOMS read below, so
+        // the nudge on its failure branch re-runs this effect.
+        crate::util::signal_guard::anchor();
+        let rooms_needing_sync = NEEDS_SYNC.read().clone();
+
+        if !rooms_needing_sync.is_empty() {
+            info!(
+                "User changes detected for {} rooms, triggering synchronization",
+                rooms_needing_sync.len()
+            );
+
+            // Get all the data we need upfront to avoid nested borrows
+            let message_sender = SYNCHRONIZER.read().get_message_sender();
+            let has_rooms = match ROOMS.try_read() {
+                Ok(r) => !r.map.is_empty(),
+                Err(_) => {
+                    // Leave NEEDS_SYNC as it is: the nudged re-run syncs it.
+                    crate::util::signal_guard::schedule_nudge();
+                    return;
+                }
+            };
+            let has_invitations = !PENDING_INVITES.read().map.is_empty();
+
+            // Save and clear NEEDS_SYNC synchronously to prevent infinite re-runs
+            // of this effect (the effect subscribes to NEEDS_SYNC, so deferring
+            // the clear would cause a tight loop before setTimeout fires).
+            let pending_rooms: Vec<_> = NEEDS_SYNC.read().iter().cloned().collect();
+            NEEDS_SYNC.write().clear();
+
+            if has_rooms || has_invitations {
+                info!("Sending ProcessRooms message to synchronizer, has_rooms={}, has_invitations={}", has_rooms, has_invitations);
+
+                if let Err(e) = message_sender.unbounded_send(SynchronizerMessage::ProcessRooms) {
+                    error!("Failed to send ProcessRooms message: {}", e);
+                    // Re-insert rooms so they'll be retried on next trigger
+                    for key in pending_rooms {
+                        mark_needs_sync(key);
+                    }
+                } else {
+                    info!("ProcessRooms message sent successfully");
+                }
+
+                // Use safe_spawn_local to avoid re-entrant borrow of
+                // wasm-bindgen-futures' task scheduler on Firefox mobile.
+                crate::util::safe_spawn_local(async {
+                    if let Err(e) = chat_delegate::save_rooms_to_delegate().await {
+                        error!("Failed to save rooms to delegate: {}", e);
+                    }
+                });
+            } else {
+                debug!("No rooms to synchronize");
+            }
+        }
+    });
+}
+
 /// Which panel is active on mobile. Defaults to Chat (conversation view).
 pub static MOBILE_VIEW: GlobalSignal<MobileView> = Global::new(|| MobileView::Chat);
 
@@ -668,70 +731,9 @@ pub fn App() -> Element {
 
     #[cfg(not(feature = "no-sync"))]
     {
-        use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
         // The synchronizer is now started in the auth token effect
 
-        // Watch NEEDS_SYNC signal for USER-initiated changes only
-        // This prevents infinite loops from network response updates to ROOMS
-        use_effect(move || {
-            // freenet/river#559: anchor before the fallible ROOMS read below.
-            // This effect also unconditionally reads NEEDS_SYNC above, so a
-            // contended ROOMS pass degrades (it stays subscribed to
-            // NEEDS_SYNC) rather than latching — but nudge anyway so a
-            // dropped `has_rooms` doesn't wait on the next unrelated
-            // NEEDS_SYNC write to retry.
-            crate::util::signal_guard::anchor();
-            let rooms_needing_sync = NEEDS_SYNC.read().clone();
-
-            if !rooms_needing_sync.is_empty() {
-                info!(
-                    "User changes detected for {} rooms, triggering synchronization",
-                    rooms_needing_sync.len()
-                );
-
-                // Get all the data we need upfront to avoid nested borrows
-                let message_sender = SYNCHRONIZER.read().get_message_sender();
-                let has_rooms = match ROOMS.try_read() {
-                    Ok(r) => !r.map.is_empty(),
-                    Err(_) => {
-                        crate::util::signal_guard::schedule_nudge();
-                        false
-                    }
-                };
-                let has_invitations = !PENDING_INVITES.read().map.is_empty();
-
-                // Save and clear NEEDS_SYNC synchronously to prevent infinite re-runs
-                // of this effect (the effect subscribes to NEEDS_SYNC, so deferring
-                // the clear would cause a tight loop before setTimeout fires).
-                let pending_rooms: Vec<_> = NEEDS_SYNC.read().iter().cloned().collect();
-                NEEDS_SYNC.write().clear();
-
-                if has_rooms || has_invitations {
-                    info!("Sending ProcessRooms message to synchronizer, has_rooms={}, has_invitations={}", has_rooms, has_invitations);
-
-                    if let Err(e) = message_sender.unbounded_send(SynchronizerMessage::ProcessRooms)
-                    {
-                        error!("Failed to send ProcessRooms message: {}", e);
-                        // Re-insert rooms so they'll be retried on next trigger
-                        for key in pending_rooms {
-                            mark_needs_sync(key);
-                        }
-                    } else {
-                        info!("ProcessRooms message sent successfully");
-                    }
-
-                    // Use safe_spawn_local to avoid re-entrant borrow of
-                    // wasm-bindgen-futures' task scheduler on Firefox mobile.
-                    crate::util::safe_spawn_local(async {
-                        if let Err(e) = chat_delegate::save_rooms_to_delegate().await {
-                            error!("Failed to save rooms to delegate: {}", e);
-                        }
-                    });
-                } else {
-                    debug!("No rooms to synchronize");
-                }
-            }
-        });
+        use_sync_on_user_changes();
 
         info!("FreenetSynchronizer setup complete");
     }
@@ -1044,6 +1046,66 @@ mod tests {
             h.label(),
             Some(SynchronizerStatus::Error(r)) if r.summary == "Connection closed"
         ));
+    }
+
+    /// A sync pass that finds `ROOMS` borrowed keeps the change queued, and the
+    /// retry sends it. It used to clear `NEEDS_SYNC` first, so the retry found
+    /// nothing and the change waited for the next one. Runs the real effect.
+    #[cfg(not(feature = "no-sync"))]
+    #[test]
+    fn a_change_made_while_rooms_is_borrowed_is_still_synced() {
+        use crate::components::app::freenet_api::freenet_synchronizer::SynchronizerMessage;
+        use crate::components::app::{NEEDS_SYNC, ROOMS, SYNCHRONIZER};
+        use dioxus::prelude::*;
+        use futures::FutureExt;
+
+        thread_local! {
+            static HELD: RefCell<Option<Box<dyn std::any::Any>>> = const { RefCell::new(None) };
+            static KEPT: RefCell<Option<bool>> = const { RefCell::new(None) };
+        }
+
+        // Effects run in order: the sync effect meets the borrow, then this one
+        // notes what is still queued and ends the borrow.
+        fn harness() -> Element {
+            super::use_sync_on_user_changes();
+            use_effect(|| {
+                if let Some(guard) = HELD.take() {
+                    KEPT.set(Some(!NEEDS_SYNC.peek().is_empty()));
+                    drop(guard);
+                }
+            });
+            rsx! {}
+        }
+
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]).verifying_key();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut dom = VirtualDom::new(harness);
+        dom.in_scope(ScopeId::ROOT, || {
+            SYNCHRONIZER.with_mut(|s| s.message_tx = tx);
+            let room = crate::room_data::test_minimal_room_data(owner);
+            ROOMS.with_mut(|rooms| rooms.map.insert(owner, room));
+            NEEDS_SYNC.write().insert(owner);
+            HELD.set(Some(Box::new(ROOMS.write_unchecked())));
+            assert!(ROOMS.try_read().is_err(), "the borrow is live");
+        });
+
+        dom.rebuild_in_place();
+        for _ in 0..5 {
+            let _ = dom.wait_for_work().now_or_never();
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        }
+
+        assert_eq!(
+            KEPT.take(),
+            Some(true),
+            "the contended pass keeps the change"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(SynchronizerMessage::ProcessRooms)),
+            "the retry syncs it"
+        );
+        assert!(rx.try_recv().is_err(), "once");
+        dom.in_scope(ScopeId::ROOT, || assert!(NEEDS_SYNC.peek().is_empty()));
     }
 
     /// Every display write goes through `set_sync_status`: one written
