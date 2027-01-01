@@ -37,8 +37,9 @@ use river_core::room_state::admission::{
     provisional_signing_bytes, AdmissionRequirements, AdmissionStatus, NeedsAdmissionReason,
     PowRequirement, PowSolver, PowStep,
 };
+use river_core::room_state::configuration::Configuration;
 use river_core::room_state::member::MemberId;
-use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::member_info::{nickname_refusal, AuthorizedMemberInfo, MemberInfo};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::PrivacyMode;
 use river_core::room_state::provisional::{
@@ -94,6 +95,8 @@ pub enum JoinFailure {
     RoomsNotLoaded,
     /// Another member uses the name chosen.
     NameTaken,
+    /// The name chosen is longer than the room allows.
+    NameTooLong,
     /// The browser could not hash.
     Internal(String),
 }
@@ -126,10 +129,19 @@ impl JoinFailure {
             Self::NameTaken => "Someone in this room already uses that name, or one that looks \
                 the same. Send your message again to choose a different name."
                 .to_string(),
+            Self::NameTooLong => "That name is longer than this room allows. \
+                Send your message again to choose a shorter one."
+                .to_string(),
             // The detail is logged where the failure is made; it is a Debug
             // string, not something to show a visitor.
             Self::Internal(_) => "Something went wrong while joining. Try again.".to_string(),
         }
+    }
+
+    /// Whether the name is what stopped the join, so the next Send asks for
+    /// another.
+    pub fn asks_for_name(&self) -> bool {
+        matches!(self, Self::NameTaken | Self::NameTooLong)
     }
 
     /// Whether pressing Join again can succeed without anything else changing.
@@ -1321,10 +1333,31 @@ fn idle_for(owner_vk: &VerifyingKey) -> bool {
 /// The display name this join would publish if the visitor chooses none, once
 /// a key exists (it is derived from the key).
 pub fn default_nickname() -> Option<String> {
-    machine()
-        .signing_key
-        .as_ref()
-        .map(|k| crate::nickname::generate_default_nickname(&k.verifying_key()))
+    let member_vk = machine().signing_key.as_ref()?.verifying_key();
+    Some(match viewed_state() {
+        Some((_, state)) => {
+            fitting_default_nickname(&member_vk, &state.configuration.configuration)
+        }
+        None => crate::nickname::generate_default_nickname(&member_vk),
+    })
+}
+
+/// The generated name for `member_vk`, cut to the room's nickname limit so a
+/// visitor who chooses no name is not refused for the length of one they did
+/// not type. It is worked out again when the entry is posted, so a limit
+/// changed since the prompt can change the cut. Under a very short limit a cut
+/// name may be one already in use, which is refused as any other is. A limit
+/// with no room for any name leaves it whole, to be refused.
+fn fitting_default_nickname(member_vk: &VerifyingKey, config: &Configuration) -> String {
+    let full = crate::nickname::generate_default_nickname(member_vk);
+    if nickname_refusal(full.len(), config).is_none() {
+        return full;
+    }
+    // Generated names are ASCII, so every byte is a character boundary.
+    match full.get(..config.max_nickname_size).map(str::trim_end) {
+        Some(cut) if !cut.is_empty() => cut.to_string(),
+        _ => full,
+    }
 }
 
 /// Record the display name the visitor chose. Read when the entry is posted.
@@ -1669,7 +1702,12 @@ async fn run(generation: u64, owner_vk: VerifyingKey) {
 
 /// The nickname a join or re-admission publishes: a re-admitted member keeps
 /// the one they have.
-fn nickname_for(owner_vk: &VerifyingKey, signing_key: &SigningKey, readmit: bool) -> String {
+fn nickname_for(
+    owner_vk: &VerifyingKey,
+    signing_key: &SigningKey,
+    config: &Configuration,
+    readmit: bool,
+) -> String {
     if readmit {
         let kept = crate::util::in_runtime(|| {
             crate::components::app::ROOMS
@@ -1684,29 +1722,36 @@ fn nickname_for(owner_vk: &VerifyingKey, signing_key: &SigningKey, readmit: bool
     if let Some(chosen) = machine().chosen_nickname() {
         return chosen;
     }
-    crate::nickname::generate_default_nickname(&signing_key.verifying_key())
+    fitting_default_nickname(&signing_key.verifying_key(), config)
 }
 
-/// Whether a visitor may not join `state` as `nickname`, because another
-/// member uses that name. The prompt refuses such a name already; this catches
-/// one taken while the proof was being solved, before the record is signed. A
-/// member being re-admitted chose no new name, so is never stopped by it.
-fn name_taken(
+/// Why a visitor may not join `state` as `nickname`, if they may not: it is
+/// longer than the owner allows (a client rule, the contract does not check
+/// it), or another member uses it. The prompt refuses such a name already;
+/// this catches a limit lowered or a name taken while the proof was being
+/// solved, before the record is signed. A member being re-admitted chose no
+/// new name, so is never stopped by it.
+fn name_failure(
     state: &ChatRoomStateV1,
     owner_vk: &VerifyingKey,
     member_vk: &VerifyingKey,
     nickname: &str,
     readmit: bool,
-) -> bool {
-    !readmit
-        && crate::util::name_collision::join_refusal(
-            state,
-            owner_vk,
-            &Default::default(),
-            nickname,
-            MemberId::from(member_vk),
-        )
-        .is_some()
+) -> Option<JoinFailure> {
+    if readmit {
+        return None;
+    }
+    if nickname_refusal(nickname.len(), &state.configuration.configuration).is_some() {
+        return Some(JoinFailure::NameTooLong);
+    }
+    crate::util::name_collision::join_refusal(
+        state,
+        owner_vk,
+        &Default::default(),
+        nickname,
+        MemberId::from(member_vk),
+    )
+    .map(|_| JoinFailure::NameTaken)
 }
 
 /// Post the entry with the in-flight messages, and make the room the
@@ -1719,15 +1764,20 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
         return fail(generation, JoinFailure::NotOpen);
     };
     let solved_bits = policy_bits(&state);
-    let nickname = nickname_for(&owner_vk, &signing_key, readmit);
-    if name_taken(
+    let nickname = nickname_for(
+        &owner_vk,
+        &signing_key,
+        &state.configuration.configuration,
+        readmit,
+    );
+    if let Some(failure) = name_failure(
         &state,
         &owner_vk,
         &signing_key.verifying_key(),
         &nickname,
         readmit,
     ) {
-        return fail(generation, JoinFailure::NameTaken);
+        return fail(generation, failure);
     }
     let submission = match build_submission_many(
         &state,
@@ -1949,7 +1999,7 @@ fn insert_member_room(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+    use river_core::room_state::configuration::AuthorizedConfigurationV1;
     use river_core::room_state::provisional::{
         AuthorizedProvisionalBan, PowPolicy, ProvisionalBan, PublicRoomPolicy,
     };
@@ -1985,6 +2035,15 @@ mod tests {
             configuration: AuthorizedConfigurationV1::new(config, &owner),
             ..Default::default()
         }
+    }
+
+    /// An open public room whose owner allows nicknames of `limit` bytes.
+    fn room_with_nickname_limit(limit: usize) -> ChatRoomStateV1 {
+        let mut state = room(PrivacyMode::Public, Some(policy(4, 2)));
+        let mut config = state.configuration.configuration.clone();
+        config.max_nickname_size = limit;
+        state.configuration = AuthorizedConfigurationV1::new(config, &owner());
+        state
     }
 
     fn solved(
@@ -2023,10 +2082,52 @@ mod tests {
                 &owner,
             ));
         let me = SigningKey::from_bytes(&[21; 32]).verifying_key();
-        assert!(name_taken(&state, &owner_vk, &me, "Scott D", false));
-        assert!(!name_taken(&state, &owner_vk, &me, "Scott D", true));
-        assert!(!name_taken(&state, &owner_vk, &me, "Scott E", false));
+        let why = |name: &str, readmit| name_failure(&state, &owner_vk, &me, name, readmit);
+        assert_eq!(why("Scott D", false), Some(JoinFailure::NameTaken));
+        assert_eq!(why("Scott D", true), None);
+        assert_eq!(why("Scott E", false), None);
         assert!(!JoinFailure::NameTaken.retryable());
+        assert!(JoinFailure::NameTaken.asks_for_name());
+    }
+
+    /// A visitor whose name is over the owner's `max_nickname_size` is stopped
+    /// before their record is signed; a member being re-admitted keeps the name
+    /// they have, even if the owner lowered the limit since.
+    #[test]
+    fn a_visitor_may_not_join_under_a_name_over_the_room_limit() {
+        let owner_vk = owner().verifying_key();
+        let state = room_with_nickname_limit(5);
+        let me = SigningKey::from_bytes(&[21; 32]).verifying_key();
+        let why = |name: &str, readmit| name_failure(&state, &owner_vk, &me, name, readmit);
+        assert_eq!(why("Alexis", false), Some(JoinFailure::NameTooLong));
+        assert_eq!(why("Alexis", true), None);
+        assert_eq!(why("Alexa", false), None);
+        // The limit counts bytes, as it does for every other nickname.
+        assert_eq!(why("Zo\u{eb}\u{eb}", false), Some(JoinFailure::NameTooLong));
+        assert!(!JoinFailure::NameTooLong.retryable());
+        assert!(JoinFailure::NameTooLong.asks_for_name());
+    }
+
+    /// The suggested name is cut to a short limit, is whole under a limit it
+    /// fits, and is never empty.
+    #[test]
+    fn the_suggested_name_fits_the_room_limit() {
+        let config = |limit| room_with_nickname_limit(limit).configuration.configuration;
+        for seed in 0..50u8 {
+            let me = SigningKey::from_bytes(&[seed; 32]).verifying_key();
+            let full = crate::nickname::generate_default_nickname(&me);
+            assert_eq!(fitting_default_nickname(&me, &config(50)), full);
+            assert_eq!(fitting_default_nickname(&me, &config(full.len())), full);
+            for limit in 1..full.len() {
+                let name = fitting_default_nickname(&me, &config(limit));
+                assert!(
+                    !name.is_empty() && name.len() <= limit,
+                    "{name:?} at {limit}"
+                );
+                assert!(full.starts_with(&name) && name.trim() == name, "{name:?}");
+            }
+            assert_eq!(fitting_default_nickname(&me, &config(0)), full);
+        }
     }
 
     #[test]
@@ -2743,6 +2844,8 @@ mod tests {
             JoinFailure::NotReady,
             JoinFailure::AlreadyMember,
             JoinFailure::RoomsNotLoaded,
+            JoinFailure::NameTaken,
+            JoinFailure::NameTooLong,
             JoinFailure::Internal("Err(Variant { x: 1 })".into()),
         ] {
             let m = f.message().to_lowercase();

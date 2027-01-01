@@ -506,6 +506,24 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The viewed fixture room's owner signs a new nickname limit
+    // (`max_nickname_size`), as if learned from the network.
+    set_hook(
+        "setViewedNicknameLimit",
+        Closure::<dyn FnMut(String, u32) -> bool>::new(move |kind: String, limit: u32| {
+            let Some(owner_sk) = crate::example_data::fixture_owner_sk(&kind) else {
+                return false;
+            };
+            crate::public_room::edit_viewed_state(move |state| {
+                let mut config = state.configuration.configuration.clone();
+                config.max_nickname_size = limit as usize;
+                config.configuration_version += 1;
+                state.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+            })
+        })
+        .into_js_value(),
+    );
+
     // `count` messages "<text> NN" from the fixture room's owner arrive in the
     // viewed room's state, as if learned from the network.
     set_hook(
