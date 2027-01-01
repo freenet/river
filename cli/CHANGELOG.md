@@ -16,6 +16,21 @@ All notable changes to riverctl will be documented in this file.
   nickname.
 - `member set-nickname` saves the new nickname only after the node accepts it,
   and refuses a key that is not in the room instead of reporting success.
+- `member set-nickname` by someone removed for inactivity now takes effect at
+  once and puts them back in the room, which shows them joining. It used to
+  report success while the room dropped the change. Likewise, a change to your
+  deputies no longer removes you from a room you have been quiet in; the room
+  shows you joining instead.
+- Reading a room no longer sends an update that removes you from it, or one
+  that only touches the record of a member who is no longer there.
+- `room join --pow` checks the nickname and message against the room's limits
+  before it solves the proof of work, and says which one is too long. A message
+  that was too long used to fail only after the work, with the wrong reason,
+  and a nickname over the limit was published or silently dropped.
+- `member ban --require-no-descendants` also counts people the member invited
+  who were removed for inactivity but whose record the room keeps because of a
+  ban: the ban would keep them out too. People who are already banned do not
+  count. The refusal says how many of those it counts are not in the room now.
 
 ## [0.2.39] - 2026-12-31
 

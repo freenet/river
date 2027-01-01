@@ -3321,7 +3321,7 @@ mod tests {
             "../../../room_list/receive_invitation_modal.rs"
         ));
         assert_eq!(
-            modal.matches("nickname.read().clone(),true);").count(),
+            modal.matches(".clone(),nickname,true);").count(),
             2,
             "Enter and the Accept button"
         );

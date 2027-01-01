@@ -207,31 +207,20 @@ pub fn seal_invitee_nickname(
 /// elsewhere: one string shared by every River client.
 pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 
-/// Self-heal for the "Unknown member" condition (issue freenet/river#304),
-/// the CLI counterpart of the UI's `RoomData::build_member_info_heal` in
-/// `ui/src/room_data.rs`.
+/// The `member_info` record to re-publish for the current member, when the
+/// room's copy needs repair (issue freenet/river#304). The CLI counterpart of
+/// the UI's `RoomData::build_member_info_heal`. The repairs:
 ///
-/// When the network's canonical `state` shows this member in `members` but
-/// with no matching `member_info` entry, they render as **"Unknown"** to
-/// every other peer. This builds a self-signed `AuthorizedMemberInfo` to
-/// re-publish so the entry is restored; the caller emits it as a standalone
-/// `member_info`-only UPDATE delta.
+/// - a record without the member's post-quantum key gets it, the owner's and an
+///   open (proof-of-work) member's too;
+/// - an owner or member with no record at all gets a first one (without it
+///   other peers show a member as "Unknown");
+/// - a placeholder nickname sealed at join becomes the chosen one once the
+///   current secret is held.
 ///
-/// Returns `None` when there is nothing to heal (or healing would do harm):
-/// - the member is the room **owner** (their `member_info` is managed
-///   separately, exactly as the UI skips the owner);
-/// - the member is **not in `state.members`** (not stranded — nothing to
-///   re-publish; `ApiClient::build_rejoin_delta` handles the pruned-member
-///   case where they need re-adding to `members`);
-/// - the member **already has a `member_info` entry** (not stranded);
-/// - the member would **not survive `post_apply_cleanup`** (not anchored by a
-///   recent message / active DM / current-version secret). Publishing a
-///   `member_info`-only UPDATE for such a member makes the contract run its
-///   cleanup and PRUNE them from `members` — removing rather than healing. The
-///   check simulates the contract's own `post_apply_cleanup` so it can't drift.
-///   Such a member becomes anchored once they author a message (a normal
-///   `riverctl message send` re-adds + anchors them via `build_rejoin_delta`),
-///   and a later GET then heals.
+/// Returns `None` when none applies, and for a non-owner who is not in the room
+/// (`ApiClient::build_rejoin_delta` repairs the record when they come back) or
+/// would not survive the `post_apply_cleanup` the update triggers.
 ///
 /// A non-owner's `member_info` is only valid on the contract when self-signed
 /// by that member's own key, so this heal can ONLY be produced client-side by
@@ -242,8 +231,8 @@ pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 /// at join time, kept for exactly this case) when present, else the generic
 /// `"Member"` placeholder — the same fallback `ApiClient::build_rejoin_delta`
 /// uses, so the CLI stays self-consistent. (`self_nickname` is `None` only for
-/// a room joined before that field existed, or the room owner, who is skipped
-/// above.) The CLI deliberately does NOT mirror the UI's deterministic
+/// a room joined before that field existed, or the room owner.) The CLI
+/// deliberately does NOT mirror the UI's deterministic
 /// "hacker-handle" default: that 30x30 word table lives in `ui/src/nickname.rs`
 /// and is not shared via `river-core`, and duplicating it here would be a
 /// drift hazard for no functional benefit.
@@ -267,13 +256,13 @@ pub fn build_member_info_heal(
     self_nickname: Option<&str>,
 ) -> Option<AuthorizedMemberInfo> {
     let self_vk = self_sk.verifying_key();
-    // A record without our post-quantum key (one signed before
-    // freenet/river#43) is re-published with it, the owner's included, as the
-    // UI's `RoomData::build_member_info_heal` does.
-    if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
-        return Some(upgraded);
-    }
     if self_vk == *owner_vk {
+        // A record without our post-quantum key (one signed before
+        // freenet/river#43) is re-published with it, as the UI's
+        // `RoomData::build_member_info_heal` does.
+        if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+            return Some(upgraded);
+        }
         // The owner's record is otherwise managed by the owner's own edits.
         // One with no record at all gets one here (as the UI's heal does):
         // until its record carries its key the owner seals no secret version
@@ -290,15 +279,70 @@ pub fn build_member_info_heal(
             state.secrets.current_version,
         );
     }
-    let member_id = MemberId::from(&self_vk);
 
+    // Only for someone in the room, as a member or an open (proof-of-work)
+    // member. The room can keep the record of a pruned member as ban evidence:
+    // repairing that one is an update that helps nobody, and a rejoin repairs
+    // it anyway (`rejoin_member_info`).
+    let in_room = |state: &ChatRoomStateV1| {
+        let members = &state.members.members;
+        let open = &state.provisional.entries;
+        members.iter().any(|m| m.member.member_vk == self_vk)
+            || open.iter().any(|e| e.provisional.member_vk == self_vk)
+    };
+    if !in_room(state) {
+        return None;
+    }
+    let repaired =
+        repaired_member_info(state, self_sk, owner_vk, invitation_secrets, self_nickname)?;
+
+    // Defer if this member is NOT anchored against inactivity-prune.
+    //
+    // A `member_info`-only UPDATE carries no `MembersDelta`, but the contract
+    // runs `ChatRoomStateV1::post_apply_cleanup` on every apply. That prunes any
+    // member not anchored by a recent message / active DM / current-version
+    // `encrypted_secrets` recipient (or an ancestor of one in the invite chain).
+    // If we publish a heal for an UNanchored member, the cleanup the UPDATE
+    // triggers would prune that very member from `members`, turning a repair
+    // (of any kind: a first record, the key upgrade, the reseal) into a removal
+    // (Codex review on PR #358). Healing is also futile in that case: the next
+    // cleanup would prune them regardless. So: simulate the cleanup on a clone
+    // and only heal if self survives it. Using the contract's own
+    // `post_apply_cleanup` (rather than re-deriving the anchor set) keeps this
+    // faithful and drift-proof. The member becomes anchored once they author a
+    // message (a normal `riverctl message send` already re-adds + anchors via
+    // `build_rejoin_delta`), and a later GET then heals. Checked last, so the
+    // clone is made only when there is something to publish.
+    let params = ChatRoomParametersV1 { owner: *owner_vk };
+    let mut after_cleanup = state.clone();
+    after_cleanup.post_apply_cleanup(&params).ok()?;
+    in_room(&after_cleanup).then_some(repaired)
+}
+
+/// The record [`build_member_info_heal`] would publish for a non-owner who is
+/// in the room: the key upgrade, the placeholder reseal, or a first record.
+/// `None` when the held record needs no repair or the nickname cannot be sealed
+/// yet.
+fn repaired_member_info(
+    state: &ChatRoomStateV1,
+    self_sk: &SigningKey,
+    owner_vk: &VerifyingKey,
+    invitation_secrets: &HashMap<u32, [u8; 32]>,
+    self_nickname: Option<&str>,
+) -> Option<AuthorizedMemberInfo> {
+    // A record without our post-quantum key: see the owner's case above.
+    if let Some(upgraded) = state.member_info.kem_key_upgrade(self_sk) {
+        return Some(upgraded);
+    }
+    let self_vk = self_sk.verifying_key();
+    let member_id = MemberId::from(&self_vk);
     let in_members = state
         .members
         .members
         .iter()
         .any(|m| m.member.member_vk == self_vk);
     if !in_members {
-        return None; // not a member on the network — nothing to heal here
+        return None; // an open member's join publishes its first record
     }
     // A placeholder sealed under an older secret at join becomes the chosen
     // name once the current secret is held (as the UI's heal does).
@@ -326,34 +370,6 @@ pub fn build_member_info_heal(
         .any(|i| i.member_info.member_id == member_id);
     if has_member_info {
         return None; // already present — not stranded
-    }
-
-    // Defer if this member is NOT anchored against inactivity-prune.
-    //
-    // A `member_info`-only UPDATE carries no `MembersDelta`, but the contract
-    // runs `ChatRoomStateV1::post_apply_cleanup` on every apply. That prunes any
-    // member not anchored by a recent message / active DM / current-version
-    // `encrypted_secrets` recipient (or an ancestor of one in the invite chain).
-    // If we publish a heal for an UNanchored member, the cleanup the UPDATE
-    // triggers would prune that very member from `members` and drop the new
-    // `member_info` — turning "in members but Unknown" into "removed" (Codex
-    // review on PR #358). Healing is also futile in that case: the next cleanup
-    // would prune them regardless. So: simulate the cleanup on a clone and only
-    // heal if self survives it. Using the contract's own `post_apply_cleanup`
-    // (rather than re-deriving the anchor set) keeps this faithful and drift-
-    // proof. The member becomes anchored once they author a message (a normal
-    // `riverctl message send` already re-adds + anchors via `build_rejoin_delta`),
-    // and a later GET then heals.
-    let params = ChatRoomParametersV1 { owner: *owner_vk };
-    let mut after_cleanup = state.clone();
-    if after_cleanup.post_apply_cleanup(&params).is_err()
-        || !after_cleanup
-            .members
-            .members
-            .iter()
-            .any(|m| m.member.member_vk == self_vk)
-    {
-        return None; // unanchored — a heal UPDATE would prune, not repair
     }
 
     // Stranded — re-publish our own member_info. The nickname the member
@@ -590,7 +606,7 @@ fn resolve_current_secret(
 /// exceed the limit once sealed. Mirrors the UI's pre-send guard in
 /// `ui/src/components/conversation.rs`. Shared by every `build_*` helper so the
 /// guard can never drift between message kinds.
-fn guard_message_size(
+pub(crate) fn guard_message_size(
     state: &ChatRoomStateV1,
     content: RoomMessageBody,
 ) -> Result<RoomMessageBody, String> {
@@ -1723,6 +1739,77 @@ mod tests {
             .is_some(),
             "an anchored stranded member is healed"
         );
+    }
+
+    /// `member_sk`'s record as signed before freenet/river#43, without a
+    /// post-quantum key: what the key upgrade applies to.
+    fn add_keyless_member_info(state: &mut ChatRoomStateV1, member_sk: &SigningKey) {
+        add_member_info(state, member_sk, SealedBytes::public(b"Alice".to_vec()));
+        let held = state.member_info.member_info.last_mut().unwrap();
+        held.member_info.kem_public_key = None;
+        *held = AuthInfo::new_with_member_key(held.member_info.clone(), member_sk);
+    }
+
+    /// The room can keep a pruned member's record as ban evidence. Upgrading
+    /// it would be a room update that helps nobody: the member is not there.
+    #[test]
+    fn heal_does_not_upgrade_the_kept_record_of_a_pruned_member() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let mut state = state_with_privacy(&owner, PrivacyMode::Public);
+        add_keyless_member_info(&mut state, &member);
+        let heal = |state: &ChatRoomStateV1| {
+            build_member_info_heal(
+                state,
+                &member,
+                &owner.verifying_key(),
+                &HashMap::new(),
+                Some("Alice"),
+            )
+        };
+        assert!(heal(&state).is_none(), "upgraded a non-member's record");
+        // Control: back in the room, the same record is upgraded.
+        add_member(&mut state, &owner, &member);
+        assert!(heal(&state).is_some());
+    }
+
+    /// An update of any kind prunes a member nothing anchors, so neither the
+    /// key upgrade nor the placeholder reseal may be published for one.
+    #[test]
+    fn heal_neither_upgrades_nor_reseals_for_an_unanchored_member() {
+        let owner = fresh_signing_key();
+        let member = fresh_signing_key();
+        let owner_vk = owner.verifying_key();
+        let (s0, s1) = ([0x42u8; 32], [0x43u8; 32]);
+        let held: HashMap<u32, [u8; 32]> = HashMap::from([(0, s0), (1, s1)]);
+
+        let mut keyless = state_with_privacy(&owner, PrivacyMode::Public);
+        add_keyless_member_info(&mut keyless, &member);
+
+        let mut placeholder = state_with_privacy(&owner, PrivacyMode::Private);
+        placeholder.secrets.current_version = 1;
+        let sealed = seal_invitee_nickname(
+            &placeholder,
+            &owner_vk,
+            &member,
+            &HashMap::from([(0, s0)]),
+            "Alice",
+        )
+        .unwrap();
+        add_member_info(&mut placeholder, &member, sealed);
+
+        for (what, state) in [("key upgrade", keyless), ("reseal", placeholder)] {
+            let heal = |state: &ChatRoomStateV1| {
+                build_member_info_heal(state, &member, &owner_vk, &held, Some("Alice"))
+            };
+            let mut unanchored = state.clone();
+            add_member_no_anchor(&mut unanchored, &owner, &member);
+            assert!(heal(&unanchored).is_none(), "{what} would prune the member");
+            // Control: with a message in the room the same record is repaired.
+            let mut anchored = state;
+            add_member(&mut anchored, &owner, &member);
+            assert!(heal(&anchored).is_some(), "{what} for an anchored member");
+        }
     }
 
     #[test]

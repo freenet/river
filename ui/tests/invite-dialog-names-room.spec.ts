@@ -246,6 +246,48 @@ test("a new invitation to the same room replaces the lookup, with its own invite
   await expect(page.getByTestId("receive-invitation-modal")).not.toContainText("Alice");
 });
 
+// Both fixtures invite to the same room, with different invitee keys, so each
+// has its own default name.
+const nickname = (page: Page) => page.getByTestId("receive-invitation-nickname-input");
+
+async function defaultNameOf(page: Page, kind: Kind): Promise<string> {
+  await openDialog(page, kind);
+  await expect(nickname(page)).not.toHaveValue("");
+  return nickname(page).inputValue();
+}
+
+for (const typed of ["Typed for the first", null]) {
+  for (const close of [true, false]) {
+    test(`a second invitation ${close ? "after declining" : "replacing"} the first offers its own name, not the ${typed ? "typed" : "default"} one`, async ({ page }) => {
+      const panics = panicsOf(page);
+      const second = await defaultNameOf(page, "forged-inviter");
+      // A new page load, so the first invitation really is the first.
+      const first = await defaultNameOf(page, "public");
+      expect(first).not.toBe(second);
+      if (typed) await nickname(page).fill(typed);
+      if (close) {
+        await page.getByTestId("receive-invitation-decline-button").click();
+        await expect(page.getByTestId("receive-invitation-modal")).toHaveCount(0);
+      }
+      await callRiverTest(page, "presentInviteFixture", "forged-inviter");
+      await expect(nickname(page)).toHaveValue(second);
+      expect(panics).toEqual([]);
+    });
+  }
+}
+
+test("a name the room refuses is still there to edit", async ({ page }) => {
+  await openDialog(page, "public");
+  await nickname(page).fill("Refused name");
+  await acceptJoins(page);
+  expect(await callRiverTest(page, "refuseInviteNickname", "Too long.")).toBe(true);
+  await expect(page.getByTestId("receive-invitation-nickname-refused")).toHaveText("Too long.");
+  await expect(nickname(page)).toHaveValue("Refused name");
+  await expect(accept(page)).toBeDisabled();
+  await nickname(page).fill("Short");
+  await expect(accept(page)).toBeEnabled();
+});
+
 /** Equal to within 2px: a centred modal can differ by a sub-pixel fraction. */
 function expectSameBox(
   a: { x: number; y: number; width: number; height: number } | null,

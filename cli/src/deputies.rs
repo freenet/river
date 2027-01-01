@@ -469,6 +469,8 @@ impl<'a> RoomDeputies<'a> {
         };
         targets
             .iter()
+            // A subtree also holds people who are not in the room.
+            .filter(|target| self.current_members.contains(target))
             .filter(|target| {
                 // Exclude every target whose ban would remove the DEPUTY: the
                 // deputy themselves, and the deputy's own invite ancestors
@@ -589,6 +591,11 @@ impl<'a> RoomDeputies<'a> {
 /// `member -> the members they invited, directly or indirectly`, for every
 /// member with a non-empty invite subtree.
 ///
+/// Reads the ban evidence as well as `members`, as the contract does, so a
+/// subtree can hold people who are not in the room: pruned or banned, with a
+/// record kept because a stored ban needs it ([`river_core::room_state::ban_evidence`]).
+/// Filter by `members` before counting members.
+///
 /// Computes the same set as the contract's `reach_in` (private to the contract
 /// crate, used by `MembersV1::resolve_bans`), so the reach reported here matches the
 /// subtree `is_ban_authorized` grants authority over. Like the contract's
@@ -599,8 +606,20 @@ impl<'a> RoomDeputies<'a> {
 /// members they invited), but [`RoomDeputies::reach_of`] does not consult it:
 /// an owner grant is scoped to the whole member list, not to a subtree.
 fn invite_subtrees(state: &ChatRoomStateV1) -> HashMap<MemberId, HashSet<MemberId>> {
+    let present: HashSet<MemberId> = state
+        .members
+        .members
+        .iter()
+        .map(|m| m.member.id())
+        .collect();
+    // A present member's own record wins over an evidence record for the same id.
+    let absent = state
+        .ban_evidence
+        .members
+        .iter()
+        .filter(|m| !present.contains(&m.member.id()));
     let mut children: HashMap<MemberId, Vec<MemberId>> = HashMap::new();
-    for member in &state.members.members {
+    for member in state.members.members.iter().chain(absent) {
         children
             .entry(member.member.invited_by)
             .or_default()
@@ -645,9 +664,10 @@ pub fn member_id_from_key_input(input: &str) -> Option<MemberId> {
     VerifyingKey::from_bytes(&arr).ok().map(MemberId::from)
 }
 
-/// Everyone a ban of `target` would remove from the room: `target` themselves
-/// PLUS their entire transitive invite subtree — exactly the ban's reach in
-/// the contract (`reach_in`, read by `MembersV1::resolve_bans`).
+/// Everyone a ban of `target` reaches: `target` themselves PLUS their entire
+/// transitive invite subtree — exactly the ban's reach in the contract
+/// (`reach_in`, read by `MembersV1::resolve_bans`), so it includes people who
+/// are not in the room but are held as ban evidence.
 ///
 /// Builds every subtree to read one, which is deliberate: [`invite_subtrees`] is
 /// the already-tested walk, carries the cycle guard the contract omits, and a
@@ -657,6 +677,33 @@ pub fn ban_removal_set(state: &ChatRoomStateV1, target: MemberId) -> HashSet<Mem
     let mut removed = invite_subtrees(state).remove(&target).unwrap_or_default();
     removed.insert(target);
     removed
+}
+
+/// The descendants a ban of `target` would newly remove: its reach without
+/// `target` and without anyone a ban already removes.
+///
+/// It includes a descendant who was pruned for inactivity and is held as ban
+/// evidence: the ban would keep them from returning and void any bans they
+/// issued. One who is already banned loses nothing more, and counting them
+/// would stop a moderator who bans only members without descendants from ever
+/// banning whoever invited them.
+pub fn descendants_newly_removed(
+    state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    target: MemberId,
+) -> HashSet<MemberId> {
+    let already = state
+        .members
+        .resolve_bans(
+            &state.ban_evidence,
+            &state.bans,
+            &state.member_info,
+            &river_core::room_state::ChatRoomParametersV1 { owner: *owner_vk },
+        )
+        .removed;
+    let mut reach = ban_removal_set(state, target);
+    reach.retain(|id| *id != target && !already.contains(id));
+    reach
 }
 
 /// NOBODY MAY BAN THEMSELVES OUT OF THE ROOM (freenet/river#478).
@@ -2178,6 +2225,62 @@ mod tests {
                  available (#478 must not be over-broad)"
             );
         }
+    }
+
+    /// A ban reaches descendants the room holds only as ban evidence, at any
+    /// depth, as in the contract. They are not members, so a deputy's count of
+    /// members they can ban leaves them out.
+    #[test]
+    fn evidence_only_descendants_are_in_a_bans_reach_but_not_in_a_grants_count() {
+        let mut state = ban_chain();
+        let (owner, stranger) = (key(1), key(6));
+        let (x, y) = (key(40), key(41));
+        for (inviter, member) in [(&stranger, &x), (&x, &y)] {
+            state.ban_evidence.members.push(AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&owner),
+                    invited_by: id(inviter),
+                    member_vk: member.verifying_key(),
+                },
+                inviter,
+            ));
+        }
+        assert_eq!(
+            ban_removal_set(&state, id(&stranger)),
+            HashSet::from([id(&stranger), id(&x), id(&y)])
+        );
+
+        // `stranger` deputizes `child`, whose grant covers stranger's invitees.
+        let child = key(5);
+        push_info(&mut state, &stranger, 1, "Stranger", vec![id(&child)]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let grant = d.grant(id(&stranger), id(&child));
+        assert!(grant.active);
+        assert_eq!(grant.members_deputy_can_ban, 0);
+    }
+
+    /// A moderator held only as ban evidence cannot use a ban on their own
+    /// inviter either: the contract voids it, so it is not counted.
+    #[test]
+    fn an_evidence_backed_moderators_reach_excludes_their_own_inviter() {
+        let (owner, alpha, moderator, other) = (key(1), key(2), key(3), key(4));
+        let mut state = room(&owner, &[&alpha, &other]);
+        state.ban_evidence.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&owner),
+                invited_by: id(&alpha),
+                member_vk: moderator.verifying_key(),
+            },
+            &alpha,
+        ));
+        push_info(&mut state, &owner, 1, "owner", vec![id(&moderator)]);
+        push_info(&mut state, &moderator, 1, "mod", vec![]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let grant = d.grant(id(&owner), id(&moderator));
+        assert!(grant.active);
+        assert_eq!(grant.members_deputy_can_ban, 1, "only `other`");
     }
 
     /// The reported reach must not advertise authority riverctl's write path

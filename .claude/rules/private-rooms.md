@@ -97,7 +97,7 @@ excluded)` is the single source of truth for the wraps and v2 blobs the owner
 emits, at room creation, at every rotation and at every back-fill. The UI
 (`RoomData::rotate_secret`, room creation, `generate_missing_member_secrets`),
 the chat delegate (`handle_contract_notification`: a rotation when the member
-set changed, `backfill` when it did not) and riverctl all call it, and its
+set changed or the last rotation is not in the room yet, `backfill` otherwise) and riverctl all call it, and its
 records are deterministic in their inputs, so the UI and the delegate emit
 **byte-identical** records. Convergence depends on this: if two paths drift,
 concurrent rotation produces different records for one (member, version) and
@@ -345,6 +345,12 @@ plaintext nickname.
 arrives — and emits a standalone `member_info`-only UPDATE delta. The heal is
 skipped under a `--signing-key` override that selects an identity other than
 the room's stored one (the persisted nickname/secrets are not that identity's).
+A non-owner heals only while in the room and only if they survive the cleanup
+that every update triggers, whatever the repair (first record, key upgrade or
+reseal): otherwise the update would remove them, or touch a record kept only as
+ban evidence. For the same reason `set_nickname` and a present member's
+`update_own_deputies` go through `own_record_update`, which adds a join event
+when the room would otherwise prune the member and drop the change.
 Wiring is pinned by `member_info_heal_wiring_pinned` in `cli/src/storage.rs`;
 behaviour by the `heal_*` tests in `cli/src/private_room.rs`.
 
@@ -411,6 +417,10 @@ a public room.
   such a notification). Keep it that way: carrying that cache forward would
   remove the rotation. A room whose owner uses only riverctl, or never
   updates, rotates only on a ban or a manual rotation.
+- The cache also holds the version the delegate rotated to. Until the room
+  shows it, each notification sends that rotation again. So after a lost
+  UPDATE a removed member can read on only until the rotation sent at a later
+  change of the room lands; the message that triggers it is still readable.
 - Signatures are still Ed25519 only (hybrid signatures are a separate, later
   piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
   Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the
