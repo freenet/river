@@ -1343,8 +1343,11 @@ pub fn default_nickname() -> Option<String> {
 }
 
 /// The generated name for `member_vk`, cut to the room's nickname limit so a
-/// visitor who chooses no name is not refused for one they did not type. A
-/// limit with no room for any name leaves it whole, to be refused.
+/// visitor who chooses no name is not refused for the length of one they did
+/// not type. It is worked out again when the entry is posted, so a limit
+/// changed since the prompt can change the cut. Under a very short limit a cut
+/// name may be one already in use, which is refused as any other is. A limit
+/// with no room for any name leaves it whole, to be refused.
 fn fitting_default_nickname(member_vk: &VerifyingKey, config: &Configuration) -> String {
     let full = crate::nickname::generate_default_nickname(member_vk);
     if nickname_refusal(full.len(), config).is_none() {
