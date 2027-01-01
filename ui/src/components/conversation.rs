@@ -2190,7 +2190,7 @@ pub fn Conversation() -> Element {
     // Which room's header description is expanded. Compared to the open room
     // in render, and cleared there when the open room changes, so coming back
     // to a room shows its description collapsed again (freenet/river#718).
-    let mut expanded_description_room = use_signal(|| None::<ed25519_dalek::VerifyingKey>);
+    let expanded_description_room = use_signal(|| None::<ed25519_dalek::VerifyingKey>);
     // True when the collapsed line does not fit. Stays true while expanded so
     // the chevron does not vanish on the way back to one line.
     let description_overflows = use_signal(|| false);
@@ -2292,9 +2292,12 @@ pub fn Conversation() -> Element {
             .is_ok_and(|expanded| expanded.is_some() && *expanded != open_room);
         if stale {
             crate::util::defer(move || {
-                let expanded = *expanded_description_room.peek();
-                if expanded.is_some() && expanded != CURRENT_ROOM.peek().owner_key {
-                    expanded_description_room.set(None);
+                let open_room = CURRENT_ROOM.peek().owner_key;
+                let stale = expanded_description_room
+                    .try_peek()
+                    .is_ok_and(|expanded| expanded.is_some() && *expanded != open_room);
+                if stale {
+                    crate::util::try_set(expanded_description_room, None);
                 }
             });
         }
@@ -2506,22 +2509,32 @@ pub fn Conversation() -> Element {
     });
 
     // The settle listener and the resize observer. Installed once each, in
-    // one effect, because they must outlive every re-render of the history.
-    // Reading `message_groups` only makes the effect re-runnable, so an
-    // attempt that found no container yet (nothing rendered) gets another
-    // chance; each flag is set only on success.
+    // one effect, because they must outlive every re-render of the history,
+    // and dropped with this component. Reading `message_groups` only makes the
+    // effect re-runnable, so an attempt that found no container yet (nothing
+    // rendered) gets another chance.
     #[cfg(target_arch = "wasm32")]
     {
         let reader = reader_position.clone();
-        let listening = use_hook(|| Rc::new(std::cell::Cell::new(false)));
-        let observing = use_hook(|| Rc::new(std::cell::Cell::new(false)));
+        let listening = use_hook(|| Rc::new(std::cell::RefCell::new(None)));
+        let observing = use_hook(|| Rc::new(std::cell::RefCell::new(None)));
+        {
+            // Taken here, not left to the last `Rc`: the effect holds one too.
+            let (listening, observing) = (listening.clone(), observing.clone());
+            use_drop(move || {
+                drop(listening.borrow_mut().take());
+                drop(observing.borrow_mut().take());
+            });
+        }
         use_effect(move || {
             let _retry_on_content_change = message_groups.read().is_some();
-            if !listening.get() {
-                listening.set(install_scroll_settle_listener(window_items, reader.clone()));
+            let mut listening = listening.borrow_mut();
+            if listening.is_none() {
+                *listening = install_scroll_settle_listener(window_items, reader.clone());
             }
-            if !observing.get() {
-                observing.set(observe_history_resize(reader.clone(), opening_snap_done));
+            let mut observing = observing.borrow_mut();
+            if observing.is_none() {
+                *observing = observe_history_resize(reader.clone(), opening_snap_done);
             }
         });
     }
@@ -2963,9 +2976,13 @@ pub fn Conversation() -> Element {
                                 if CURRENT_ROOM.peek().owner_key != room_key {
                                     return;
                                 }
-                                let open = expanded_description_room.peek().as_ref()
-                                    == room_key.as_ref();
-                                expanded_description_room.set(if open { None } else { room_key });
+                                let Ok(open) = expanded_description_room
+                                    .try_peek()
+                                    .map(|expanded| expanded.as_ref() == room_key.as_ref())
+                                else {
+                                    return;
+                                };
+                                crate::util::try_set(expanded_description_room, if open { None } else { room_key });
                             });
                         }
                     };
@@ -3755,10 +3772,9 @@ pub fn Conversation() -> Element {
                             // render that swaps it in.
                             if reader_position.has_newer.get() {
                                 let reader_position = reader_position.clone();
-                                let mut window_items = window_items;
                                 crate::util::defer(move || {
                                     reader_position.request_end(CURRENT_ROOM.peek().owner_key);
-                                    window_items.set(INITIAL_WINDOW_ITEMS);
+                                    crate::util::try_set(window_items, INITIAL_WINDOW_ITEMS);
                                 });
                             } else {
                                 #[cfg(target_arch = "wasm32")]
@@ -4161,7 +4177,7 @@ pub fn Conversation() -> Element {
             if pending_delete.read().is_some() {
                 div {
                     class: "fixed inset-0 bg-black/50 flex items-center justify-center z-50",
-                    onclick: move |_| crate::util::defer(move || pending_delete.set(None)),
+                    onclick: move |_| crate::util::defer(move || { crate::util::try_set(pending_delete, None); }),
                     crate::modal_a11y::DialogA11yGuard {
                         dialog_id: "delete-message-modal".to_string(),
                         on_close: Some(on_close_delete_modal),
@@ -4194,7 +4210,7 @@ pub fn Conversation() -> Element {
                         div { class: "flex gap-3 justify-end",
                             button {
                                 class: "px-4 py-2 rounded-lg text-sm font-semibold text-text-secondary hover:text-text hover:bg-surface transition-colors",
-                                onclick: move |_| crate::util::defer(move || pending_delete.set(None)),
+                                onclick: move |_| crate::util::defer(move || { crate::util::try_set(pending_delete, None); }),
                                 "Cancel"
                             }
                             button {
@@ -4204,7 +4220,7 @@ pub fn Conversation() -> Element {
                                     if let Some(msg_id) = msg_id_opt {
                                         handle_delete_message(msg_id);
                                     }
-                                    crate::util::defer(move || pending_delete.set(None));
+                                    crate::util::defer(move || { crate::util::try_set(pending_delete, None); });
                                 },
                                 "Delete"
                             }
@@ -4851,11 +4867,13 @@ fn MessageGroupComponent(
     crate::test_hooks::note_message_group_render();
     let header_time = header_time_labels(&group);
     let is_self = group.is_self;
+    // Checked before a deferred call of one of `Conversation`'s handlers.
+    let mounted = move || reactions.mounted();
 
     // This group's open reactor list. At most one list or picker is open in
     // the conversation: opening a list closes the picker and is recorded in
     // `reactions`, so that opening the picker closes the list.
-    let mut open_reaction_owners: Signal<Option<ReactionOwnersPopover>> = use_signal(|| None);
+    let open_reaction_owners: Signal<Option<ReactionOwnersPopover>> = use_signal(|| None);
     {
         let live_owner_keys: HashSet<String> = group
             .messages
@@ -4872,14 +4890,13 @@ fn MessageGroupComponent(
             .as_ref()
             .is_some_and(|popup| !live_owner_keys.contains(&popup.key));
         if owners_stale {
-            let mut open_reaction_owners = open_reaction_owners;
             crate::util::defer(move || {
-                let still = open_reaction_owners
-                    .peek()
-                    .as_ref()
-                    .is_some_and(|popup| !live_owner_keys.contains(&popup.key));
+                let still = open_reaction_owners.try_peek().is_ok_and(|open| {
+                    open.as_ref()
+                        .is_some_and(|popup| !live_owner_keys.contains(&popup.key))
+                });
                 if still {
-                    open_reaction_owners.set(None);
+                    crate::util::try_set(open_reaction_owners, None);
                 }
             });
         }
@@ -4889,7 +4906,6 @@ fn MessageGroupComponent(
     {
         // (key, message id) of the list that was open on the last run.
         let owners_focus = use_hook(|| Rc::new(std::cell::RefCell::new(None::<(String, String)>)));
-        let open_reaction_owners = open_reaction_owners;
         use_effect(move || {
             // An infallible read, deliberately. `open_reaction_owners` is this
             // component's own `use_signal`, written only from `defer()`
@@ -5824,7 +5840,7 @@ fn MessageGroupComponent(
                                                                             if chip_hold_backdrop.borrow_mut().take_release(&owners_key_for_backdrop) {
                                                                                 return;
                                                                             }
-                                                                            crate::util::defer(move || open_reaction_owners.set(None));
+                                                                            crate::util::defer(move || { crate::util::try_set(open_reaction_owners, None); });
                                                                         },
                                                                     }
                                                                     div {
@@ -5843,7 +5859,7 @@ fn MessageGroupComponent(
                                                                         onkeydown: move |e: KeyboardEvent| {
                                                                             if e.key() == Key::Escape {
                                                                                 e.prevent_default();
-                                                                                crate::util::defer(move || open_reaction_owners.set(None));
+                                                                                crate::util::defer(move || { crate::util::try_set(open_reaction_owners, None); });
                                                                             }
                                                                         },
                                                                         if is_user_reaction {
@@ -5855,8 +5871,10 @@ fn MessageGroupComponent(
                                                                                     let id = msg_id_for_remove.clone();
                                                                                     let emoji = emoji_for_remove.clone();
                                                                                     crate::util::defer(move || {
-                                                                                        on_react.call((id, emoji));
-                                                                                        open_reaction_owners.set(None);
+                                                                                        if mounted() {
+                                                                                            on_react.call((id, emoji));
+                                                                                        }
+                                                                                        crate::util::try_set(open_reaction_owners, None);
                                                                                     });
                                                                                 },
                                                                                 "Remove"
@@ -5984,7 +6002,7 @@ fn MessageGroupComponent(
                                                                         }
                                                                         let id = msg_id_for_click.clone();
                                                                         let emoji = emoji_for_click.clone();
-                                                                        crate::util::defer(move || on_react.call((id, emoji)));
+                                                                        crate::util::defer(move || if mounted() { on_react.call((id, emoji)) });
                                                                     },
                                                                     onkeydown: move |e: KeyboardEvent| {
                                                                         let key = e.key();
@@ -6001,7 +6019,7 @@ fn MessageGroupComponent(
                                                                             // reaction picker.
                                                                             if owners_open {
                                                                                 e.prevent_default();
-                                                                                crate::util::defer(move || open_reaction_owners.set(None));
+                                                                                crate::util::defer(move || { crate::util::try_set(open_reaction_owners, None); });
                                                                             }
                                                                             return;
                                                                         }
@@ -6080,7 +6098,7 @@ fn MessageGroupComponent(
                                                                     &reply_preview_names,
                                                                 ),
                                                             };
-                                                            crate::util::defer(move || on_reply.call((room, ctx)));
+                                                            crate::util::defer(move || if mounted() { on_reply.call((room, ctx)) });
                                                         },
                                                         {line_icon(REPLY_ICON_PATH, 18)}
                                                     }
@@ -6135,7 +6153,7 @@ fn MessageGroupComponent(
                                                             "aria-label": "{delete_aria_label}",
                                                             onclick: move |_| {
                                                                 let id = msg_id_for_delete.clone();
-                                                                crate::util::defer(move || on_request_delete.call(id));
+                                                                crate::util::defer(move || if mounted() { on_request_delete.call(id) });
                                                             },
                                                             {line_icon(DELETE_ICON_PATH, 17)}
                                                         }

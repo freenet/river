@@ -130,6 +130,12 @@ pub(super) fn use_reaction_surfaces() -> ReactionSurfaces {
 }
 
 impl ReactionSurfaces {
+    /// Whether `Conversation` is still mounted, for a deferred callback about
+    /// to call one of its handlers: calling a dropped one panics.
+    pub(super) fn mounted(self) -> bool {
+        self.target.try_peek().is_ok()
+    }
+
     /// Open `list`, a group's reactor list, with `popover`: the picker and
     /// the sheet close, and the list is remembered so that opening either
     /// closes it. Nothing if the group (or the conversation) has unmounted:
@@ -223,7 +229,11 @@ impl ReactionSurfaces {
     /// taken for a list still open, and fallibly, since the group's signal
     /// may be gone.
     pub(super) fn close_owner_list_now(mut self) {
-        let Some(mut list) = self.open_owner_list.take() else {
+        let taken = match self.open_owner_list.try_write() {
+            Ok(mut open) => open.take(),
+            Err(_) => return,
+        };
+        let Some(mut list) = taken else {
             return;
         };
         let open = list.try_peek().is_ok_and(|open| open.is_some());
@@ -304,16 +314,16 @@ pub(super) fn ReactionInvoker(
         let (row, current) = (target.row.clone(), target.current.clone());
         let mut target = surfaces.target;
         crate::util::defer(move || {
-            let stale = target
-                .peek()
-                .as_ref()
-                .is_some_and(|t| t.row == row && t.current != current);
+            let stale = target.try_peek().is_ok_and(|t| {
+                t.as_ref()
+                    .is_some_and(|t| t.row == row && t.current != current)
+            });
             if stale {
-                target.with_mut(|t| {
+                if let Ok(mut t) = target.try_write() {
                     if let Some(t) = t.as_mut() {
                         t.current = current;
                     }
-                });
+                }
             }
         });
     }
@@ -452,14 +462,21 @@ fn is_latest_activation(activation: u64) -> bool {
 /// the picker then cannot be shown, what was committed for it is undone, and
 /// a browser that has popovers but threw says so, once. From a deferred
 /// callback only.
-fn open_for(mut surfaces: ReactionSurfaces, target: ReactionTarget, activation: u64) {
+fn open_for(surfaces: ReactionSurfaces, target: ReactionTarget, activation: u64) {
     if !is_latest_activation(activation) || !popover_supported() || !target_is_live(&target) {
         return;
     }
     surfaces.close_mobile(false);
     surfaces.close_owner_list_now();
-    if surfaces.target.peek().as_ref() != Some(&target) {
-        surfaces.target.set(Some(target.clone()));
+    let Ok(committed) = surfaces
+        .target
+        .try_peek()
+        .map(|open| open.as_ref() == Some(&target))
+    else {
+        return;
+    };
+    if !committed {
+        crate::util::try_set(surfaces.target, Some(target.clone()));
     }
     // Not open (no popovers, the React or the picker gone, or showing
     // failed): undo the commit, and close a picker still open from an
@@ -649,7 +666,7 @@ fn pick(
     emoji: String,
     on_react: EventHandler<(MessageId, String)>,
 ) {
-    let Some(target) = surfaces.target.peek().clone() else {
+    let Some(target) = surfaces.target.try_peek().ok().and_then(|t| t.clone()) else {
         return;
     };
     let same = picked_for
@@ -909,8 +926,9 @@ mod dom {
         }
         let live = surfaces
             .target
-            .peek()
-            .clone()
+            .try_peek()
+            .ok()
+            .and_then(|target| target.clone())
             .filter(super::target_is_live)
             .and_then(|target| react_button(&target.row));
         match live {

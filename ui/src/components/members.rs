@@ -1684,12 +1684,12 @@ pub fn MemberList() -> Element {
     let mut export_modal_active = local_modals.export_identity;
     // Hidden until the Members heading is clicked, so a quiet room
     // does not spend a row on a box nobody is using (freenet/river#493).
-    let mut member_search_open = use_signal(|| false);
+    let member_search_open = use_signal(|| false);
     let mut member_query = use_signal(String::new);
     // `MemberList` stays mounted across room switches, so without this the
     // last room's query would filter the next room. Compared in render and
     // reset through `defer()`, like the description in `conversation.rs`.
-    let mut member_search_room = use_signal(|| None::<VerifyingKey>);
+    let member_search_room = use_signal(|| None::<VerifyingKey>);
     if let Ok(open_room) = CURRENT_ROOM.try_read().map(|room| room.owner_key) {
         let moved = member_search_room
             .try_read()
@@ -1697,10 +1697,13 @@ pub fn MemberList() -> Element {
         if moved {
             crate::util::defer(move || {
                 let open_room = CURRENT_ROOM.peek().owner_key;
-                if *member_search_room.peek() != open_room {
-                    member_search_room.set(open_room);
-                    member_search_open.set(false);
-                    member_query.set(String::new());
+                if member_search_room
+                    .try_peek()
+                    .is_ok_and(|searched| *searched != open_room)
+                {
+                    crate::util::try_set(member_search_room, open_room);
+                    crate::util::try_set(member_search_open, false);
+                    crate::util::try_set(member_query, String::new());
                 }
             });
         }
@@ -2017,10 +2020,12 @@ pub fn MemberList() -> Element {
                             "aria-controls": "member-search-input",
                             onclick: move |_| {
                                 crate::util::defer(move || {
-                                    let open = !*member_search_open.peek();
-                                    member_search_open.set(open);
+                                    let Ok(open) = member_search_open.try_peek().map(|open| !*open) else {
+                                        return;
+                                    };
+                                    crate::util::try_set(member_search_open, open);
                                     if !open {
-                                        member_query.set(String::new());
+                                        crate::util::try_set(member_query, String::new());
                                     }
                                 });
                             },
@@ -2063,8 +2068,8 @@ pub fn MemberList() -> Element {
                             }
                             evt.prevent_default();
                             crate::util::defer(move || {
-                                member_search_open.set(false);
-                                member_query.set(String::new());
+                                crate::util::try_set(member_search_open, false);
+                                crate::util::try_set(member_query, String::new());
                                 focus_member_search_toggle();
                             });
                         },
@@ -3802,22 +3807,22 @@ pub(crate) async fn adopt_older_identity(
 #[component]
 pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     let mut token_input = use_signal(String::new);
-    let mut error_msg = use_signal(|| None::<String>);
-    let mut success_msg = use_signal(|| None::<String>);
+    let error_msg = use_signal(|| None::<String>);
+    let success_msg = use_signal(|| None::<String>);
     // The parsed import awaiting overwrite confirmation. `Some` means a room
     // identity already exists for this token's owner, so we prompt to confirm
     // replacing it rather than importing silently (freenet/river#414). This
     // is a SNAPSHOT of the token that was checked: Replace consumes it, NOT a
     // fresh read of the (still-editable) textarea, so editing the token after
     // the warning appears cannot redirect the overwrite to a different room.
-    let mut pending_import = use_signal(|| None::<IdentityExport>);
+    let pending_import = use_signal(|| None::<IdentityExport>);
     let on_close_import = use_callback(move |_| {
         crate::util::defer(move || {
-            is_active.set(false);
-            token_input.set(String::new());
-            error_msg.set(None);
-            success_msg.set(None);
-            pending_import.set(None);
+            crate::util::try_set(is_active, false);
+            crate::util::try_set(token_input, String::new());
+            crate::util::try_set(error_msg, None);
+            crate::util::try_set(success_msg, None);
+            crate::util::try_set(pending_import, None);
         });
     });
 
@@ -3946,78 +3951,80 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     // Dioxus context (no re-entrant `RefCell` borrow, root scope present).
     let reset_and_close = move || {
         crate::util::defer(move || {
-            is_active.set(false);
-            error_msg.set(None);
-            success_msg.set(None);
-            pending_import.set(None);
-            token_input.set(String::new());
+            crate::util::try_set(is_active, false);
+            crate::util::try_set(error_msg, None);
+            crate::util::try_set(success_msg, None);
+            crate::util::try_set(pending_import, None);
+            crate::util::try_set(token_input, String::new());
         });
     };
 
-    let handle_import = move |_| {
-        let input = token_input.read().clone();
-        match parse_pasted_token(&input) {
-            Ok(export) => {
-                let owner_key = export.room_owner;
+    let handle_import =
+        move |_| {
+            let input = token_input.read().clone();
+            match parse_pasted_token(&input) {
+                Ok(export) => {
+                    let owner_key = export.room_owner;
 
-                // Safety-critical (freenet/river#414 redesign, Codex round-6
-                // P1-1 + round-9 P1): NEVER decide new-vs-overwrite on an
-                // incompletely-loaded OR mid-recovery room set — a false "no room"
-                // would route a real, populated room to the build-empty NEW path
-                // and overwrite its populated persisted slot. This requires a
-                // COMPLETE load (resolved AND no listed room's fetch failed) AND
-                // that the #345 recovery has finished; a partial load / pending
-                // recovery could be missing the very room being imported. The
-                // Import button is disabled until then (see `rooms_hydrated`); this
-                // is the defense-in-depth net against a click landing before the
-                // render has re-disabled the button.
-                let load_state = crate::components::app::chat_delegate::ROOMS_LOAD_STATE
-                    .try_read()
-                    .map(|g| *g)
-                    .unwrap_or(crate::components::app::chat_delegate::RoomsLoadState::Loading);
-                let saw_failure = crate::components::app::chat_delegate::saw_fetch_failure();
-                let recovery = crate::components::app::chat_delegate::rooms_recovery_in_progress();
-                if !rooms_load_is_authoritative(load_state, saw_failure, recovery) {
-                    crate::util::defer(move || {
-                        error_msg.set(Some(
+                    // Safety-critical (freenet/river#414 redesign, Codex round-6
+                    // P1-1 + round-9 P1): NEVER decide new-vs-overwrite on an
+                    // incompletely-loaded OR mid-recovery room set — a false "no room"
+                    // would route a real, populated room to the build-empty NEW path
+                    // and overwrite its populated persisted slot. This requires a
+                    // COMPLETE load (resolved AND no listed room's fetch failed) AND
+                    // that the #345 recovery has finished; a partial load / pending
+                    // recovery could be missing the very room being imported. The
+                    // Import button is disabled until then (see `rooms_hydrated`); this
+                    // is the defense-in-depth net against a click landing before the
+                    // render has re-disabled the button.
+                    let load_state = crate::components::app::chat_delegate::ROOMS_LOAD_STATE
+                        .try_read()
+                        .map(|g| *g)
+                        .unwrap_or(crate::components::app::chat_delegate::RoomsLoadState::Loading);
+                    let saw_failure = crate::components::app::chat_delegate::saw_fetch_failure();
+                    let recovery =
+                        crate::components::app::chat_delegate::rooms_recovery_in_progress();
+                    if !rooms_load_is_authoritative(load_state, saw_failure, recovery) {
+                        crate::util::defer(move || {
+                            crate::util::try_set(error_msg, Some(
                             "Still finishing loading your rooms — please wait a moment and \
                              try again."
                                 .to_string(),
                         ));
-                        success_msg.set(None);
-                    });
-                    return;
-                }
-
-                // If we already have an identity for this room, importing would
-                // replace it (and lose the current signing key unless it was
-                // exported). Snapshot the CHECKED token and prompt for
-                // confirmation instead of refusing (freenet/river#414).
-                let already_exists = {
-                    let Ok(rooms) = ROOMS.try_read() else {
+                            crate::util::try_set(success_msg, None);
+                        });
                         return;
-                    };
-                    import_room_identity_exists(&rooms, &owner_key)
-                };
-                if already_exists {
-                    crate::util::defer(move || {
-                        pending_import.set(Some(export));
-                        error_msg.set(None);
-                        success_msg.set(None);
-                    });
-                    return;
-                }
+                    }
 
-                complete_identity_import(export, success_msg, error_msg, reset_and_close);
+                    // If we already have an identity for this room, importing would
+                    // replace it (and lose the current signing key unless it was
+                    // exported). Snapshot the CHECKED token and prompt for
+                    // confirmation instead of refusing (freenet/river#414).
+                    let already_exists = {
+                        let Ok(rooms) = ROOMS.try_read() else {
+                            return;
+                        };
+                        import_room_identity_exists(&rooms, &owner_key)
+                    };
+                    if already_exists {
+                        crate::util::defer(move || {
+                            crate::util::try_set(pending_import, Some(export));
+                            crate::util::try_set(error_msg, None);
+                            crate::util::try_set(success_msg, None);
+                        });
+                        return;
+                    }
+
+                    complete_identity_import(export, success_msg, error_msg, reset_and_close);
+                }
+                Err(e) => {
+                    crate::util::defer(move || {
+                        crate::util::try_set(error_msg, Some(e));
+                        crate::util::try_set(success_msg, None);
+                    });
+                }
             }
-            Err(e) => {
-                crate::util::defer(move || {
-                    error_msg.set(Some(e));
-                    success_msg.set(None);
-                });
-            }
-        }
-    };
+        };
 
     // User confirmed replacing the existing identity: import the SNAPSHOT
     // captured when the warning was shown — never a fresh read of the editable
@@ -4036,7 +4043,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
             return;
         }
         crate::util::defer(move || {
-            pending_import.set(None);
+            crate::util::try_set(pending_import, None);
         });
         complete_identity_import(export, success_msg, error_msg, reset_and_close);
     };
@@ -4045,7 +4052,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
     // input state, keeping the pasted token so they can reconsider.
     let handle_replace_cancel = move |_| {
         crate::util::defer(move || {
-            pending_import.set(None);
+            crate::util::try_set(pending_import, None);
         });
     };
 
@@ -4097,7 +4104,7 @@ pub fn ImportIdentityModal(is_active: Signal<bool>) -> Element {
                         token_input.set(e.value());
                         if pending_import.try_read().is_ok_and(|p| p.is_some()) {
                             crate::util::defer(move || {
-                                pending_import.set(None);
+                                crate::util::try_set(pending_import, None);
                             });
                         }
                     },

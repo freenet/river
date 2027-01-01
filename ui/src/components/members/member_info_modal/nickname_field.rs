@@ -100,7 +100,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
             if contains_hidden_chars(&new_value) {
                 warn!("{EMOJI_REJECTION_MESSAGE}");
                 let revert = initial_nickname_for_revert.clone();
-                crate::util::defer(move || temp_nickname.set(revert));
+                crate::util::defer(move || {
+                    crate::util::try_set(temp_nickname, revert);
+                });
                 return;
             }
 
@@ -110,7 +112,9 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
             if let Some(reason) = length_refusal(&room_config, &new_value) {
                 warn!("{reason}");
                 let revert = initial_nickname_for_revert.clone();
-                crate::util::defer(move || temp_nickname.set(revert));
+                crate::util::defer(move || {
+                    crate::util::try_set(temp_nickname, revert);
+                });
                 return;
             }
 
@@ -285,11 +289,11 @@ pub fn NicknameField(member_info: AuthorizedMemberInfo) -> Element {
                 match outcome {
                     SaveOutcome::Applied => crate::components::app::mark_needs_sync(owner_key),
                     SaveOutcome::DeferredNoSecret | SaveOutcome::NotApplied => {
-                        temp_nickname.set(initial_nickname_for_revert)
+                        crate::util::try_set(temp_nickname, initial_nickname_for_revert);
                     }
                     SaveOutcome::NameTaken => {
-                        temp_nickname.set(initial_nickname_for_revert);
-                        refused_name.set(Some(new_value));
+                        crate::util::try_set(temp_nickname, initial_nickname_for_revert);
+                        crate::util::try_set(refused_name, Some(new_value));
                     }
                 }
             });

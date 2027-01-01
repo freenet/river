@@ -283,16 +283,16 @@ pub(super) fn MobileActionsEntry(
         let target = target.clone();
         let mut opening = surfaces.mobile;
         crate::util::defer(move || {
-            let stale = opening
-                .peek()
-                .as_ref()
-                .is_some_and(|o| o.is_for(&target.row) && differs(o, &target));
+            let stale = opening.try_peek().is_ok_and(|o| {
+                o.as_ref()
+                    .is_some_and(|o| o.is_for(&target.row) && differs(o, &target))
+            });
             if stale {
-                opening.with_mut(|o| {
+                if let Ok(mut o) = opening.try_write() {
                     if let Some(o) = o.as_mut() {
                         o.target.current = target.current;
                     }
-                });
+                }
             }
         });
     }

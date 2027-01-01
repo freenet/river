@@ -810,10 +810,13 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // message. Explicit unhide is deterministic
                         // and idempotent (no-op when no entry exists).
                         unhide_dm_thread(room, peer);
-                        draft.set(String::new());
+                        crate::util::try_set(draft, String::new());
                     }
                     ApplyOutcome::RoomGone => {
-                        send_error.set(Some("This room is no longer loaded.".into()));
+                        crate::util::try_set(
+                            send_error,
+                            Some("This room is no longer loaded.".into()),
+                        );
                     }
                     ApplyOutcome::DeltaFailed => {
                         // No "please try again" — `apply_delta` failures
@@ -821,9 +824,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // tombstone / cap), so retrying byte-identical
                         // input gives the same result. See the
                         // `warn!`/`error!` log for the diagnostic.
-                        send_error.set(Some(
-                            "Couldn't send this message — something went wrong.".into(),
-                        ));
+                        crate::util::try_set(
+                            send_error,
+                            Some("Couldn't send this message — something went wrong.".into()),
+                        );
                     }
                     ApplyOutcome::SilentDrop => {
                         // The contract accepted the delta but dropped
@@ -832,13 +836,16 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                         // the rejoin bundle was insufficient (or
                         // empty). Don't clear the composer — the user
                         // can adjust and retry.
-                        send_error.set(Some(
-                            "This message couldn't be added to the room \
+                        crate::util::try_set(
+                            send_error,
+                            Some(
+                                "This message couldn't be added to the room \
                              (your member entry may be missing). Try \
                              posting a message in the room first, then \
                              retry the DM."
-                                .into(),
-                        ));
+                                    .into(),
+                            ),
+                        );
                     }
                 }
             });
@@ -927,9 +934,10 @@ fn DmThreadModalBody(room: VerifyingKey, peer: MemberId) -> Element {
                 if applied {
                     mark_needs_sync(room);
                 } else {
-                    send_error.set(Some(
-                        "Couldn't delete those messages — something went wrong.".into(),
-                    ));
+                    crate::util::try_set(
+                        send_error,
+                        Some("Couldn't delete those messages — something went wrong.".into()),
+                    );
                 }
             });
         }
