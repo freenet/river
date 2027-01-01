@@ -841,33 +841,54 @@ pub fn can_post(room: &LiveRoom) -> Result<(), Blocked> {
 /// once the current secret is held (`MemberInfoV1::placeholder_nickname_reseal`, see
 /// `create::join`). Neither needs the current secret to be ALLOWED: the key upgrade copies the
 /// sealed nickname as it is, and the owner seals the current secret only to a published key.
+///
+/// Nothing for someone the room does not hold (it can keep a pruned member's record as ban
+/// evidence, and a rejoin repairs that one), nor for someone it would prune on this very update,
+/// as it does every member with no message: the fix would remove them. The web UI's
+/// `RoomData::build_member_info_heal` has the same rule.
 pub fn own_record_fix(room: &LiveRoom) -> Option<AuthorizedMemberInfo> {
     let sk = room.stored.self_sk.as_ref()?;
+    let vk = sk.verifying_key();
     let state = &room.stored.room_state;
     let records = &state.member_info;
-    if let Some(upgraded) = records.kem_key_upgrade(sk) {
-        return Some(upgraded);
-    }
-    if sk.verifying_key() == room.stored.owner_vk {
+    if vk == room.stored.owner_vk {
         // An owner the room holds no record for gets one: until its record carries its key
         // the owner seals no secret version (`pq_secrets::owner_holds_key`), and nobody else
         // may sign it.
-        return records.own_record_if_missing(
-            sk,
-            &state.configuration.configuration,
-            room.stored.self_nickname.as_deref(),
-            room.current_secret(),
-            state.secrets.current_version,
-        );
+        return records.kem_key_upgrade(sk).or_else(|| {
+            records.own_record_if_missing(
+                sk,
+                &state.configuration.configuration,
+                room.stored.self_nickname.as_deref(),
+                room.current_secret(),
+                state.secrets.current_version,
+            )
+        });
     }
-    let chosen = room.stored.self_nickname.as_ref()?;
-    records.placeholder_nickname_reseal(
-        sk,
-        room.held_secrets(),
-        state.secrets.current_version,
-        state.configuration.configuration.max_nickname_size,
-        chosen,
-    )
+    if !in_room(state, &vk) {
+        return None;
+    }
+    let fix = records.kem_key_upgrade(sk).or_else(|| {
+        records.placeholder_nickname_reseal(
+            sk,
+            room.held_secrets(),
+            state.secrets.current_version,
+            state.configuration.configuration.max_nickname_size,
+            room.stored.self_nickname.as_ref()?,
+        )
+    })?;
+    // Last, so the copy is made only when there is something to publish.
+    let mut after = state.clone();
+    after.post_apply_cleanup(&room.params()).ok()?;
+    in_room(&after, &vk).then_some(fix)
+}
+
+/// Whether `state` holds `vk` as a member, or as a provisional newcomer.
+fn in_room(state: &ChatRoomStateV1, vk: &VerifyingKey) -> bool {
+    let members = &state.members.members;
+    let newcomers = &state.provisional.entries;
+    members.iter().any(|m| m.member.member_vk == *vk)
+        || newcomers.iter().any(|e| e.provisional.member_vk == *vk)
 }
 
 /// [`can_post`] for the background record fix ([`own_record_fix`]): a private room whose

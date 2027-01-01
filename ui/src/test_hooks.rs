@@ -1168,6 +1168,31 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The fixture room refuses the nickname of the join that is pending for it.
+    set_hook(
+        "refuseInviteNickname",
+        Closure::<dyn FnMut(String) -> bool>::new(move |reason: String| {
+            let room = crate::example_data::invite_preview_fixture("public")
+                .invitation
+                .room;
+            let Some(nickname) = crate::components::app::PENDING_INVITES
+                .read()
+                .map
+                .get(&room)
+                .map(|join| join.preferred_nickname.clone())
+            else {
+                return false;
+            };
+            crate::util::defer(move || {
+                crate::components::room_list::receive_invitation_modal::refuse_join_for_nickname(
+                    room, nickname, reason,
+                );
+            });
+            true
+        })
+        .into_js_value(),
+    );
+
     // Follow a short link (base58 handle) inside the page, without closing the current viewer.
     set_hook(
         "viewShortLink",

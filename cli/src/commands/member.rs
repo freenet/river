@@ -32,7 +32,8 @@ pub enum MemberCommands {
         /// Refuse prefix/case-folded resolution; the supplied ID must match exactly.
         #[arg(long)]
         require_exact_member_id: bool,
-        /// Refuse if banning this member would also remove invite descendants.
+        /// Refuse if banning this member would also remove invite descendants,
+        /// including inactive ones the room keeps on record because of a ban.
         #[arg(long)]
         require_no_descendants: bool,
         /// Refuse if any current canonical member record deputizes this member.

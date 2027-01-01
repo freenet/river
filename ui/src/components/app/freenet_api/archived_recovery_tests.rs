@@ -936,6 +936,18 @@ impl SwitchIo for FakeSwitch {
         self.store.borrow_mut().insert(key, value);
         Ok(())
     }
+    async fn edit(
+        &self,
+        key: Vec<u8>,
+        mut edit: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<(), String> {
+        self.step("edit")?;
+        let mut store = self.store.borrow_mut();
+        if let Some(new) = edit(store.get(&key).map(|v| &v[..]))? {
+            store.insert(key, new);
+        }
+        Ok(())
+    }
     async fn adopt(&self, replaced: VerifyingKey, old: RoomData) -> Result<(), String> {
         if let Some(seed) = self.raced_by {
             *self.room.borrow_mut() = room_as(seed);
@@ -1063,12 +1075,104 @@ fn messages_kept_under_the_identity_in_use_are_shown_again() {
     assert!(io.switch(2).is_err());
     *io.room.borrow_mut() = room_as(1);
     let io = io.failing("");
-    block_on(restore_stranded(&io, vk(OWNER)));
+    block_on(restore_stranded(&io, vk(OWNER), &[]));
     assert_eq!(io.texts(), ["from new"]);
     // The next load finds nothing missing, and stores nothing.
     let io = io.failing("");
-    block_on(restore_stranded(&io, vk(OWNER)));
+    block_on(restore_stranded(&io, vk(OWNER), &[]));
     assert_eq!(*io.log.borrow(), ["get", "read dms"]);
+}
+
+impl FakeSwitch {
+    /// `seed`, the recipient of `sent(_, seed)`, purges that message.
+    fn purge(&self, seed: u8) {
+        let envelope = river_core::room_state::direct_messages::advance_recipient_purges(
+            &ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+            &vk(OWNER),
+            None,
+            [river_core::room_state::direct_messages::PurgeToken(
+                [seed; 16],
+            )],
+        )
+        .unwrap();
+        let mut room = self.room.borrow_mut();
+        room.room_state.direct_messages.purges.push(envelope);
+    }
+    /// Keep `sent(text, seed)` of each, all under identity `under`.
+    fn keep(&self, under: u8, texts: &[(&str, u8)]) {
+        let mut all = OutboundDmStore::default();
+        for (text, seed) in texts {
+            all.entries.extend(sent(text, *seed).entries);
+        }
+        let key = kept_dms_key(&vk(OWNER), &vk(under));
+        self.store.borrow_mut().insert(key, cbor(&all).unwrap());
+    }
+}
+
+/// A message its recipient purged left the live store, so it looks stranded. It
+/// must not be shown again, nor stay in the kept copy. The others must.
+#[test]
+fn a_purged_message_is_not_restored_and_leaves_the_kept_copy() {
+    let io = FakeSwitch::new(1, "live");
+    io.keep(1, &[("purged", 7), ("stranded", 8)]);
+    io.purge(7);
+    block_on(restore_stranded(&io, vk(OWNER), &[vk(1)]));
+    assert_eq!(io.texts(), ["live", "stranded"]);
+    assert_eq!(io.kept_texts(1), ["stranded"]);
+    // The next load has nothing left to do.
+    let io = io.failing("");
+    block_on(restore_stranded(&io, vk(OWNER), &[vk(1)]));
+    assert_eq!(*io.log.borrow(), ["get", "read dms"]);
+}
+
+/// The key stays when no message is left: a missing one would be filled again
+/// from an older generation.
+#[test]
+fn a_kept_copy_with_only_purged_messages_is_emptied_not_deleted() {
+    let io = FakeSwitch::new(1, "live");
+    io.keep(1, &[("purged", 7)]);
+    io.purge(7);
+    block_on(restore_stranded(&io, vk(OWNER), &[vk(1)]));
+    assert_eq!(io.texts(), ["live"]);
+    let key = kept_dms_key(&vk(OWNER), &vk(1));
+    assert!(io.store.borrow().contains_key(&key));
+    assert!(io.kept_texts(1).is_empty());
+}
+
+/// Messages kept under an identity not in use are not shown, but a purged one
+/// must not wait for a switch back to be forgotten.
+#[test]
+fn a_purged_message_leaves_the_copies_of_other_identities() {
+    let io = FakeSwitch::new(1, "live");
+    io.keep(2, &[("purged", 7), ("other identity's", 8)]);
+    io.purge(7);
+    block_on(restore_stranded(&io, vk(OWNER), &[vk(2)]));
+    assert_eq!(io.texts(), ["live"]);
+    assert_eq!(io.kept_texts(2), ["other identity's"]);
+}
+
+/// A purged message is hidden even when the kept copy cannot be rewritten, and
+/// the copy is then untouched.
+#[test]
+fn a_failed_rewrite_of_the_kept_copy_still_hides_the_purged_message() {
+    let io = FakeSwitch::new(1, "live").failing("edit");
+    io.keep(1, &[("purged", 7), ("stranded", 8)]);
+    io.purge(7);
+    block_on(restore_stranded(&io, vk(OWNER), &[vk(1)]));
+    assert_eq!(io.texts(), ["live", "stranded"]);
+    assert_eq!(io.kept_texts(1), ["purged", "stranded"]);
+}
+
+/// A switch neither shows a purged message again nor sets one aside.
+#[test]
+fn a_switch_carries_no_purged_message() {
+    let io = FakeSwitch::new(1, "from new");
+    io.keep(1, &[("purged", 7), ("still kept", 9)]);
+    io.keep(2, &[("purged", 7), ("from old", 8)]);
+    io.purge(7);
+    io.switch(2).unwrap();
+    assert_eq!(io.texts(), ["from old"]);
+    assert_eq!(io.kept_texts(1), ["from new", "still kept"]);
 }
 
 /// The offer can still show after the user imported that identity by hand, or

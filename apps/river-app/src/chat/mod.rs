@@ -2641,6 +2641,8 @@ impl Chat {
         self.close_message_history();
         self.close_switcher();
         self.close_shortcuts();
+        self.members_overlay = false;
+        self.close_invite_picker();
         self.close_dialog();
     }
 

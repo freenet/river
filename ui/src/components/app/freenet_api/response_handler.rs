@@ -28,8 +28,8 @@ use crate::components::app::chat_delegate::{
     response_correlation_base, room_storage_key, save_outbound_dms_to_delegate,
     save_rooms_to_delegate, seed_saved_slots_from_load, send_delegate_request,
     send_delegate_request_to, set_load_state_if_current, source_rank_for_delegate_key,
-    LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest, RoomsLoadState,
-    OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
+    sweep_older_generations_again, LegacyMigrationAction, LoadWorkerGuard, PendingDelegateRequest,
+    RoomsLoadState, OUTBOUND_DMS_STORAGE_KEY, ROOMS_META_KEY, ROOMS_STORAGE_KEY,
 };
 use crate::components::app::moved_dms::{self, MOVED_DMS_STORAGE_KEY};
 use crate::components::app::notifications::mark_initial_sync_complete;
@@ -1212,18 +1212,17 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             // a room whose stored slot this load could not read, overwriting it
             // (freenet/river#595's chain). The journal keeps the import flagged,
             // so a later load recovers.
-            let interrupted = has_blob || interrupted_import_for_recovery().await;
-            let action = decide_per_room_load_action(interrupted && !had_fetch_error);
+            let import_interrupted = interrupted_import_for_recovery().await;
+            let action =
+                decide_per_room_load_action((has_blob || import_interrupted) && !had_fetch_error);
 
             // Recover from an interrupted migration by re-running it to pick up
             // any room whose per-room key wasn't written before the previous
             // attempt was cut short. (The journaled walk, which runs on every
             // load while the journal is incomplete, recovers them too; this
             // re-run adds the sweep's full hydrate orchestration: subscriptions,
-            // signing keys, actions state.) `migrate_current_blob_to_per_room`
-            // dispatches to whichever source applies — a current-delegate
-            // `rooms_data` blob (re-explode) or, when there's none (the common
-            // case), the legacy delegates via `fire_legacy_migration_request`.
+            // signing keys, actions state.) `plan_reread` picks the sources: a
+            // current-delegate `rooms_data` blob, the older generations, or both.
             //
             // Bounds & safety:
             // - `arm_legacy_migration_recovery()` fires this at most ONCE per
@@ -1251,8 +1250,10 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
             // (`archived_recovery`). Taken after the wait above, which is what
             // reads the archived-generation record.
             let sweep_wanted = !had_fetch_error && super::archived_recovery::take_sweep_wanted();
-            if action.recover && arm_legacy_migration_recovery() {
-                info!("Prior migration was interrupted — re-running to recover any stranded rooms");
+            let recovering = action.recover && arm_legacy_migration_recovery();
+            let reread = plan_reread(recovering, has_blob, import_interrupted, sweep_wanted);
+            if reread != Reread::default() {
+                info!("Reading older room data again, over the rooms already loaded: {reread:?}");
                 // Mark the attempt before anything fires, so the legacy answers
                 // the re-run brings stay off the load state too
                 // (`migration_may_announce_migrating`, freenet/river#1219).
@@ -1260,13 +1261,38 @@ async fn load_rooms_per_room(keys: Vec<ChatDelegateKey>) {
                 // Background re-fill: the initial per-room load already resolved
                 // the display state to `Loaded` above, so recovery must NOT write
                 // the load state (recovery = true) — see freenet/river#397 review.
-                migrate_current_blob_to_per_room(true).await;
-            } else if sweep_wanted {
-                info!("Reading older generations again, over the rooms already loaded");
-                mark_recovery_sweep(worker.attempt());
-                migrate_current_blob_to_per_room(true).await;
+                if reread.blob {
+                    migrate_current_blob_to_per_room(true).await;
+                }
+                if reread.older_generations {
+                    sweep_older_generations_again().await;
+                }
             }
         }
+    }
+}
+
+/// What a per-room load reads again in the background once it has settled.
+#[derive(Debug, Default, PartialEq)]
+struct Reread {
+    /// The current delegate's `rooms_data` blob.
+    blob: bool,
+    /// Every older generation River asks.
+    older_generations: bool,
+}
+
+/// The blob is kept for good as a rollback copy, so it says nothing about the
+/// older generations: it must neither stand in for a sweep that is needed, nor
+/// cause one on every load. Pure.
+fn plan_reread(
+    recovering: bool,
+    has_blob: bool,
+    import_interrupted: bool,
+    sweep_wanted: bool,
+) -> Reread {
+    Reread {
+        blob: recovering && has_blob,
+        older_generations: sweep_wanted || (recovering && import_interrupted),
     }
 }
 
@@ -3742,33 +3768,83 @@ mod tests {
         //     `every_legacy_sweep_merge_is_journal_gated_before_it_merges`).
         // (2) Per-room load derives `recover` from the journal's
         //     interrupted-import answer through the pure helper (truth table in
-        //     chat_delegate.rs), and the recovery call is scoped INSIDE the
-        //     `action.recover` branch. The scoping matters:
+        //     chat_delegate.rs), and the recovery calls are scoped INSIDE the
+        //     `reread` branch. The scoping matters:
         //     `migrate_current_blob_to_per_room().await;` also appears in the
         //     unrelated `LoadPlan::MigrateCurrentBlob` arm, so a file-wide
         //     `contains` would pass even if the recovery call were deleted.
         let squeezed: String = production.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
             squeezed.contains(
-                "letinterrupted=has_blob||interrupted_import_for_recovery().await;letaction=decide_per_room_load_action(interrupted&&!had_fetch_error);"
+                "letimport_interrupted=interrupted_import_for_recovery().await;letaction=decide_per_room_load_action((has_blob||import_interrupted)&&!had_fetch_error);"
             ),
             "per-room load must derive its action from the migration journal, and \
              never re-run over a room set that failed to load (freenet/river#595)"
         );
         let recover_idx = production
-            .find("if action.recover")
-            .expect("per-room load must have an `if action.recover` recovery branch");
-        let recover_block: String = production[recover_idx..].chars().take(1000).collect();
+            .find("let recovering = action.recover && arm_legacy_migration_recovery();")
+            .expect(
+                "recovery must be armed once-per-session (clears the attempt guard so \
+                 same-session recovery isn't a no-op — codex review of #352)",
+            );
+        let recover_block = &production[recover_idx..];
+        let recover_block = &recover_block[..recover_block
+            .find(
+                "
+}
+",
+            )
+            .unwrap()];
         assert!(
             recover_block.contains("migrate_current_blob_to_per_room(true).await;"),
             "the recovery branch must re-run the migration (as a background re-fill, \
              recovery = true) to recover stranded rooms — see freenet/river#397 review"
         );
+        let recover_block: String = recover_block.split_whitespace().collect();
         assert!(
-            recover_block.contains("arm_legacy_migration_recovery()"),
-            "recovery must be armed once-per-session (clears the attempt guard so \
-             same-session recovery isn't a no-op — codex review of #352)"
+            recover_block
+                .contains("plan_reread(recovering,has_blob,import_interrupted,sweep_wanted)")
+                && recover_block
+                    .contains("ifreread.older_generations{sweep_older_generations_again().await;}"),
+            "the older generations must be swept whether or not a blob is stored"
         );
+        let again = include_str!("../chat_delegate.rs")
+            .split_once("pub(crate) async fn sweep_older_generations_again() {")
+            .and_then(|(_, rest)| {
+                rest.split_once(
+                    "
+}
+",
+                )
+            })
+            .expect("sweep_older_generations_again")
+            .0;
+        let at = |call: &str| again.find(call).unwrap_or_else(|| panic!("no {call}"));
+        let fire = at("fire_legacy_migration_request().await");
+        assert!(at("LEGACY_MIGRATION_ATTEMPTED.store(false") < fire);
+        assert!(at("request_fresh_sweep()") < fire);
+    }
+
+    /// "Look for rooms from older versions" did nothing for a user whose
+    /// `rooms_data` blob is still stored: the blob was read in place of the
+    /// older generations.
+    #[test]
+    fn a_stored_blob_neither_replaces_nor_causes_a_sweep() {
+        let plan = |recovering, has_blob, interrupted, wanted| {
+            let r = plan_reread(recovering, has_blob, interrupted, wanted);
+            (r.blob, r.older_generations)
+        };
+        for has_blob in [false, true] {
+            // The button, or an offer under review.
+            assert_eq!(plan(false, has_blob, false, true), (false, true));
+            assert_eq!(plan(true, has_blob, false, true), (has_blob, true));
+            // An interrupted import, once per session.
+            assert_eq!(plan(true, has_blob, true, false), (has_blob, true));
+            assert_eq!(plan(false, has_blob, true, false), (false, false));
+        }
+        // An ordinary load beside a leftover blob.
+        assert_eq!(plan(true, true, false, false), (true, false));
+        assert_eq!(plan(false, true, false, false), (false, false));
     }
 
     /// freenet/river#1219: the interrupted-migration recovery re-run runs after
@@ -3801,7 +3877,7 @@ mod tests {
 
         // (1) The recovery branch marks the attempt BEFORE the re-run fires.
         let recover_idx = production
-            .find("if action.recover && arm_legacy_migration_recovery()")
+            .find("if reread != Reread::default() {")
             .expect("the recovery branch");
         let recover = &production[recover_idx..];
         let mark = recover
@@ -3810,8 +3886,11 @@ mod tests {
         let rerun = recover
             .find("migrate_current_blob_to_per_room(true).await;")
             .expect("the recovery re-run");
+        let sweep = recover
+            .find("sweep_older_generations_again().await;")
+            .expect("the recovery sweep");
         assert!(
-            mark < rerun,
+            mark < rerun && mark < sweep,
             "the mark must precede the re-run it describes"
         );
 

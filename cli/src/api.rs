@@ -2870,13 +2870,70 @@ where
 /// The check riverctl runs before signing a nickname for `state`'s room
 /// (setting it, or joining with it): the room's `max_nickname_size` is a
 /// client rule, and the room holds nicknames to a fixed ceiling regardless.
-fn nickname_edit_refusal(state: &ChatRoomStateV1, nickname: &str) -> Result<()> {
+pub(crate) fn nickname_edit_refusal(state: &ChatRoomStateV1, nickname: &str) -> Result<()> {
     match river_core::room_state::member_info::nickname_refusal(
         nickname.len(),
         &state.configuration.configuration,
     ) {
         Some(reason) => Err(anyhow!(reason)),
         None => Ok(()),
+    }
+}
+
+/// The update that publishes `record`, a new record of our own, and the room
+/// as that update leaves it. `rejoin` re-adds us when we were pruned.
+///
+/// The room prunes a member nothing anchors on every update, this one
+/// included, which would hide the change and remove us again. When it would,
+/// the update carries a join event too, as accepting an invitation does.
+pub(crate) fn own_record_update(
+    room_state: &ChatRoomStateV1,
+    room_owner_key: &VerifyingKey,
+    signing_key: &SigningKey,
+    record: AuthorizedMemberInfo,
+    rejoin: Option<MembersDelta>,
+) -> Result<(ChatRoomStateV1Delta, ChatRoomStateV1)> {
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+    let params = ChatRoomParametersV1 {
+        owner: *room_owner_key,
+    };
+    let self_vk = signing_key.verifying_key();
+    let self_id = MemberId::from(&self_vk);
+    let applied = |delta: &ChatRoomStateV1Delta| -> Result<Option<ChatRoomStateV1>> {
+        let mut after = room_state.clone();
+        after
+            .apply_delta(room_state, &params, &Some(delta.clone()))
+            .map_err(|e| anyhow!("The room would refuse this change: {e}"))?;
+        let in_room = room_has_member_key(&after, room_owner_key, &self_vk)
+            || after
+                .provisional
+                .entries
+                .iter()
+                .any(|e| e.provisional.member_vk == self_vk);
+        let shown = in_room && after.member_info.canonical(self_id) == Some(&record);
+        Ok(shown.then_some(after))
+    };
+
+    let mut delta = ChatRoomStateV1Delta {
+        member_info: Some(vec![record.clone()]),
+        members: rejoin,
+        ..Default::default()
+    };
+    if let Some(after) = applied(&delta)? {
+        return Ok((delta, after));
+    }
+    let join_event = MessageV1 {
+        room_owner: params.owner_id(),
+        author: self_id,
+        content: RoomMessageBody::join_event(),
+        time: crate::signed_time::now().into(),
+    };
+    delta.recent_messages = Some(vec![AuthorizedMessageV1::new(join_event, signing_key)]);
+    match applied(&delta)? {
+        Some(after) => Ok((delta, after)),
+        None => Err(anyhow!(
+            "The room would not keep this change, so it was not sent."
+        )),
     }
 }
 
@@ -3798,12 +3855,12 @@ impl ApiClient {
         .await
     }
 
-    /// Detect and remediate the "Unknown member" condition for the current
-    /// member (issue freenet/river#304): self present in `state.members` but
-    /// absent from `state.member_info`. When detected, publish a standalone
-    /// `member_info`-only UPDATE so other peers stop rendering this member as
-    /// "Unknown", fold the same entry into the locally-stored state, AND return
-    /// the healed state so the caller operates on the repaired copy.
+    /// Repair the current member's own `member_info` record when the room's
+    /// copy is missing or incomplete (issue freenet/river#304; the repairs are
+    /// listed at [`crate::private_room::build_member_info_heal`]): publish a
+    /// standalone `member_info`-only UPDATE, fold the same entry into the
+    /// locally-stored state, AND return the healed state so the caller operates
+    /// on the repaired copy.
     ///
     /// The CLI counterpart of the UI's `RoomData::build_member_info_heal`
     /// (`ui/src/room_data.rs`), driven from the same place: every GET of an
@@ -3813,14 +3870,14 @@ impl ApiClient {
     /// the network publish.
     ///
     /// Takes `state` by value and returns it (possibly healed). Returns the
-    /// state UNCHANGED when there is nothing to heal — the member is the owner,
-    /// is not in `members`, already has a `member_info` entry, is a private-room
-    /// member with no secret yet available to seal their nickname (in which case
-    /// the heal defers rather than leak a plaintext nickname; a later GET retries
-    /// once the secret has arrived), the room has no local credentials, or an
-    /// active signing-key override selects a different identity than the stored
-    /// one. On the success path the returned state already carries the healed
-    /// `member_info` entry.
+    /// state UNCHANGED when there is nothing to heal — the record needs no
+    /// repair, a non-owner is not in the room or the update would prune them, is
+    /// a private-room member with no secret yet available to seal their nickname
+    /// (in which case the heal defers rather than leak a plaintext nickname; a
+    /// later GET retries once the secret has arrived), the room has no local
+    /// credentials, or an active signing-key override selects a different
+    /// identity than the stored one. On the success path the returned state
+    /// already carries the healed `member_info` entry.
     ///
     /// On error returns `Err(Box::new((state, error)))` — handing the original state back
     /// so the caller can still use it (the heal is best-effort). A network-send
@@ -3874,7 +3931,7 @@ impl ApiClient {
 
         info!(
             "member_info self-heal (issue #304): republishing member_info for self in room {key_str} \
-             (was in members but absent from member_info — rendered as \"Unknown\" to peers)"
+             (the room's copy was missing or incomplete)"
         );
 
         // `build_member_info_heal` only returns `Some` for a member who SURVIVES
@@ -6847,7 +6904,7 @@ impl ApiClient {
         let (signing_key, _, _contract_key_str) = room_data;
 
         // Fetch fresh state from network so build_rejoin_delta can detect pruning
-        let mut room_state = self.get_room(room_owner_key, false).await?;
+        let room_state = self.get_room(room_owner_key, false).await?;
 
         let my_member_id = signing_key.verifying_key().into();
 
@@ -6905,27 +6962,10 @@ impl ApiClient {
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
 
-        // Update our copy of the state. Drop ALL existing records for our own
-        // member_id (not just the first match) before pushing the new one — the
-        // new record's version (`current_version + 1`) strictly outranks any
-        // existing duplicate, so this collapses to the same single canonical
-        // record `dedup_to_canonical` would converge on, rather than leaving a
-        // stale duplicate sitting in local state alongside the new republish.
-        room_state
-            .member_info
-            .member_info
-            .retain(|info| info.member_info.member_id != my_member_id);
-        room_state
-            .member_info
-            .member_info
-            .push(authorized_member_info.clone());
-
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, _) = self.build_rejoin_delta(&room_state, room_owner_key, &signing_key);
         // The contract silently skips the record of a key that is not in the
-        // room, so refuse one that cannot rejoin either. A pruned member who
-        // can rejoin is let through: the room may prune them again at once,
-        // but the stored nickname goes out with their next message.
+        // room, so refuse one that cannot rejoin either.
         authorize_send(
             &room_state,
             room_owner_key,
@@ -6933,12 +6973,13 @@ impl ApiClient {
             members_delta.as_ref(),
         )?;
 
-        // Create delta with member info update (and members delta if needed)
-        let delta = ChatRoomStateV1Delta {
-            member_info: Some(vec![authorized_member_info]),
-            members: members_delta,
-            ..Default::default()
-        };
+        let (delta, room_state) = own_record_update(
+            &room_state,
+            room_owner_key,
+            &signing_key,
+            authorized_member_info,
+            members_delta,
+        )?;
 
         // Serialize the delta
         let delta_bytes = {
@@ -7025,12 +7066,11 @@ impl ApiClient {
         let room_state = self.get_room(room_owner_key, false).await?;
 
         let my_member_id: MemberId = signing_key.verifying_key().into();
-        let owner_member_id: MemberId = room_owner_key.into();
 
         let banned_member_id = ban_preflight(
             &room_state,
             my_member_id,
-            owner_member_id,
+            room_owner_key,
             member_id_short,
             safety,
         )?;
@@ -7165,8 +7205,9 @@ impl ApiClient {
     /// Shared implementation for [`Self::deputize`] / [`Self::revoke_deputy`].
     /// Republishes the caller's own signed `MemberInfo` at `version + 1` with
     /// `target` added (`add = true`) or removed (`add = false`) from the
-    /// `deputies` list, preserving the existing sealed nickname, and sends it as
-    /// a `member_info`-only delta.
+    /// `deputies` list, preserving the existing sealed nickname. The update also
+    /// carries a join event when it would otherwise prune the caller
+    /// ([`own_record_update`]).
     async fn update_own_deputies(
         &self,
         room_owner_key: &VerifyingKey,
@@ -7261,9 +7302,24 @@ impl ApiClient {
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
 
-        let delta = ChatRoomStateV1Delta {
-            member_info: Some(vec![authorized_member_info]),
-            ..Default::default()
+        // A member this update would prune stays in the room. Someone already
+        // pruned can still change the record the room kept for them (its
+        // deputies' bans count), without coming back.
+        let self_vk = signing_key.verifying_key();
+        let delta = if room_has_member_key(&room_state, room_owner_key, &self_vk) {
+            own_record_update(
+                &room_state,
+                room_owner_key,
+                &signing_key,
+                authorized_member_info,
+                None,
+            )?
+            .0
+        } else {
+            ChatRoomStateV1Delta {
+                member_info: Some(vec![authorized_member_info]),
+                ..Default::default()
+            }
         };
         self.send_delta(room_owner_key, delta).await
     }
@@ -7596,7 +7652,17 @@ impl ApiClient {
                 ));
             }
 
-            // Wait for next message with a short timeout to allow checking shutdown
+            // Wait for next message with a short timeout to allow checking shutdown.
+            //
+            // `WebApi::recv()` is documented as not cancellation-safe, but the
+            // only thing a cancelled read can lose is a response the node
+            // announced with a `StreamHeader`, and it sends that header for
+            // `GetResponse` alone (freenet-core's `extract_stream_content`),
+            // which this loop does not wait for. A notification over 512 KiB
+            // comes as chunks without a header, and those are joined in
+            // `WebApi`'s own task, which the timeout does not touch
+            // (`a_chunked_notification_survives_cancelled_reads`).
+            //
             // The guard is taken in both branches so the notification handler
             // below can still `drop(web_api)` before it calls `get_room`.
             let mut web_api = self.web_api.lock().await;
@@ -7739,10 +7805,11 @@ fn member_infos_of_present_members(room_state: &ChatRoomStateV1) -> Vec<Authoriz
 fn ban_preflight(
     room_state: &ChatRoomStateV1,
     me: MemberId,
-    owner_id: MemberId,
+    owner_vk: &VerifyingKey,
     member_id_short: &str,
     safety: BanSafety,
 ) -> Result<MemberId> {
+    let owner_id = MemberId::from(owner_vk);
     // Resolve the member to ban via the same shared resolver the deputy
     // commands use: a full base58 verifying key (from `member list`) matches
     // its exact derived id, anything else the 8-char short ID (prefix /
@@ -7787,12 +7854,18 @@ fn ban_preflight(
     // A provisional member has no inviter and no descendants and cannot be
     // a deputy, so these two preflights hold vacuously for them.
     if safety.require_no_descendants && !provisional_only {
-        let removal = crate::deputies::ban_removal_set(room_state, banned_member_id);
-        if removal.len() != 1 {
+        let removal =
+            crate::deputies::descendants_newly_removed(room_state, owner_vk, banned_member_id);
+        if !removal.is_empty() {
+            // `member list` does not show the absent ones, so say they exist.
+            let present = room_state.members.members_by_member_id();
+            let absent = removal.iter().filter(|m| !present.contains_key(m)).count();
             return Err(anyhow!(
-                "Safety preflight refused: banning '{}' would remove {} descendants.",
+                "Safety preflight refused: banning '{}' would remove {} descendants \
+                 (not in the room now: {}).",
                 banned_member_id,
-                removal.len().saturating_sub(1)
+                removal.len(),
+                absent
             ));
         }
     }
@@ -11961,6 +12034,61 @@ mod rejoin_member_info_tests {
         rejoin_member_info(state, &owner().verifying_key(), sk, secrets, nickname)
     }
 
+    /// `member set-nickname` shows the new name at once, whoever runs it: the
+    /// update carries a join event exactly when the room would otherwise
+    /// prune the member in the same apply and drop the name.
+    #[test]
+    fn a_nickname_change_stays_in_the_room() {
+        for privacy_mode in [PrivacyMode::Public, PrivacyMode::Private] {
+            check_a_nickname_change_stays(privacy_mode);
+        }
+    }
+
+    fn check_a_nickname_change_stays(privacy_mode: PrivacyMode) {
+        let sk = key(2);
+        let owner_vk = owner().verifying_key();
+        let membership = member(&sk, &owner());
+        let new_record = record(&sk, public("Alice"), &key(3));
+        let update = |state: &ChatRoomStateV1, rejoin: Option<MembersDelta>| {
+            own_record_update(state, &owner_vk, &sk, new_record.clone(), rejoin)
+        };
+        let quiet = empty_room(privacy_mode);
+        let mut idle = quiet.clone();
+        idle.members.members.push(membership.clone());
+        let mut active = idle.clone();
+        // An event, which a private room admits unsealed.
+        let mut joined = message(&sk, "").message;
+        joined.content = RoomMessageBody::join_event();
+        active
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(joined, &sk));
+        let rejoin = MembersDelta::new(vec![membership]);
+
+        for (who, state, rejoin, joins) in [
+            ("pruned", &quiet, Some(rejoin), true),
+            ("about to be pruned", &idle, None, true),
+            ("active", &active, None, false),
+        ] {
+            let (delta, after) = update(state, rejoin).unwrap();
+            let sent = delta.recent_messages.clone().unwrap_or_default();
+            assert_eq!(sent.len(), usize::from(joins), "{who}");
+            assert!(sent
+                .iter()
+                .all(|m| m.message.content == RoomMessageBody::join_event()));
+            // What the contract makes of the update is what we store.
+            let params = ChatRoomParametersV1 { owner: owner_vk };
+            let mut contract = state.clone();
+            contract.apply_delta(state, &params, &Some(delta)).unwrap();
+            assert_eq!(contract, after, "{who}");
+            assert!(room_has_member_key(&after, &owner_vk, &sk.verifying_key()));
+            assert_eq!(after.member_info.canonical(id(&sk)), Some(&new_record));
+        }
+
+        // Someone who cannot rejoin is told, not sent.
+        assert!(update(&quiet, None).is_err());
+    }
+
     /// The reported bug, through the contract's own apply: a member whose
     /// deputy banned someone they invited goes quiet, is pruned, and sends
     /// again. Their nickname, their deputy and the deputy's ban all survive,
@@ -14775,12 +14903,35 @@ mod authorize_send_tests {
             )
             .expect("set_nickname must refuse a signer the room would skip");
         assert!(refusal < squashed.find(".send(client_request)").unwrap());
+        assert!(
+            squashed.contains("&signing_key,authorized_member_info,members_delta,)?;"),
+            "set_nickname must hand the rejoin to own_record_update, or a pruned member \
+             cannot change their nickname"
+        );
         for write in [".update_room_state(", ".update_self_nickname("] {
             assert!(
                 confirmed < at(write),
                 "set_nickname must not call {write} before the node accepts the change"
             );
         }
+    }
+
+    /// A deputy change keeps a present member in the room, and still reaches
+    /// the record the room kept for a pruned one, who has no rejoin here and
+    /// would be refused by `own_record_update`. Pinned by source, since the
+    /// method needs a node.
+    #[test]
+    fn a_deputy_change_keeps_a_present_member_in_the_room() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        let body: String = method_body(&code, "async fn update_own_deputies(")
+            .expect("update_own_deputies is missing from the scanned source")
+            .split_whitespace()
+            .collect();
+        assert!(body.contains(
+            "ifroom_has_member_key(&room_state,room_owner_key,&self_vk){own_record_update("
+        ));
+        assert!(body.contains("}else{ChatRoomStateV1Delta{member_info:"));
     }
 
     /// An invitee the room already bans is refused at accept, with the
@@ -16443,6 +16594,58 @@ mod await_response_tests {
         );
     }
 
+    /// The monitor loop in `subscribe_and_stream` cancels `WebApi::recv()` every
+    /// 500 ms, and the node splits a notification over 512 KiB into chunks that
+    /// can take longer than that to arrive. It must still be delivered, over a
+    /// real `WebApi`: see the comment at that loop for why it is.
+    #[tokio::test]
+    async fn a_chunked_notification_survives_cancelled_reads() {
+        use freenet_stdlib::client_api::streaming::{chunk_response, CHUNK_THRESHOLD};
+        use freenet_stdlib::prelude::{bincode, StateDelta};
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        type HostResult = std::result::Result<HostResponse, ClientError>;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let large: HostResult = Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateNotification {
+                    key: key(),
+                    update: UpdateData::Delta(StateDelta::from(vec![7u8; CHUNK_THRESHOLD + 1])),
+                },
+            ));
+            for chunk in chunk_response(bincode::serialize(&large).unwrap(), 1) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let chunk: HostResult = Ok(chunk);
+                let bytes = bincode::serialize(&chunk).unwrap();
+                ws.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let (ws, _) = connect_async(url).await.unwrap();
+        let mut api = WebApi::start(ws);
+        let mut cancelled = 0;
+        let response = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match tokio::time::timeout(Duration::from_millis(50), api.recv()).await {
+                    Ok(response) => break response.unwrap(),
+                    Err(_) => cancelled += 1,
+                }
+            }
+        })
+        .await
+        .expect("the notification was lost to a cancelled read");
+        assert_eq!(response_kind(&response), "UpdateNotification");
+        assert!(
+            cancelled > 0,
+            "no read was cancelled, so nothing was tested"
+        );
+    }
+
     /// Callers tell a deadline from a node refusal by TYPE, not by message text
     /// (the short-handle lookup does): pin both shapes.
     #[tokio::test(start_paused = true)]
@@ -17397,9 +17600,15 @@ mod provisional_ban_tests {
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
         );
-        let err = ban_preflight(&f.state, owner_id, owner_id, &input, BanSafety::default())
-            .unwrap_err()
-            .to_string();
+        let err = ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &input,
+            BanSafety::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
@@ -17407,7 +17616,14 @@ mod provisional_ban_tests {
         // The full key still names one.
         let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
         assert!(sponsor_preflight(&f.state, owner_id, owner_id, &full).is_ok());
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &full, BanSafety::default()).is_ok());
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &full,
+            BanSafety::default()
+        )
+        .is_ok());
         // Padded full-key input is trimmed before the key check, as the id
         // resolver trims it.
         let padded = format!("  {full}\n");
@@ -17467,14 +17683,14 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let none = BanSafety::default();
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), none).unwrap(),
             id(&f.a)
         );
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.m), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.m), none).unwrap(),
             id(&f.m)
         );
-        assert!(ban_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ", none).is_err());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, "ZZZZZZZZ", none).is_err());
     }
 
     #[test]
@@ -17483,12 +17699,12 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let all = safety(true, true, true);
         // Provisional: all three hold (exact id given, no descendants, no deputy).
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), all).is_ok());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), all).is_ok());
         // A prefix is not an exact id, for either kind.
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.a)[..5],
             safety(true, false, false)
         )
@@ -17497,7 +17713,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.d),
             safety(false, false, true)
         )
@@ -17507,7 +17723,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[0]),
             safety(false, true, false),
         )
@@ -17518,11 +17734,83 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[1]),
             safety(true, true, true)
         )
         .is_ok());
+    }
+
+    /// `m`'s ban under `--require-no-descendants`, by the owner.
+    fn ban_m_without_descendants(f: &Fixture) -> Result<MemberId> {
+        ban_preflight(
+            &f.state,
+            id(&f.owner),
+            &f.params.owner,
+            &short(&f.m),
+            safety(true, true, false),
+        )
+    }
+
+    /// A member pruned for inactivity whose record the room keeps for a ban
+    /// they issued is still in the ban's reach: it voids that ban and keeps
+    /// them out. `members` alone does not show them.
+    #[test]
+    fn require_no_descendants_counts_a_pruned_descendant_kept_as_ban_evidence() {
+        let mut f = fixture();
+        assert!(ban_m_without_descendants(&f).is_ok());
+        f.state.ban_evidence.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&f.owner),
+                invited_by: id(&f.m),
+                member_vk: sk(40).verifying_key(),
+            },
+            &f.m,
+        ));
+        let err = ban_m_without_descendants(&f).unwrap_err().to_string();
+        assert!(err.contains("would remove 1 descendants"), "{err}");
+        assert!(err.contains("not in the room now: 1"), "{err}");
+    }
+
+    /// A descendant another ban already removed loses nothing more, so they do
+    /// not stop a moderator from banning whoever invited them. Goes through
+    /// `apply_delta`, so the evidence is what a real room would hold.
+    #[test]
+    fn require_no_descendants_ignores_a_descendant_already_banned() {
+        let mut f = fixture();
+        let x = sk(40);
+        let join = ChatRoomStateV1Delta {
+            members: Some(MembersDelta::new(vec![AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&f.owner),
+                    invited_by: id(&f.m),
+                    member_vk: x.verifying_key(),
+                },
+                &f.m,
+            )])),
+            recent_messages: Some(vec![msg(&f.owner, &x, 6)]),
+            ..Default::default()
+        };
+        apply(&mut f, join);
+        assert!(ban_m_without_descendants(&f).is_err(), "x is present");
+
+        let ban = user_ban_delta(
+            id(&f.owner),
+            id(&f.d),
+            &f.d,
+            id(&x),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_010),
+        );
+        apply(&mut f, ban);
+        let held: Vec<MemberId> = f
+            .state
+            .ban_evidence
+            .members
+            .iter()
+            .map(|r| r.member.id())
+            .collect();
+        assert_eq!(held, vec![id(&x)], "the room keeps x's record for the ban");
+        ban_m_without_descendants(&f).expect("x is already banned");
     }
 
     #[test]
@@ -17531,7 +17819,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&f.m),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17542,7 +17830,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )
@@ -17562,7 +17850,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17573,7 +17861,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.m),
             BanSafety::default(),
         );
@@ -17582,7 +17870,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )

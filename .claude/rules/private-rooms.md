@@ -233,6 +233,17 @@ client-side, by the affected member, never owner-side. For a private room
 the heal never publishes a plaintext nickname: with no secret at all it
 defers.
 
+Every update runs `post_apply_cleanup`, which prunes a member nothing anchors
+(for a listed member: a recent message or join event, an active DM, or a
+current-version secret). So a repair of a non-owner's record is published only
+for someone in the room (a member or an open one) who survives that cleanup,
+or it would remove them: the UI's heal and the desktop app's
+`outbox::own_record_fix` check it on a copy of the state, whatever the repair
+(first record, key upgrade or reseal).
+A nickname edit in the UI goes through `RoomData::publish_own_record`, which
+adds a join event when the room would otherwise prune the member and drop the
+new name; the desktop app asks a pruned member to send a message first.
+
 ### An invitation older than the room's latest rotation
 
 An invitee whose invitation carries only secrets older than the room's
@@ -345,6 +356,12 @@ plaintext nickname.
 arrives — and emits a standalone `member_info`-only UPDATE delta. The heal is
 skipped under a `--signing-key` override that selects an identity other than
 the room's stored one (the persisted nickname/secrets are not that identity's).
+A non-owner heals only while in the room and only if they survive the cleanup
+that every update triggers, whatever the repair (first record, key upgrade or
+reseal): otherwise the update would remove them, or touch a record kept only as
+ban evidence. For the same reason `set_nickname` and a present member's
+`update_own_deputies` go through `own_record_update`, which adds a join event
+when the room would otherwise prune the member and drop the change.
 Wiring is pinned by `member_info_heal_wiring_pinned` in `cli/src/storage.rs`;
 behaviour by the `heal_*` tests in `cli/src/private_room.rs`.
 

@@ -5065,6 +5065,49 @@ fn open_room(f: &Fixture, held: bool) -> LiveRoom {
     LiveRoom::new(stored)
 }
 
+/// The background record fix is published only for someone in the room who stays in it: the room
+/// prunes a member with no message on every update, this one included, so for them the fix would
+/// be a removal, and a pruned member's record kept as ban evidence needs none.
+#[test]
+fn own_record_fix_is_only_for_someone_the_room_keeps() {
+    let f = Fixture::new();
+    let keyless = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: f.me_id(),
+            version: 3,
+            preferred_nickname: SealedBytes::public(b"Mia".to_vec()),
+            deputies: Vec::new(),
+            kem_public_key: None,
+        },
+        &f.me,
+    );
+    let fixed = |mut state: ChatRoomStateV1| {
+        state.member_info.member_info.push(keyless.clone());
+        let mut stored = f.stored(state);
+        stored.self_authorized_member = Some(admitted(&f));
+        let room = LiveRoom::new(stored);
+        assert_eq!(can_fix_own_record(&room), Ok(()), "premise");
+        own_record_fix(&room).is_some()
+    };
+    let silent = |mut state: ChatRoomStateV1| {
+        let me = f.me_id();
+        let messages = &mut state.recent_messages.messages;
+        messages.retain(|m| m.message.author != me);
+        state
+    };
+    assert!(fixed(public_state(&f)), "a member");
+    assert!(fixed(open_state(&f, true)), "a newcomer the room holds");
+    assert!(!fixed(pruned(&f, public_state(&f))), "pruned");
+    assert!(
+        !fixed(silent(public_state(&f))),
+        "a member about to be pruned"
+    );
+    assert!(
+        !fixed(silent(open_state(&f, true))),
+        "a newcomer about to be pruned"
+    );
+}
+
 /// freenet/river#1218: Export tells a newcomer the room still holds that it waits for a sponsor,
 /// one it pushed out (#975) to send a message first, and a banned one that the room does not
 /// list them, as the web UI and riverctl do.
