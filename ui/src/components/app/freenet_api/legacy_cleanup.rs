@@ -416,7 +416,7 @@ pub(crate) fn note_legacy_data_seen(delegate: &[u8]) {
 /// holds, so neither shares a correlation key with it; and nothing the pass
 /// changes alters what those paths import (a compacted copy merges like the
 /// full one, minus a snapshot a newer kept copy carries).
-async fn wait_for_sweep_reads() -> bool {
+pub(crate) async fn wait_for_sweep_reads() -> bool {
     let mut waited = 0u64;
     let mut idle_for = 0u64;
     while waited < READS_WAIT_MAX_MS {

@@ -3,8 +3,9 @@
 //! Reads (`ListRequest`, `GetRequest`), and the web UI's generation compare-and-swap
 //! (`GetVersionedRequest`, `CasStoreRequest`), which is the only way this app writes its stored
 //! rooms, and the two signing-key requests the web UI sends (`GetPublicKey`, `StoreSigningKey`).
-//! It never stores a room without a generation, deletes, or asks the delegate to sign; what it
-//! stores, and when, is [`super::work`]'s business. Registering the delegate is
+//! It never stores a room without a generation, deletes one, or asks the delegate to sign; what it
+//! stores, and when, is [`super::work`]'s business. The message history ([`super::history`]) uses
+//! the same compare-and-swap, and deletes, for keys of its own. Registering the delegate is
 //! [`super::socket::NodeSocket::register_chat_delegate`]'s, which sends it only on a grant
 //! connection.
 
@@ -181,10 +182,15 @@ pub fn ensure_room_subscription(owner: &VerifyingKey, request_id: u64) -> Client
 }
 
 fn message(msg: &ChatDelegateRequestMsg) -> ClientRequest<'static> {
+    message_to(chat_delegate_key(), msg)
+}
+
+/// A request to the chat delegate `to`: the current one or an earlier one.
+pub(super) fn message_to(to: &DelegateKey, msg: &ChatDelegateRequestMsg) -> ClientRequest<'static> {
     let mut payload = Vec::new();
     ciborium::ser::into_writer(msg, &mut payload).expect("CBOR into a Vec cannot fail");
     ClientRequest::DelegateOp(DelegateRequest::ApplicationMessages {
-        key: chat_delegate_key().clone(),
+        key: to.clone(),
         params: Parameters::from(Vec::<u8>::new()),
         inbound: vec![InboundDelegateMsg::ApplicationMessage(
             ApplicationMessage::new(payload),
@@ -194,10 +200,18 @@ fn message(msg: &ChatDelegateRequestMsg) -> ClientRequest<'static> {
 
 /// The chat delegate's answers in a response, if it is one of the chat delegate's.
 pub fn answers(response: &HostResponse) -> Vec<ChatDelegateResponseMsg> {
+    answers_from(chat_delegate_key(), response)
+}
+
+/// The answers in a response of the chat delegate `from`.
+pub(super) fn answers_from(
+    from: &DelegateKey,
+    response: &HostResponse,
+) -> Vec<ChatDelegateResponseMsg> {
     let HostResponse::DelegateResponse { key, values } = response else {
         return Vec::new();
     };
-    if key != chat_delegate_key() {
+    if key != from {
         return Vec::new();
     }
     values

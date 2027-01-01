@@ -2,6 +2,10 @@ pub mod chat_delegate;
 pub mod crypto_values;
 #[cfg(feature = "ecies")]
 pub mod ecies;
+/// The message history kept on the user's own node. Gated on the `history`
+/// feature (client crates only), so the WASM builds keep byte-identical WASM.
+#[cfg(feature = "history")]
+pub mod history;
 /// An invitation to a room as the web UI encodes it, for clients other than the
 /// web UI. Gated on the `invitation` feature (client crates only), so the WASM
 /// builds keep byte-identical WASM.

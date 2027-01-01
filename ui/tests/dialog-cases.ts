@@ -36,6 +36,15 @@ async function openDm(page: Page) {
 
 export const DIALOG_CASES: DialogCase[] = [
   {
+    name: "message history",
+    room: "Team Chat Room",
+    open: async (p) => {
+      await p.getByTestId("message-history-button").click();
+      await expect(p.getByTestId("message-history-item").first()).toBeVisible();
+    },
+    title: (p) => p.getByRole("heading", { name: "Message history", exact: true }),
+  },
+  {
     name: "mentions and replies",
     open: async (p) => {
       await callRiverTest(p, "deliverMention", "Team Chat Room", "for the dialog");

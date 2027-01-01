@@ -2459,6 +2459,8 @@ pub(super) struct Outbox {
     /// Rooms being created or joined. Kept here so they outlive a connection and a session
     /// as what was sent does.
     pub work: super::work::Work,
+    /// Where the messages seen are saved. Set as a session starts.
+    pub history: Option<super::history::History>,
     clock: Clock,
     /// By room, the entries sent on this connection whose answer has not come, oldest first,
     /// with when each was sent. An answer names only the contract, so it is the oldest one's.
@@ -2505,6 +2507,7 @@ impl Default for Outbox {
             next: 0,
             waiting: Vec::new(),
             work: Default::default(),
+            history: None,
             clock: Box::new(crate::signed_time::now),
             owed: HashMap::new(),
             reconnect: false,

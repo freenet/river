@@ -34,6 +34,7 @@ Rule files in `.claude/rules/` load automatically only when you open a matching 
 | Change room history or DM thread scrolling | `history-scrolling.md` |
 | Edit `common/src/room_state/` or `contracts/room-contract/` | `merge-laws.md`, `contract-summary-determinism.md` |
 | Touch direct messages | `direct-messages.md` |
+| Touch the saved message history, or add a kind of write to the chat delegate | `message-history.md` |
 | Touch private rooms, secrets or `member_info` | `private-rooms.md` |
 | Change anything under `common/`, `contracts/`, `delegates/`, or root `Cargo.toml`/`Cargo.lock` | `delegate-migration.md` |
 | Change how clients follow a room to a new contract key | `contract-upgrade.md` |

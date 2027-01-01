@@ -277,6 +277,52 @@ pub fn tagged(name: &str, tag: Option<&str>) -> String {
     }
 }
 
+/// The tags for a list whose authors may have left the room or changed their
+/// names (the saved message history), by id and name. `people` are the room's
+/// current members and the authors of what is listed, each with a name they
+/// chose. A person's own names never collide with each other.
+pub fn tags_by_name<'a, K: Copy + Eq + Hash>(
+    people: impl IntoIterator<Item = (K, &'a str)>,
+    id_text: impl Fn(K) -> String,
+) -> HashMap<(K, &'a str), String> {
+    let mut looks: Vec<(K, bool, [Option<String>; 2])> = Vec::new();
+    let mut of_person: HashMap<K, Vec<usize>> = HashMap::new();
+    let mut at: HashMap<(K, &'a str), usize> = HashMap::new();
+    for (id, name) in people {
+        if at.contains_key(&(id, name)) {
+            continue;
+        }
+        let folds = fold_name(name);
+        let own = of_person.entry(id).or_default();
+        let same = own
+            .iter()
+            .copied()
+            .find(|&i| folds_collide(&looks[i].2, &folds));
+        let i = match same {
+            Some(i) => {
+                looks[i].1 |= looks_tagged(name);
+                i
+            }
+            None => {
+                looks.push((id, looks_tagged(name), folds));
+                own.push(looks.len() - 1);
+                looks.len() - 1
+            }
+        };
+        at.insert((id, name), i);
+    }
+    let tags = NameTags::from_folded(
+        looks
+            .iter()
+            .enumerate()
+            .map(|(i, (_, tagged, folds))| (i, *tagged, folds.clone())),
+        |i| id_text(looks[i].0),
+    );
+    at.into_iter()
+        .filter_map(|(person, i)| Some((person, tags.get(i)?.to_owned())))
+        .collect()
+}
+
 /// Both comparison folds of `name` ([`comparison_folds`]), `None` for one
 /// that is empty. A name whose first fold is `None` matches nothing.
 pub fn fold_name(name: &str) -> [Option<String>; 2] {
@@ -1001,6 +1047,9 @@ mod tests {
             // 78-79 the bare name the mention is written with, which carries no tag (a mention
             // is a wire value); the popup shows the tag as the candidate's description.
             ("mention.rs", 2),
+            // The name saved with a message, which `tag_history` tags, and the members' names it
+            // is compared with.
+            ("message_history.rs", 2),
             // The nickname editor and the create and join form (925-932, 1883-2201, 2242-2650),
             // the same form asking for another nickname for a join (`rejoin`), and 1400 the reply
             // wire measure, which measures what is sent (the bare name).

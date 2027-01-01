@@ -350,29 +350,44 @@ pub(crate) trait RiverDelegateChannel {
 /// markers make the next page load retry it.
 pub(crate) struct NodeDelegateChannel;
 
+/// Await one request's answer.
+async fn answer_to(
+    pending: chat_delegate::PendingDelegateRequest,
+) -> Result<Option<ChatDelegateResponseMsg>, String> {
+    match chat_delegate::await_delegate_response_outcome(pending).await {
+        DelegateAwaitOutcome::Response(resp) => Ok(Some(resp)),
+        // Timeout: the delegate never answered. Silence, NOT absence.
+        DelegateAwaitOutcome::TimedOut => Ok(None),
+        // Cancelled: our waiter was displaced by a concurrent request for
+        // the same correlation key (the hand-rolled sweep). Not an answer
+        // about the data at all: surface as a transport fault so the
+        // driver records Unresponsive and a later run retries.
+        DelegateAwaitOutcome::Cancelled => {
+            Err("delegate response waiter was displaced by a concurrent request".to_string())
+        }
+    }
+}
+
 impl RiverDelegateChannel for NodeDelegateChannel {
     async fn request(
         &self,
         target: &DelegateKey,
         request: ChatDelegateRequestMsg,
     ) -> Result<Option<ChatDelegateResponseMsg>, String> {
-        let pending = if chat_delegate::is_current_delegate_key(target) {
-            chat_delegate::enqueue_delegate_request(request).await?
-        } else {
-            chat_delegate::enqueue_delegate_request_to(target.clone(), request).await?
-        };
-        match chat_delegate::await_delegate_response_outcome(pending).await {
-            DelegateAwaitOutcome::Response(resp) => Ok(Some(resp)),
-            // Timeout: the delegate never answered. Silence, NOT absence.
-            DelegateAwaitOutcome::TimedOut => Ok(None),
-            // Cancelled: our waiter was displaced by a concurrent request for
-            // the same correlation key (the hand-rolled sweep). Not an answer
-            // about the data at all — surface as a transport fault so the
-            // driver records Unresponsive and a later run retries.
-            DelegateAwaitOutcome::Cancelled => {
-                Err("delegate response waiter was displaced by a concurrent request".to_string())
-            }
+        use crate::message_history::{make_room, send_before_history};
+        if !chat_delegate::is_current_delegate_key(target) {
+            let pending = chat_delegate::enqueue_delegate_request_to(target.clone(), request);
+            return answer_to(pending.await?).await;
         }
+        send_before_history(
+            request,
+            async |request| {
+                answer_to(chat_delegate::enqueue_delegate_request(request).await?).await
+            },
+            |answer| answer.as_ref().ok()?.as_ref(),
+            make_room,
+        )
+        .await
     }
 
     /// Enqueue every request SEQUENTIALLY, then await the replies together.
@@ -783,7 +798,9 @@ pub(crate) fn candidate_keys(listed: &[ChatDelegateKey]) -> Vec<Vec<u8>> {
     let mut keys: Vec<Vec<u8>> = vec![ROOMS_META_KEY.to_vec()];
     for k in listed {
         let b = k.as_bytes();
-        if is_migration_bookkeeping_key(b) {
+        // Saved messages are up to 32 MiB that nothing here needs:
+        // `message_history::carry_over` moves them, after the walk.
+        if is_migration_bookkeeping_key(b) || river_core::history::is_history_key(b) {
             continue;
         }
         if !keys.iter().any(|existing| existing == b) {
@@ -3742,6 +3759,28 @@ mod tests {
     }
 
     // ---------------- classification ----------------
+
+    /// Saved messages are up to 32 MiB: the walk must not download them. A
+    /// build without this rule reads them and ignores them (`Unrecognized`).
+    #[test]
+    fn the_walk_never_fetches_message_history() {
+        let key = |k: &[u8]| ChatDelegateKey::new(k.to_vec());
+        let listed = [
+            key(b"history:index"),
+            key(b"history:tail:abc"),
+            key(b"outbound_dms"),
+            key(b"history:chunk:abc:def"),
+            key(b"some_future_key"),
+        ];
+        let asked = candidate_keys(&listed);
+        assert!(!asked.iter().any(|k| river_core::history::is_history_key(k)));
+        assert!(asked.contains(&b"outbound_dms".to_vec()));
+        assert!(asked.contains(&b"some_future_key".to_vec()));
+        assert!(matches!(
+            classify_recovered(b"history:index", b"anything"),
+            RecoveredItem::Unrecognized
+        ));
+    }
 
     #[test]
     fn classify_recovered_maps_each_key_family() {

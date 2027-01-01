@@ -573,6 +573,12 @@ impl RiverApp {
         self
     }
 
+    /// Read the saved messages for the Message history dialog through `host`.
+    pub fn with_history(mut self, host: Box<dyn chat::message_history::HistoryHost>) -> Self {
+        self.chat.history.set_host(host);
+        self
+    }
+
     /// Offer "Diagnostics" in Settings, backed by `host` (the desktop shell's log file).
     pub fn with_log(mut self, host: std::sync::Arc<dyn chat::LogHost>) -> Self {
         self.chat.diagnostics = Some(chat::DiagnosticsUi::new(host));
@@ -3280,6 +3286,19 @@ pub const SCENES: &[Scene] = &[
     }),
     ("chat-discover-narrow", |s| {
         discover_scene(s, DiscoverScene::List)
+    }),
+    // The messages saved on this computer: the newest of them, a search, and the narrow window.
+    ("chat-history", |s| {
+        connect(s);
+        chat::message_history::example(&mut s.chat, "");
+    }),
+    ("chat-history-search", |s| {
+        connect(s);
+        chat::message_history::example(&mut s.chat, "steps");
+    }),
+    ("chat-history-narrow", |s| {
+        connect(s);
+        chat::message_history::example(&mut s.chat, "");
     }),
     // The quick switcher (Ctrl+K): a blank box lists rooms with unread first, then the open
     // room's members; typing narrows it; a query nothing matches says so.
