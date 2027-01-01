@@ -97,7 +97,7 @@ excluded)` is the single source of truth for the wraps and v2 blobs the owner
 emits, at room creation, at every rotation and at every back-fill. The UI
 (`RoomData::rotate_secret`, room creation, `generate_missing_member_secrets`),
 the chat delegate (`handle_contract_notification`: a rotation when the member
-set changed, `backfill` when it did not) and riverctl all call it, and its
+set changed or the last rotation is not in the room yet, `backfill` otherwise) and riverctl all call it, and its
 records are deterministic in their inputs, so the UI and the delegate emit
 **byte-identical** records. Convergence depends on this: if two paths drift,
 concurrent rotation produces different records for one (member, version) and
@@ -394,8 +394,9 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   remove the rotation. A room whose owner uses only riverctl, or never
   updates, rotates only on a ban or a manual rotation.
 - The cache also holds the version the delegate rotated to. Until the room
-  shows it, each notification sends that rotation again, so a lost UPDATE
-  does not leave a removed member reading.
+  shows it, each notification sends that rotation again. So after a lost
+  UPDATE a removed member can read on only until the rotation sent at a later
+  change of the room lands; the message that triggers it is still readable.
 - Signatures are still Ed25519 only (hybrid signatures are a separate, later
   piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
   Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the

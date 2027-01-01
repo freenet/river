@@ -1489,6 +1489,7 @@ fn banning_a_deputy_removes_its_invitee_too_and_rotates_the_secret() {
 #[test]
 fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let (mut store, n, room) = rotation_fixture();
+    let private = n.clone();
     // Re-state the notification as a public room.
     let mut state: ChatRoomStateV1 = ciborium::from_reader(n.new_state.as_ref()).unwrap();
     let mut config = state.configuration.configuration.clone();
@@ -1516,6 +1517,11 @@ fn a_refused_member_set_write_for_a_public_room_is_not_an_error() {
     let out = handle_contract_notification(&mut healthy, n.clone()).unwrap();
     assert!(out.is_empty());
     assert!(healthy.map.contains_key(&secret_keys::member_set(&room)));
+    // Nothing is owed if the room then turns private with the same members.
+    let out = handle_contract_notification(&mut healthy, private).unwrap();
+    assert!(sent_secrets(&out)
+        .iter()
+        .all(|s| s.current_version.is_none() && s.new_versions.is_empty()));
 
     store.refuse_prefixes = vec![secret_keys::member_set(&room)];
     let out = handle_contract_notification(&mut store, n).unwrap();
