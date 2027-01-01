@@ -2645,15 +2645,17 @@ fn rejoin_preferred_nickname(
 /// for inactivity (see [`ApiClient::build_rejoin_delta`]).
 ///
 /// Usually the prune dropped their record too, and this signs a first one with
-/// the stored nickname. But the room keeps the record of a pruned member a
-/// stored ban names, or whose invitee one names, and bans by that member's
-/// deputies count only through its `deputies`. That record is the member's
-/// last signed word, perhaps from another device, so it goes back as it is. It
-/// is re-signed, one version up with its deputies, only to add our
-/// post-quantum key or to replace a nickname that is the placeholder, is over
-/// the room's limit, or is not sealed as the room's privacy mode asks. Never
-/// sign a different record at the kept version: the greater signature digest
-/// would decide which of the two the room keeps.
+/// the stored nickname. But the room keeps the record of a pruned member while
+/// a stored ban not signed by the owner was issued by, or targets, them or
+/// someone below them in the invite tree, and bans by that member's deputies
+/// count only through its `deputies`. That record is the member's last signed
+/// word, perhaps from another device, so it goes back as it is. It is
+/// re-signed, one version up with its deputies, only to add our post-quantum
+/// key or to replace a nickname that is the public placeholder, is over the
+/// room's limit, or is not sealed as the room's privacy mode asks (a sealed
+/// placeholder is left to `placeholder_nickname_reseal`). Never sign a
+/// different record at the kept version: the greater signature digest would
+/// decide which of the two the room keeps.
 fn rejoin_member_info(
     room_state: &ChatRoomStateV1,
     owner_vk: &VerifyingKey,
@@ -12094,6 +12096,27 @@ mod rejoin_member_info_tests {
                 ..old
             }
         );
+    }
+
+    /// A fetched state may hold two records for us. Re-signing starts from the
+    /// one that wins, so a deputy the member revoked does not come back.
+    #[test]
+    fn resigning_does_not_bring_back_a_revoked_deputy() {
+        let (me, deputy) = (key(10), key(2));
+        let grant = record(&me, public("Member"), &deputy);
+        let mut revoke = grant.member_info.clone();
+        revoke.version = 4;
+        revoke.deputies.clear();
+        let revoke = AuthorizedMemberInfo::new_with_member_key(revoke, &me);
+        for records in [
+            vec![grant.clone(), revoke.clone()],
+            vec![revoke.clone(), grant.clone()],
+        ] {
+            let mut state = empty_room(PrivacyMode::Public);
+            state.member_info.member_info = records;
+            let info = rejoin_info(&state, &me, &HashMap::new(), Some("Alice")).member_info;
+            assert_eq!((info.version, info.deputies), (5, vec![]));
+        }
     }
 
     /// The usual prune leaves no record: start again with the stored nickname.

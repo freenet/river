@@ -2344,18 +2344,11 @@ mod tests {
     fn rejoin_nickname_wiring_pinned() {
         let api_src = include_str!("api.rs");
         assert!(
-            api_src.contains("rejoin_preferred_nickname("),
-            "build_rejoin_delta must route the rejoin nickname through \
-             `rejoin_preferred_nickname` (which seals for private rooms and \
-             clamps to max_nickname_size). Do NOT inline an unconditional \
-             public placeholder, or a private-room nickname could leak / an \
-             over-long nickname could be signed."
-        );
-        assert!(
             api_src.contains("let authorized_info = rejoin_member_info("),
             "build_rejoin_delta must take its record from `rejoin_member_info`, \
              which keeps the deputies and nickname of a record the room kept \
-             for a pruned member."
+             for a pruned member, and never signs a private-room nickname in \
+             the clear or one over max_nickname_size."
         );
         assert!(
             api_src.contains("update_self_nickname(&room_owner_vk, nickname)"),
