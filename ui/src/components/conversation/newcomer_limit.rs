@@ -230,11 +230,38 @@ pub(crate) fn edit_warning(
     }
 }
 
+/// What this device has signed, or is signing, that the room does not hold yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingOwn {
+    /// Each record in the order made, `true` for a visible text message.
+    pub(crate) records: Vec<bool>,
+    /// The messages its deletes remove: the conversation hides them already.
+    pub(crate) deleting: HashSet<MessageId>,
+}
+
+impl PendingOwn {
+    pub(super) fn read(
+        outbox: &super::outbox::Outbox,
+        room: &VerifyingKey,
+        author: &VerifyingKey,
+    ) -> Self {
+        Self {
+            records: outbox.pending_records(room, author),
+            deleting: deletes_and_edits(&outbox.pending_effects(room, author)).0,
+        }
+    }
+}
+
+/// `me`'s records as the room will hold them once `pending` lands: those in
+/// `messages`, oldest first by the room's own order, then the pending ones,
+/// trimmed to the newest `allowance` as the room trims them. What the pending
+/// records push out is already lost, so no later action is blamed for it. Each is
+/// `true` when it is a visible text message, which one being deleted is not.
 pub(crate) fn own_eviction_of(
     allowance: usize,
     messages: &MessagesV1,
     me: MemberId,
-    pending: &[bool],
+    pending: &PendingOwn,
 ) -> NewcomerEviction {
     let mut held: Vec<_> = messages
         .messages
@@ -242,7 +269,7 @@ pub(crate) fn own_eviction_of(
         .filter(|m| m.message.author == me)
         .collect();
     held.sort_by_key(|m| m.order_key());
-    let mut records = Vec::with_capacity(held.len() + pending.len());
+    let mut records = Vec::with_capacity(held.len() + pending.records.len());
     let mut key_indices = HashMap::new();
     for (idx, m) in held.into_iter().enumerate() {
         let id = m.id();
@@ -250,13 +277,23 @@ pub(crate) fn own_eviction_of(
         // trigger eviction warnings. The room keeps none by a newcomer.
         let visible = !m.message.content.is_action()
             && !m.message.content.is_event()
-            && !messages.is_deleted(&id);
+            && !messages.is_deleted(&id)
+            && !pending.deleting.contains(&id);
         if visible {
             key_indices.insert(id, idx);
         }
         records.push(visible);
     }
-    records.extend_from_slice(pending);
+    records.extend_from_slice(&pending.records);
+    let trimmed = records.len().saturating_sub(allowance);
+    records.drain(..trimmed);
+    key_indices.retain(|_, idx| match idx.checked_sub(trimmed) {
+        Some(kept) => {
+            *idx = kept;
+            true
+        }
+        None => false,
+    });
     NewcomerEviction {
         allowance,
         records,
@@ -278,13 +315,6 @@ pub(crate) fn send_would_drop(allowance: usize, records: &[bool]) -> bool {
     records_would_drop(allowance, records, 1)
 }
 
-/// `me`'s records in `messages`, oldest first by the room's own order, each
-/// `true` when it is a visible text message, then `pending` (records signed or
-/// being signed here that the room does not hold yet, in the order made).
-pub(crate) fn own_records(messages: &MessagesV1, me: MemberId, pending: &[bool]) -> Vec<bool> {
-    own_eviction_of(0, messages, me, pending).records
-}
-
 /// For a provisional newcomer who can currently participate in `room_data`,
 /// their allowance, held records, and held message indices including pending
 /// outbox records for this device.
@@ -302,8 +332,8 @@ pub(super) fn provisional_records(
     let allowance_now = allowance(&room_data.room_state.configuration.configuration)?;
     let me = room_data.self_member_id()?;
     let pending = match (outbox, room_data.self_verifying_key()) {
-        (Some(outbox), Some(author)) => outbox.pending_records(room_key, &author),
-        _ => Vec::new(),
+        (Some(outbox), Some(author)) => PendingOwn::read(outbox, room_key, &author),
+        _ => PendingOwn::default(),
     };
     Some(own_eviction_of(
         allowance_now,
@@ -530,17 +560,18 @@ pub(super) fn NewcomerLimitNotice(room: VerifyingKey) -> Element {
                 // Records signed here but not applied yet count too: the room
                 // sees them before the next send.
                 let pending = match (OUTBOX.try_read(), r.self_verifying_key()) {
-                    (Ok(outbox), Some(author)) => outbox.pending_records(&room, &author),
+                    (Ok(outbox), Some(author)) => PendingOwn::read(&outbox, &room, &author),
                     (Err(_), _) => {
                         // Contended: render without them and come back.
                         crate::util::signal_guard::schedule_nudge();
-                        Vec::new()
+                        PendingOwn::default()
                     }
-                    (Ok(_), None) => Vec::new(),
+                    (Ok(_), None) => PendingOwn::default(),
                 };
                 let would_drop = match (allowance_now, r.self_member_id()) {
                     (Some(allowance), Some(me)) => {
-                        send_would_drop(allowance, &own_records(messages, me, &pending))
+                        let eviction = own_eviction_of(allowance, messages, me, &pending);
+                        send_would_drop(eviction.allowance, &eviction.records)
                     }
                     _ => false,
                 };
@@ -651,6 +682,18 @@ mod tests {
 
     fn id(n: i64) -> MessageId {
         MessageId(FastHash(n))
+    }
+
+    fn pending(records: &[bool]) -> PendingOwn {
+        PendingOwn {
+            records: records.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// The author's records in a room that keeps 2 of them.
+    fn own_records(messages: &MessagesV1, me: MemberId, records: &[bool]) -> Vec<bool> {
+        own_eviction_of(2, messages, me, &pending(records)).records
     }
 
     fn own(ids: &[i64]) -> Vec<OwnMessage> {
@@ -887,6 +930,105 @@ mod tests {
         }
     }
 
+    /// The records a warning is worked out from, with entries still in the outbox:
+    /// `held` is what the room holds, `pending` what is being signed, `deletes` the
+    /// held messages (by index) the pending deletes remove. The desktop app runs the
+    /// same cases through its own outbox.
+    #[test]
+    fn the_shared_pending_vectors_hold_here() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let flags = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
+        let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
+        let cases = v["pending_cases"].as_array().unwrap();
+        assert!(cases.len() >= 6, "pending_cases went vacuous");
+        for c in cases {
+            let allowance = c["allowance"].as_u64().unwrap() as usize;
+            let held: Vec<_> = flags(c["held"].as_str().unwrap())
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let body = if text {
+                        RoomMessageBody::public(format!("m{i}"))
+                    } else {
+                        RoomMessageBody::reaction(id(1), "x".into())
+                    };
+                    message_with(&sk, me, i as i64 + 1, body)
+                })
+                .collect();
+            let deleting = c["deletes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| held[i.as_u64().unwrap() as usize].id())
+                .collect();
+            let messages = MessagesV1 {
+                messages: held,
+                ..Default::default()
+            };
+            let pending = PendingOwn {
+                records: flags(c["pending"].as_str().unwrap()),
+                deleting,
+            };
+            let ev = own_eviction_of(allowance, &messages, me, &pending);
+            assert_eq!(ev.records, flags(c["records"].as_str().unwrap()), "{c}");
+            assert_eq!(
+                send_would_drop(allowance, &ev.records),
+                c["warn"].as_bool().unwrap(),
+                "{c}"
+            );
+        }
+    }
+
+    /// A message a pending send pushes out is not blamed on an edit or a delete, and
+    /// the ones that stay are still found at their new places.
+    #[test]
+    fn held_messages_keep_their_places_when_pending_ones_push_the_oldest_out() {
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let (first, second) = (message(&sk, me, 1, "first"), message(&sk, me, 2, "second"));
+        let messages = MessagesV1 {
+            messages: vec![first.clone(), second.clone()],
+            ..Default::default()
+        };
+        let ev = own_eviction_of(2, &messages, me, &pending(&[true]));
+        assert_eq!(ev.records, vec![true, true]);
+        assert_eq!(ev.key_indices, HashMap::from([(second.id(), 0)]));
+        assert_eq!(ev.edit_warning(&second.id()), Some(EDIT_SELF_WARNING));
+        assert_eq!(ev.delete_warning(&second.id()), None);
+    }
+
+    /// The outbox's pending delete reaches the warning: its target is hidden already.
+    #[test]
+    fn a_pending_delete_in_the_outbox_marks_its_target() {
+        use super::super::outbox::{Outbox, PendingEffect, PendingKind};
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let me = MemberId::from(&sk.verifying_key());
+        let room_vk = SigningKey::from_bytes(&[9u8; 32]).verifying_key();
+        let held = message(&sk, me, 1, "going");
+        let delete = message_with(&sk, me, 2, RoomMessageBody::delete(held.id())).message;
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(&delete, &mut bytes).unwrap();
+        let mut outbox = Outbox::default();
+        outbox.enqueue(
+            room_vk,
+            PendingKind::Action {
+                label: "delete",
+                effects: vec![PendingEffect::Delete { target: held.id() }],
+            },
+            sk.verifying_key(),
+            vec![(delete, bytes)],
+        );
+        let messages = MessagesV1 {
+            messages: vec![held],
+            ..Default::default()
+        };
+        let pending = PendingOwn::read(&outbox, &room_vk, &sk.verifying_key());
+        let ev = own_eviction_of(2, &messages, me, &pending);
+        assert_eq!(ev.records, vec![false, false]);
+        assert!(!send_would_drop(2, &ev.records), "nothing visible to lose");
+    }
+
     #[test]
     fn reaction_picker_banner_distinguishes_swap_only_from_change_or_remove() {
         // No existing reaction on the message: reacting adds 1 record.
@@ -924,7 +1066,7 @@ mod tests {
             messages: vec![joined, only.clone()],
             ..Default::default()
         };
-        let ev_event = own_eviction_of(2, &with_event, me, &[]);
+        let ev_event = own_eviction_of(2, &with_event, me, &pending(&[]));
         assert_eq!(ev_event.records, vec![false, true]);
         assert!(!send_would_drop(ev_event.allowance, &ev_event.records));
         assert_eq!(ev_event.delete_warning(&only.id()), None);
@@ -936,7 +1078,7 @@ mod tests {
             messages: vec![first.clone(), second.clone()],
             ..Default::default()
         };
-        let ev = own_eviction_of(2, &messages, me, &[]);
+        let ev = own_eviction_of(2, &messages, me, &pending(&[]));
         assert_eq!(ev.records, vec![true, true]);
         // Deleting the oldest (first) leaves [second, delete_record]: second stays visible.
         assert_eq!(ev.delete_warning(&first.id()), None);
@@ -1088,8 +1230,8 @@ mod tests {
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        assert!(prod.contains("outbox.pending_records(&room,&author)"));
-        assert!(prod.contains("own_records(messages,me,&pending)"));
+        assert!(prod.contains("PendingOwn::read(&outbox,&room,&author)"));
+        assert!(prod.contains("own_eviction_of(allowance,messages,me,&pending)"));
     }
 
     /// The outbox reports a signing entry's records, and only the author's.

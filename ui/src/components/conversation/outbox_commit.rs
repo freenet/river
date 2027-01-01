@@ -434,11 +434,14 @@ fn apply_entry_to(
     // The room skips (does not reject) a message it does not admit (a banned
     // or pruned author, a cap), so an apply without error may still have
     // added nothing. Actions are messages too, so this holds for every kind.
+    // The entry's last message decides: in a room that keeps one message of a
+    // newcomer, a reaction swap's new reaction pushes its own removal out, and the
+    // room shows what the user chose.
     let held = &room_data.room_state.recent_messages.messages;
     if !entry
         .message_ids()
-        .iter()
-        .all(|id| held.iter().any(|m| m.id() == *id))
+        .last()
+        .is_none_or(|id| held.iter().any(|m| m.id() == *id))
     {
         return Err("the room did not admit the message".to_string());
     }
@@ -601,6 +604,71 @@ mod tests {
             .reactions(&target)
             .is_none_or(|r| !r.contains_key("👍")));
         assert!(messages.display_messages().all(|m| m.id() != target));
+    }
+
+    /// Where the room keeps one message, a reaction swap commits with its new
+    /// reaction alone. One whose new reaction is not kept is refused whole.
+    #[test]
+    fn a_reaction_swap_commits_when_only_its_new_reaction_is_kept() {
+        use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+        let room = owner_sk().verifying_key();
+        let target =
+            river_core::room_state::message::MessageId(freenet_scaffold::util::FastHash(7));
+        for (remove_ms, add_ms, commits) in [(1, 2, true), (2, 1, false)] {
+            let mut room_data = crate::room_data::test_minimal_room_data(room);
+            room_data.room_state.configuration = AuthorizedConfigurationV1::new(
+                Configuration {
+                    max_recent_messages: 1,
+                    ..Default::default()
+                },
+                &owner_sk(),
+            );
+            let message = |content: RoomMessageBody, ms: u64| {
+                let message = MessageV1 {
+                    room_owner: MemberId::from(&room),
+                    author: MemberId::from(&owner_sk().verifying_key()),
+                    content,
+                    time: (SystemTime::now() - Duration::from_secs(30) + Duration::from_millis(ms))
+                        .into(),
+                };
+                let mut bytes = Vec::new();
+                ciborium::ser::into_writer(&message, &mut bytes).unwrap();
+                (message, bytes)
+            };
+            let mut outbox = Outbox::default();
+            let (id, work) = outbox.enqueue(
+                room,
+                PendingKind::Action {
+                    label: "reaction",
+                    effects: vec![],
+                },
+                owner_sk().verifying_key(),
+                vec![
+                    message(
+                        RoomMessageBody::remove_reaction(target.clone(), "a".into()),
+                        remove_ms * 1000,
+                    ),
+                    message(
+                        RoomMessageBody::reaction(target.clone(), "b".into()),
+                        add_ms * 1000,
+                    ),
+                ],
+            );
+            for (i, bytes) in work {
+                outbox.record_signature(&room, id, i, owner_sk().sign(&bytes));
+            }
+            let entry = outbox.take_ready(&room).pop().unwrap();
+            assert_eq!(apply_entry(&mut room_data, &entry).is_ok(), commits);
+            let held: Vec<_> = room_data
+                .room_state
+                .recent_messages
+                .messages
+                .iter()
+                .map(|m| m.id())
+                .collect();
+            let new_reaction = entry.message_ids().pop();
+            assert_eq!(held, Vec::from_iter(new_reaction.filter(|_| commits)));
+        }
     }
 
     /// An action the room does not admit is reported, so the user is told

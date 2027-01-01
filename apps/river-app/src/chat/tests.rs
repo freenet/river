@@ -12190,6 +12190,32 @@ fn a_refused_sponsorship_offers_to_sponsor_again() {
     assert_eq!(sent(&mut rt), [Action::Sponsor { target: id }]);
 }
 
+/// One that Retry cannot send again is no control, in the marker or in the waiting list: both
+/// say so, and name the way to try again.
+#[test]
+fn an_unconfirmed_sponsorship_is_not_offered_again() {
+    let (mut rt, id) = with_newcomer(super::model::NewcomerMark::Sponsoring(
+        super::model::Pending {
+            entry: 4,
+            failed: Some("Freenet never answered it.".into()),
+            retry: false,
+        },
+    ));
+    assert!(shows(&rt, super::newcomer_sponsor::NOT_CONFIRMED));
+    assert!(shows(&rt, "Not confirmed"));
+    assert!(!shows(&rt, "NEW · SPONSOR AGAIN"));
+    assert!(!shows(&rt, super::newcomer_sponsor::SENDING));
+    for place in ["member", "waiting"] {
+        let key = format!("newcomer-mark-{place}-{id}");
+        let help = element(&rt, &key).help.unwrap();
+        assert!(help.contains("Freenet never answered it."), "{help}");
+        assert!(help.ends_with("dismiss its notice first."), "{help}");
+        press(&mut rt, &key);
+    }
+    rt.state.chat.sponsor(id);
+    assert!(sent(&mut rt).is_empty());
+}
+
 /// The accessibility node keyed `key` in `tree`, with the names of the nodes above it.
 fn a11y_node<'a>(
     tree: &'a serde_json::Value,
@@ -12445,6 +12471,7 @@ fn newcomer_reaction_and_delete_surfaces_warn_before_eviction() {
             .collect();
         (mine[0].clone(), mine[1].clone())
     };
+    assert!(rt.find("newcomer-send-warning").is_some());
     // Open picker on first_mine: banner warns that reacting will remove oldest message.
     rt.update(|s, _| s.chat.picker = Some(first_mine.clone()));
     redraw_now(&mut rt);
@@ -12462,6 +12489,8 @@ fn newcomer_reaction_and_delete_surfaces_warn_before_eviction() {
     redraw_now(&mut rt);
     settle(&mut rt);
     assert!(!shows(&rt, crate::rooms::outbox::DELETE_WARNING));
+    // Nothing can be sent while that is asked, so a send's warning is not shown either.
+    assert!(rt.find("newcomer-send-warning").is_none());
 
     // Deleting the newer of two held messages adds a delete record that evicts the older one too!
     rt.update(|s, _| s.chat.ask_delete(&second_mine));

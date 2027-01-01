@@ -30,6 +30,9 @@ pub const WAITING_SPONSOR_TOOLTIP: &str = "New member: joined without an invitat
 /// What the marker shows while a sponsorship is on its way: short, so the name beside it keeps
 /// its width.
 pub const SENDING: &str = "NEW · SENDING…";
+/// What the marker shows once a sponsorship was sent and the room does not show it: River does
+/// not send it again by itself, and dismissing its notice makes the marker a control again.
+pub const NOT_CONFIRMED: &str = "NEW · NOT CONFIRMED";
 
 /// What a marker says when the room is too full to sponsor anyone.
 pub fn nearly_full_tooltip(held: usize, max: usize) -> String {
@@ -53,6 +56,12 @@ fn words(n: &Newcomer) -> (String, String) {
                 format!("Sponsoring {}", n.name),
                 format!("Sponsoring {}", n.name),
             ),
+            Some(why) if !p.retry => {
+                let t = format!(
+                    "Sponsorship not confirmed. {why} To try again, dismiss its notice first."
+                );
+                (t, format!("Sponsorship of {} not confirmed. {why}", n.name))
+            }
             Some(why) => {
                 let t = format!("Not sponsored yet. {why} Click to try again.");
                 (t.clone(), format!("Sponsor {} again. {why}", n.name))
@@ -65,7 +74,7 @@ fn words(n: &Newcomer) -> (String, String) {
 fn actionable(mark: &NewcomerMark) -> bool {
     match mark {
         NewcomerMark::Sponsor => true,
-        NewcomerMark::Sponsoring(p) => p.failed.is_some(),
+        NewcomerMark::Sponsoring(p) => p.failed.is_some() && p.retry,
         NewcomerMark::Inert | NewcomerMark::NearlyFull { .. } => false,
     }
 }
@@ -114,9 +123,14 @@ pub fn marker(room: &Room, full_id: i64, place: &str, p: &Palette) -> Option<El>
                     p.accent,
                 ))
         }
-        NewcomerMark::Sponsoring(_) => {
+        NewcomerMark::Sponsoring(q) => {
+            let text = if q.failed.is_some() {
+                NOT_CONFIRMED
+            } else {
+                SENDING
+            };
             base.border(1.0, p.line_strong)
-                .child(label(SENDING.to_owned(), st::TAG, p.text_muted))
+                .child(label(text.to_owned(), st::TAG, p.text_muted))
         }
         _ => base.border(1.0, p.line_strong).child(label(
             "NEW".to_owned(),
@@ -172,7 +186,7 @@ fn waiting_button(n: &Newcomer, p: &Palette) -> Option<El> {
                 })
                 .child(label("Sponsor".to_owned(), st::SMALL_STRONG, p.accent)),
         ),
-        NewcomerMark::Sponsoring(q) if q.failed.is_some() => {
+        mark @ NewcomerMark::Sponsoring(_) if actionable(mark) => {
             let (tooltip, name) = words(n);
             Some(
                 row()
@@ -200,8 +214,13 @@ fn waiting_button(n: &Newcomer, p: &Palette) -> Option<El> {
                     .child(label("Retry".to_owned(), st::SMALL_STRONG, p.accent)),
             )
         }
-        NewcomerMark::Sponsoring(_) => {
+        NewcomerMark::Sponsoring(q) => {
             let (tooltip, name) = words(n);
+            let text = if q.failed.is_some() {
+                "Not confirmed"
+            } else {
+                "Sponsoring…"
+            };
             Some(
                 row()
                     .key(key)
@@ -212,7 +231,7 @@ fn waiting_button(n: &Newcomer, p: &Palette) -> Option<El> {
                     .label(name)
                     .help(tooltip)
                     .border(1.0, p.line_strong)
-                    .child(label("Sponsoring…".to_owned(), st::SMALL, p.text_muted)),
+                    .child(label(text.to_owned(), st::SMALL, p.text_muted)),
             )
         }
         NewcomerMark::Inert | NewcomerMark::NearlyFull { .. } => None,

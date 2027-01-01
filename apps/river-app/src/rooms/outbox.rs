@@ -2054,7 +2054,10 @@ fn build(
         .configuration
         .max_message_size;
     let mut messages = Vec::new();
-    for (content_type, content_version, plain) in intent.plain_bodies() {
+    // A millisecond apart: with one time for all, the room would order them by hash, and a
+    // newcomer at their message limit could keep a reaction swap's removal and lose the new one.
+    for ((content_type, content_version, plain), i) in intent.plain_bodies().into_iter().zip(0u64..)
+    {
         let content = match secret {
             None => RoomMessageBody::public_raw(content_type, content_version, plain),
             Some((secret, version)) => {
@@ -2073,7 +2076,7 @@ fn build(
         let message = MessageV1 {
             room_owner: MemberId::from(&room.stored.owner_vk),
             author: MemberId::from(&sk.verifying_key()),
-            time: time.into(),
+            time: (time + Duration::from_millis(i)).into(),
             content,
         };
         messages.push(AuthorizedMessageV1::new(message, sk));
@@ -2157,16 +2160,15 @@ pub(super) const MAX_FORCED_RECONNECTS: u32 = 3;
 pub(super) const NEVER_ANSWERED: &str = "Freenet never answered it, after several tries. It \
      may still have arrived; if it does, this goes away.";
 
+/// Whether `room` holds an entry's `messages`. The last decides: in a room that keeps one message
+/// of a newcomer, a reaction swap's new reaction pushes its own removal out, and the room shows
+/// what the user chose.
 fn held(room: &LiveRoom, messages: &[AuthorizedMessageV1]) -> bool {
-    let ids: HashSet<MessageId> = room
-        .stored
-        .room_state
-        .recent_messages
-        .messages
-        .iter()
-        .map(|m| m.id())
-        .collect();
-    messages.iter().all(|m| ids.contains(&m.id()))
+    messages.last().is_none_or(|last| {
+        let id = last.id();
+        let held = &room.stored.room_state.recent_messages.messages;
+        held.iter().any(|m| m.id() == id)
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2545,7 +2547,8 @@ impl Outbox {
     /// The time a message (or edit, deletion, reaction) written in `room` now is stamped:
     /// never earlier than the newest message within `SEND_FUTURE_CAP` that the room holds here,
     /// or any message within `SEND_FUTURE_CAP` of this outbox for the room that has not landed
-    /// yet (`except`: entries being stamped again), so a reply sorts after what it answers when
+    /// yet (`except`: entries being stamped again; one that failed, or was written as an identity
+    /// since replaced, never lands), so a reply sorts after what it answers when
     /// the author's clock runs slightly ahead and two sends made before the first lands keep
     /// their order while far-future outliers are ignored (freenet/river#1253,
     /// `signed_time::send_time`).
@@ -2553,10 +2556,12 @@ impl Outbox {
         let now = self.now();
         let cap = crate::signed_time::send_cap(now);
         let held = crate::signed_time::newest_message_time(&room.stored.room_state, now);
+        let me = room.stored.self_verifying_key();
         let waiting = self
             .entries
             .iter()
             .filter(|e| e.room == room.stored.owner_vk && !except.contains(&e.id))
+            .filter(|e| e.author == me && !matches!(e.status, Status::Failed(_)))
             .flat_map(|e| e.messages.iter().map(|m| m.message.time))
             .filter(|&t| t <= cap)
             .max();
@@ -4270,13 +4275,16 @@ impl Outbox {
         ) {
             return Some(base);
         }
-        for (i, id) in waiting.into_iter().enumerate() {
+        let mut stamped = 0;
+        for id in waiting {
             let ctx = self.config_ctx(room, id);
             if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
-                // One millisecond per waiting entry past `base`, so the last can sit a few
-                // milliseconds beyond `now + SEND_FUTURE_CAP`: bounded by how many wait.
-                entry.time = base + Duration::from_millis(i as u64);
+                // One millisecond per waiting message past `base` (a reaction swap is two), so
+                // the last can sit a few milliseconds beyond `now + SEND_FUTURE_CAP`: bounded
+                // by how many wait.
+                entry.time = base + Duration::from_millis(stamped);
                 rebuild(entry, room, None, &ctx);
+                stamped += entry.messages.len().max(1) as u64;
             }
         }
         *changed = true;

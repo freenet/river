@@ -314,14 +314,13 @@ fn submit_action_now(
     };
     let newest = newest_for_send(&room, &author_vk, newest, acted_at.into());
     let seal_under = sealing_secret(&room, secret)?;
-    let mut messages = Vec::with_capacity(actions.len());
-    for action in actions {
-        let content = action_body(action, seal_under);
-        let Some(message) = unsigned_message_at(room, &author_vk, content, acted_at, newest) else {
-            return Err("it could not be encoded".to_string());
-        };
-        messages.push(message);
-    }
+    let bodies = actions
+        .into_iter()
+        .map(|action| action_body(action, seal_under))
+        .collect();
+    let Some(messages) = unsigned_messages_at(room, &author_vk, bodies, acted_at, newest) else {
+        return Err("it could not be encoded".to_string());
+    };
     info!("Queueing {label} action");
     outbox_commit::submit_now(
         room,
@@ -448,6 +447,28 @@ fn unsigned_message_at(
         return None;
     }
     Some((message, bytes, seal))
+}
+
+/// The messages of one entry, in order, each stamped a millisecond after the one
+/// before it. With one time for all, the room would order them by hash, and a
+/// newcomer at their message limit could keep a reaction swap's removal and lose
+/// the new reaction. The first is stamped as `unsigned_message_at` stamps one.
+fn unsigned_messages_at(
+    room: ed25519_dalek::VerifyingKey,
+    author_vk: &ed25519_dalek::VerifyingKey,
+    bodies: Vec<(RoomMessageBody, Option<SealInput>)>,
+    time: std::time::SystemTime,
+    newest: Option<river_core::SignedTime>,
+) -> Option<Vec<NewMessage>> {
+    let first = crate::util::send_time::send_time(time.into(), newest);
+    bodies
+        .into_iter()
+        .zip(0u64..)
+        .map(|(body, i)| {
+            let time = first + std::time::Duration::from_millis(i);
+            unsigned_message_at(room, author_vk, body, time.into(), None)
+        })
+        .collect()
 }
 
 /// Context for a reply-in-progress (held in a signal)

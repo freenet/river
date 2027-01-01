@@ -362,5 +362,79 @@
       "edit_index": 1,
       "kind": null
     }
+  ],
+  "pending_cases": [
+    {
+      "allowance": 2,
+      "held": "t",
+      "pending": "x",
+      "deletes": [0],
+      "records": "xx",
+      "warn": false
+    },
+    {
+      "allowance": 2,
+      "held": "tt",
+      "pending": "x",
+      "deletes": [1],
+      "records": "xx",
+      "warn": false
+    },
+    {
+      "allowance": 2,
+      "held": "tt",
+      "pending": "x",
+      "deletes": [0],
+      "records": "tx",
+      "warn": true
+    },
+    {
+      "allowance": 2,
+      "held": "tx",
+      "pending": "t",
+      "deletes": [],
+      "records": "xt",
+      "warn": false
+    },
+    {
+      "allowance": 2,
+      "held": "tt",
+      "pending": "t",
+      "deletes": [],
+      "records": "tt",
+      "warn": true
+    },
+    {
+      "allowance": 2,
+      "held": "t",
+      "pending": "x",
+      "deletes": [],
+      "records": "tx",
+      "warn": true
+    },
+    {
+      "allowance": 2,
+      "held": "t",
+      "pending": "t",
+      "deletes": [],
+      "records": "tt",
+      "warn": true
+    },
+    {
+      "allowance": 2,
+      "held": "tt",
+      "pending": "xx",
+      "deletes": [0, 1],
+      "records": "xx",
+      "warn": false
+    },
+    {
+      "allowance": 2,
+      "held": "t",
+      "pending": "",
+      "deletes": [],
+      "records": "t",
+      "warn": false
+    }
   ]
 }

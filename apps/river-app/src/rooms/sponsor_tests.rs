@@ -510,3 +510,30 @@ fn newcomers_carry_latest_visible_message_and_keep_it_while_sponsoring() {
         .expect("Nell still listed via join event");
     assert_eq!(nell_after.latest_message, None);
 }
+
+/// One that was sent and never confirmed is not offered again by the marker; dismissing its
+/// notice brings the Sponsor control back.
+#[test]
+fn an_unconfirmed_sponsorship_is_offered_again_once_dismissed() {
+    let w = World::new();
+    let room = w.room(open_state(&w, 200), w.owner());
+    let mut o = outbox();
+    o.command(&room, sponsor(&newcomer()));
+    next(&mut o, &room).unwrap();
+    for _ in 0..crate::rooms::outbox::MAX_FORCED_RECONNECTS {
+        o.wants_reconnect(std::time::Duration::ZERO, Instant::now());
+    }
+    let Some(NewcomerMark::Sponsoring(p)) = mark(&o, &room) else {
+        panic!("still marked");
+    };
+    assert!(p.failed.is_some() && !p.retry, "{p:?}");
+    let notice = o.view(&room, &minutes).notices[0].clone();
+    assert!(!notice.retry);
+    assert!(o.command(
+        &room,
+        Action::Discard {
+            entry: notice.entry
+        }
+    ));
+    assert_eq!(mark(&o, &room), Some(NewcomerMark::Sponsor));
+}
