@@ -3353,6 +3353,8 @@ fn a_sent_message_shows_at_once_and_is_marked_sent_when_the_node_takes_it() {
     session.wait_until("shown on its way", || {
         matches!(delivery_of(&session, "hello from the app"), Some(Some(p)) if p.failed.is_none())
     });
+    // It shows before the node has read it.
+    session.wait_until("sent to the node", || node.with(|w| !w.updates.is_empty()));
     let (key, delta) = node.with(|w| w.updates[0].clone());
     // The room's contract, a delta carrying one message signed by the room's key.
     assert_eq!(key, a.key);
