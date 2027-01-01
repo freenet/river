@@ -38,7 +38,7 @@ bs58 = "0.5.1"
 # browser. Clients draw encapsulation coins from `rand` 0.8 instead.
 # Pinned exactly: every byte it outputs is River wire format, and it pins
 # ml-kem/ml-dsa exactly itself. A version change is a re-key.
-freenet-crypto = { version = "=0.1.0", default-features = false }
+freenet-crypto = { version = "=0.1.1", default-features = false }
 
 # Utilities
 byteorder = "1.5.0"
