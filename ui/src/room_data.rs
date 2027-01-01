@@ -3206,6 +3206,15 @@ impl Rooms {
         owner_vk
     }
 
+    /// After a merge, bring what is not serialized up to date in every room:
+    /// the secrets, then the edits, deletions and reactions they open.
+    pub fn rebuild_unserialized(&mut self) {
+        for room_data in self.map.values_mut() {
+            room_data.repopulate_secrets_from_state();
+            room_data.rebuild_actions_state();
+        }
+    }
+
     /// Merge the other Rooms into this Rooms (eg. when Rooms are loaded from storage)
     ///
     /// Tombstones are RANKED, not unioned (freenet/river#590): a room the user has
@@ -8423,6 +8432,29 @@ mod tests {
         assert_actions_in_effect(&room, &ids, "after the write-back");
     }
 
+    /// An older delegate's copy merged into a room that is already on screen,
+    /// and one of a room that is not loaded yet.
+    #[test]
+    fn private_actions_survive_an_import_from_an_older_delegate() {
+        for already_loaded in [true, false] {
+            let (live, ids) = private_room_with_actions();
+            let owner = live.owner_vk;
+            let mut stored = live.clone();
+            stored.room_state = as_fetched(&live.room_state);
+            stored.invitation_secrets = stored.secrets.drain().collect();
+            stored.current_secret_version = None;
+            let mut incoming = empty_rooms_for_merge();
+            incoming.map.insert(owner, stored);
+            let mut rooms = empty_rooms_for_merge();
+            if already_loaded {
+                rooms.map.insert(owner, live);
+            }
+            rooms.merge(incoming).unwrap();
+            rooms.rebuild_unserialized();
+            assert_actions_in_effect(&rooms.map[&owner], &ids, "after an import");
+        }
+    }
+
     /// A state the room refuses changes nothing, its actions included.
     #[test]
     fn a_refused_network_state_leaves_the_actions_in_effect() {
@@ -8443,11 +8475,12 @@ mod tests {
         assert_actions_in_effect(&room, &ids, "after a refusal");
     }
 
-    /// The GET handler and the sync pass are driven by signals and a socket no
-    /// native test has, so this pins that they take whole states in through
-    /// the two methods tested above and never assign `room_state` themselves.
+    /// The GET handler, the sync pass and the delegate merges are driven by
+    /// signals and a socket no native test has, so this pins that they take
+    /// whole states in through the methods tested above, and that the first two
+    /// never assign `room_state` themselves.
     #[test]
-    fn every_get_path_adopts_state_through_room_data() {
+    fn every_whole_state_path_rebuilds_the_actions() {
         let production = |full: &str| -> String {
             crate::util::strip_comments(full.split("mod tests {").next().unwrap())
                 .chars()
@@ -8469,6 +8502,16 @@ mod tests {
         for src in [&get, &sync] {
             assert_eq!(src.matches(".room_state=").count(), 0);
         }
+        // Rooms merged from a delegate: an import from an older one, and the
+        // load on startup.
+        let import = production(include_str!(
+            "components/app/freenet_api/delegate_migration.rs"
+        ));
+        assert_eq!(import.matches("current.rebuild_unserialized()").count(), 1);
+        let load = production(include_str!(
+            "components/app/freenet_api/response_handler.rs"
+        ));
+        assert_eq!(load.matches("room_data.rebuild_actions_state()").count(), 1);
     }
 
     /// Fix 1 (#228 PR 2 v2): UI-side `rotate_secret` derives the new
@@ -9796,7 +9839,7 @@ mod tests {
                 "ui/src/components/app/freenet_api/response_handler/get_response.rs",
                 // The pending-invite branch. The other GET paths go through
                 // `RoomData::adopt_network_state`, pinned by
-                // `every_get_path_adopts_state_through_room_data`.
+                // `every_whole_state_path_rebuilds_the_actions`.
                 1,
                 include_str!("components/app/freenet_api/response_handler/get_response.rs"),
             ),
