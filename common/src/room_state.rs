@@ -546,7 +546,12 @@ impl ChatRoomStateV1 {
     /// records than its own owner-signed configuration allows, every
     /// incoming record is applied, and the merged room's caps decide what is
     /// kept. Returns the delta applied (`None` when the two already agree).
-    /// On an error this state is unchanged.
+    ///
+    /// On an error the fields applied before the failing one stay, without
+    /// cleanup. Both apps rely on that for what the network sends: the same
+    /// state comes again with every notification, so rolling back would keep
+    /// everything in it out for good (freenet/river#971). A caller that needs
+    /// all or nothing merges into a copy.
     pub fn merge_through_summary(
         &mut self,
         parameters: &ChatRoomParametersV1,
@@ -583,13 +588,9 @@ impl ChatRoomStateV1 {
         });
         // `apply_delta` ignores its outer parent (the macro reads `self`
         // per field), so a cheap default stands in for it.
-        // Applied to a copy: `apply_delta` changes one field after another, so
-        // one that fails has already changed the fields before it.
-        let mut merged = self.clone();
         work_bounds::lifted_while(|| {
-            merged.apply_delta(&ChatRoomStateV1::default(), parameters, &delta)
+            self.apply_delta(&ChatRoomStateV1::default(), parameters, &delta)
         })?;
-        *self = merged;
         Ok(delta)
     }
 

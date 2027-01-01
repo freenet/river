@@ -83,24 +83,6 @@ fn merge_incoming_state(
     local.merge_through_summary(params, incoming)
 }
 
-/// Apply a delta from the network to `local`, or leave `local` as it was.
-///
-/// `apply_delta` changes one field after another, so a delta refused at one of
-/// them has already changed the fields before it, and cleanup has not run.
-/// Hence the copy. (`apply_delta` itself copies the state once per field.) Its
-/// outer parent is ignored, so a cheap default stands in for it
-/// (freenet/river#246).
-fn apply_incoming_delta(
-    local: &mut ChatRoomStateV1,
-    params: &ChatRoomParametersV1,
-    delta: ChatRoomStateV1Delta,
-) -> Result<(), String> {
-    let mut next = local.clone();
-    next.apply_delta(&ChatRoomStateV1::default(), params, &Some(delta))?;
-    *local = next;
-    Ok(())
-}
-
 /// What to send for `state` against `baseline`: `Ok(None)` when there is
 /// nothing to send, `Err` when the full state could not be normalized (the
 /// caller sends nothing and does NOT advance its baseline).
@@ -462,7 +444,22 @@ impl RoomSynchronizer {
                     .map(|m| m.sender_signature.to_bytes())
                     .collect();
 
-                match apply_incoming_delta(&mut room_data.room_state, &params, delta) {
+                // The `parent_state` arg to `apply_delta` is dead-code at the
+                // top level: the macro-generated `apply_delta` for
+                // `ChatRoomStateV1` ignores its outer `_parent_state` and uses
+                // a freshly-cloned `self_clone` *per field* as each field's
+                // baseline (see `freenet-scaffold-macro` 0.2.2). All
+                // field-level `summarize` / `delta` impls also take
+                // `_parent_state` (unused). Passing a cheap default sentinel
+                // here is provably equivalent to the previous
+                // `room_data.room_state.clone()` and saves one full-state
+                // clone per network delta — freenet/river#246 follow-up.
+                let parent_sentinel = ChatRoomStateV1::default();
+
+                match room_data
+                    .room_state
+                    .apply_delta(&parent_sentinel, &params, &Some(delta))
+                {
                     Ok(_) => {
                         // For private rooms, rebuild actions_state with decrypted content
                         // (apply_delta only processes public actions)
@@ -3426,56 +3423,6 @@ mod tests {
             "the two parents must be distinguishable to a field that reads \
              parent_state, or the equality assertion above pins nothing"
         );
-    }
-
-    /// A network delta refused at a late field changes nothing: the ban it also
-    /// carries, applied before that field, does not stay.
-    #[test]
-    fn a_refused_network_delta_leaves_the_room_unchanged() {
-        use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
-        use river_core::room_state::direct_messages::{
-            AuthorizedRecipientPurges, DirectMessagesDelta, RecipientPurges,
-        };
-        let owner_sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
-        let params = ChatRoomParametersV1 {
-            owner: owner_sk.verifying_key(),
-        };
-        let owner_id = MemberId::from(&params.owner);
-        let ban = AuthorizedUserBan::new(
-            UserBan {
-                owner_member_id: owner_id,
-                banned_at: std::time::SystemTime::UNIX_EPOCH.into(),
-                banned_user: MemberId::from(
-                    &ed25519_dalek::SigningKey::from_bytes(&[8u8; 32]).verifying_key(),
-                ),
-            },
-            owner_id,
-            &owner_sk,
-        );
-        let refused = AuthorizedRecipientPurges {
-            recipient_id: owner_id,
-            state: RecipientPurges {
-                version: 0,
-                purged: vec![],
-            },
-            recipient_signature: ban.signature,
-        };
-        let with_purges = |advanced_purges| ChatRoomStateV1Delta {
-            bans: Some(vec![ban.clone()]),
-            direct_messages: Some(DirectMessagesDelta {
-                new_messages: vec![],
-                advanced_purges,
-            }),
-            ..Default::default()
-        };
-        let before = ChatRoomStateV1::default();
-        let mut local = before.clone();
-        apply_incoming_delta(&mut local, &params, with_purges(vec![refused]))
-            .expect_err("version 0 is reserved");
-        assert_eq!(local, before);
-
-        apply_incoming_delta(&mut local, &params, with_purges(vec![])).unwrap();
-        assert_eq!(local.bans.0, vec![ban], "premise: the ban is a good one");
     }
 
     /// A locally-retained message must reach the wire even when its timestamp

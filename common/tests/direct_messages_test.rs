@@ -1369,43 +1369,6 @@ fn a_refused_purge_delta_leaves_the_field_unchanged() {
     }
 }
 
-/// A whole state refused for one record changes nothing in the room it was
-/// merged into, by either merge: no field applied before the bad one stays.
-#[test]
-fn a_refused_whole_state_leaves_the_room_unchanged() {
-    let f = make_fixture();
-    let mut incoming = f.state.clone();
-    incoming.bans.0.push(AuthorizedUserBan::new(
-        UserBan {
-            owner_member_id: f.owner_id,
-            banned_at: SystemTime::UNIX_EPOCH.into(),
-            banned_user: f.carol_id,
-        },
-        f.owner_id,
-        &f.owner_sk,
-    ));
-    let mut bad = sign_recipient_purges(
-        &f.bob_sk,
-        f.bob_id,
-        &f.params.owner,
-        RecipientPurges {
-            version: 1,
-            purged: vec![tok(1)],
-        },
-    )
-    .unwrap();
-    bad.state.version = 0;
-    incoming.direct_messages.purges.push(bad);
-
-    let mut room = f.state.clone();
-    room.merge_through_summary(&f.params, &incoming)
-        .expect_err("version 0 is reserved");
-    assert_eq!(room, f.state);
-    room.merge_from(&f.params, &incoming)
-        .expect_err("version 0 is reserved");
-    assert_eq!(room, f.state);
-}
-
 #[test]
 fn duplicate_recipient_purges_envelope_rejected() {
     let f = make_fixture();
