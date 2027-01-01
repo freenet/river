@@ -5,7 +5,7 @@ use ed25519_dalek::VerifyingKey;
 
 use super::links;
 use super::share_link;
-use crate::rooms::grant::RIVER_WEB_APP;
+use crate::rooms::grant::{RIVER_WEB_APP, RIVER_WEB_APP_NEXT};
 use crate::short_handle::ShortHandle;
 
 const OWNER_KEY_BYTES: usize = 32;
@@ -91,7 +91,7 @@ pub enum RiverLink {
     Invitation(String),
 }
 
-/// Parse `url` as a River room or invitation link if it targets [`RIVER_WEB_APP`], whether
+/// Parse `url` as a River room or invitation link if it targets either of River's addresses, whether
 /// written as a `freenet.org/open#` share link, a `freenet:` link, a gateway URL on any host,
 /// or a relative `/v1|v2/contract/web/<id>` path.
 pub fn parse_river_link(url: &str) -> Option<RiverLink> {
@@ -110,7 +110,7 @@ pub fn parse_river_link(url: &str) -> Option<RiverLink> {
         return None;
     };
 
-    if contract_id != RIVER_WEB_APP {
+    if contract_id != RIVER_WEB_APP && contract_id != RIVER_WEB_APP_NEXT {
         return None;
     }
     let path_before_query = suffix.split(['?', '#']).next().unwrap_or("");
@@ -152,6 +152,22 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     const APP: &str = RIVER_WEB_APP;
+
+    /// Links made after River moves to its new address (freenet/freenet-core#6568) open here too.
+    #[test]
+    fn links_to_rivers_next_address_are_river_links() {
+        let next = RIVER_WEB_APP_NEXT;
+        for url in [
+            format!("https://freenet.org/open#{next}/?invitation=abc"),
+            format!("http://127.0.0.1:7509/v1/contract/web/{next}/?invitation=abc"),
+            format!("/v1/contract/web/{next}/?invitation=abc"),
+        ] {
+            assert!(
+                matches!(parse_river_link(&url), Some(RiverLink::Invitation(_))),
+                "{url}"
+            );
+        }
+    }
 
     #[test]
     fn parses_example_room_share_links() {

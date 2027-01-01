@@ -1,5 +1,6 @@
 #![allow(unexpected_cfgs)]
 
+mod app_address;
 mod context;
 mod handlers;
 mod models;
@@ -144,7 +145,7 @@ fn check_origin(
     message_type: &str,
 ) -> Result<Origin, DelegateError> {
     match origin {
-        Some(MessageOrigin::WebApp(contract_id)) => Ok(Origin(contract_id.as_bytes().to_vec())),
+        Some(MessageOrigin::WebApp(contract_id)) => Ok(app_address::storage_origin(&contract_id)),
         Some(MessageOrigin::Delegate(caller_key)) => {
             logging::info(&format!(
                 "Rejecting inter-delegate call from caller {caller_key}"

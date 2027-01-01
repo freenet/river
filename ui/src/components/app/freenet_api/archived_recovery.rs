@@ -56,6 +56,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use crate::components::app::app_move;
 use dioxus::logger::tracing::{info, warn};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -83,7 +84,7 @@ const OLDEST_STARTUP_GENERATION: [u8; 32] =
 /// can be read from them: V3, V9, V14 and V16. The release gate checks that they
 /// still fail (`scripts/legacy-delegate-gate/manifest.txt`, "dead"). Asking one
 /// would only cost its owner a timeout per round.
-const KNOWN_DEAD: [[u8; 32]; 4] = [
+pub(crate) const KNOWN_DEAD: [[u8; 32]; 4] = [
     hex32(b"1da41b5e49067bce3804a52ea7b1b7bbdffd326a4c734e00a946ed23ec41dab6"),
     hex32(b"0ed1d5ba6d50bfe5d3f4b4698fc07eba6f2d5a91d06b45a84a7501b13c32f697"),
     hex32(b"3a4de0aca4a094e1df9a6e0ab623724e836d4e77b53d083654741b88a44bbe19"),
@@ -177,7 +178,19 @@ fn asked_in(table: &[([u8; 32], [u8; 32])], boundary: usize, active: &[[u8; 32]]
 }
 
 /// The registry indexes the sweep, the journal and the walk ask, oldest first.
+/// At River's new address, only the generations that know that address
+/// ([`app_move::answering`]): any other answers as if it held nothing.
 pub(crate) fn asked_generations() -> Vec<usize> {
+    app_move::answering(
+        app_move::here(),
+        legacy_delegate_pairs(),
+        every_asked_generation(),
+    )
+}
+
+/// The registry indexes asked at River's first address, which every generation
+/// answers.
+fn every_asked_generation() -> Vec<usize> {
     asked_in(
         legacy_delegate_pairs(),
         archive_boundary(),
@@ -201,15 +214,15 @@ pub(crate) fn asked_lineage() -> Vec<DelegateLineageEntry> {
         .collect()
 }
 
-/// Whether `key` is an archived generation that is not active. Its only
+/// Whether `key` is a registered generation that is not asked: an archived one
+/// that is not active or, at River's new address, one that cannot answer. Its only
 /// legitimate reply completes a probe's waiter; a late one must not start the
 /// sweep's fan-out, which the journal knows nothing about.
 pub(crate) fn is_unasked_archived(key: &[u8]) -> bool {
-    let table = legacy_delegate_pairs();
-    table[..archive_boundary()]
+    let index = legacy_delegate_pairs()
         .iter()
-        .any(|(k, _)| k.as_slice() == key)
-        && !active_generations().iter().any(|k| k.as_slice() == key)
+        .position(|(k, _)| k.as_slice() == key);
+    index.is_some_and(|i| !asked_generations().contains(&i))
 }
 
 /// The archived generations a probe asks, NEWEST first.
@@ -292,6 +305,11 @@ struct State {
     /// ([`carry_record`]). Not asked until the generations are read again: the
     /// sweep and the journal under way were sized without them.
     carried_now: Vec<[u8; 32]>,
+    /// What was read of the generations since they were last asked for
+    /// ([`note_read`]).
+    read_now: Vec<([u8; 32], Part)>,
+    /// An earlier delegate's record could not be carried ([`note_record_carried`]).
+    carry_failed: bool,
     /// Identities replaced earlier, as stored under [`KEPT_IDENTITY_PREFIX`].
     kept: Vec<(VerifyingKey, RoomData)>,
 }
@@ -447,10 +465,15 @@ fn record_carried(live: Option<Record>, old: Record, from: [u8; 32]) -> Record {
         done: true,
         ..Default::default()
     });
-    if record.done && !old.done {
-        record.open_loads = 0;
+    if record.done {
+        // Given up on there is given up on here ([`left_unread`]).
+        record.open_loads = if old.done {
+            record.open_loads.max(old.open_loads)
+        } else {
+            0
+        };
     }
-    record.done &= old.done;
+    record.done &= old.done && !may_have_given_up_earlier(&old, &from);
     record.checked_at_ms = record.checked_at_ms.max(old.checked_at_ms);
     record.review |= old.review;
     let add = |to: &mut Vec<[u8; 32]>, keys: Vec<[u8; 32]>| {
@@ -469,6 +492,16 @@ fn record_carried(live: Option<Record>, old: Record, from: [u8; 32]) -> Record {
     record
 }
 
+/// Whether `old` may come from a record that gave up on a silent generation: up
+/// to V44, carrying a record dropped that count. Then the question is asked once
+/// more. Pure.
+fn may_have_given_up_earlier(old: &Record, from: &[u8; 32]) -> bool {
+    old.done
+        && old.open_loads == 0
+        && old.carried_from.is_some()
+        && age(from) <= age(&app_move::LAST_GENERATION_BEFORE_MOVE)
+}
+
 /// Merge the record of predecessor `from` into the current delegate's, durably.
 /// The walk calls it BEFORE it imports anything, and the post-resolve top-up
 /// again, for a walk that could not. The generations it makes active are read
@@ -477,6 +510,7 @@ pub(crate) async fn carry_record(from: [u8; 32], old: Record) -> Result<(), Stri
     ensure_loaded().await?;
     let new = carry_with(&LiveIo, from, old).await?;
     with_state(|s| s.carried_now.extend(new));
+    note_record_carried(true);
     Ok(())
 }
 
@@ -547,6 +581,48 @@ pub(crate) fn probe_wanted(
         Some(r) if !r.done => true,
         Some(r) => wanted && now_ms.saturating_sub(r.checked_at_ms) >= RECHECK_AFTER_MS,
     }
+}
+
+/// Whether an archived generation may hold something that was neither copied nor
+/// decided on, once this page load's search has ended (`app_move`): it was not
+/// read on this load, stayed silent until it was given up on, or has an older
+/// identity on offer. Pure.
+fn left_unread(state: &State) -> bool {
+    let open = |r: &Record| !r.done || r.review || r.open_loads >= MAX_OPEN_LOADS;
+    state.carry_failed || !state.carried_now.is_empty() || state.record.as_ref().is_some_and(open)
+}
+
+/// [`left_unread`] on this page load.
+pub(crate) fn left_unread_now() -> bool {
+    with_state(|s| left_unread(s))
+}
+
+/// The two places a generation keeps rooms in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// One key per room.
+    PerRoom,
+    /// All of them under one key.
+    Blob,
+}
+
+/// The sweep read `part` of generation `key` whole, and any rooms in it were
+/// merged.
+pub(crate) fn note_read(key: &[u8], part: Part) {
+    if let Ok(key) = <[u8; 32]>::try_from(key) {
+        with_state(|s| s.read_now.push((key, part)));
+    }
+}
+
+/// Whether the walk could carry an earlier delegate's record. If not, nobody
+/// knows yet what that record names.
+pub(crate) fn note_record_carried(carried: bool) {
+    with_state(|s| s.carry_failed = !carried);
+}
+
+/// Whether this page load's search ran to its end (or was not needed).
+pub(crate) fn search_ended() -> bool {
+    !RUNNING.load(Ordering::Relaxed) && with_state(|s| s.asked)
 }
 
 /// How new an archived generation is: its registry index.
@@ -632,11 +708,31 @@ pub(crate) enum Outcome {
     Asked { activated: usize, finished: bool },
 }
 
+/// Whether the node says of every one of `targets` that it is not installed.
+/// Any other answer, and silence, is a no.
+pub(crate) async fn none_installed<IO: ArchiveIo>(
+    io: &IO,
+    targets: &[DelegateKey],
+) -> Result<bool, String> {
+    for wave in targets.chunks(PROBE_WAVE) {
+        let answers = io.probe(wave).await?;
+        if answers.len() != wave.len() || answers.iter().any(|a| *a != Answer::Missing) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// One run: decide, ask, record. The caller sweeps again when it should.
 pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
     let Some(wanted) = io.settled(forced).await else {
         return Outcome::Failed;
     };
+    if app_move::here() == app_move::Address::Next {
+        // No archived generation answers this address. Asking would record, in
+        // the store the old address shares, that they hold nothing.
+        return Outcome::NotNeeded;
+    }
     let before = io.record();
     if !probe_wanted(before.as_ref(), wanted, forced, io.now_ms()) {
         return Outcome::NotNeeded;
@@ -708,7 +804,7 @@ pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
     }
 }
 
-struct LiveIo;
+pub(crate) struct LiveIo;
 
 impl ArchiveIo for LiveIo {
     async fn settled(&self, forced: bool) -> Option<bool> {
@@ -835,15 +931,19 @@ pub(crate) fn keep_decisions(before: Option<Record>, live: Option<Record>, new: 
     merged
 }
 
-/// Store the record as it is when its turn comes. A lost store costs a repeated
-/// offer, never data.
+/// Store the record as it is when its turn comes. Tried a few times: a lost
+/// `review` would cost the user the offer.
 async fn persist_record() {
     let _one = RECORD_WRITE.lock().await;
     let Some(record) = with_state(|s| s.record.clone()) else {
         return;
     };
-    if let Err(e) = store_record(&record).await {
+    for _ in 0..3 {
+        let Err(e) = store_record(&record).await else {
+            return;
+        };
         warn!("archived generations: could not store the record ({e})");
+        crate::util::sleep(std::time::Duration::from_secs(2)).await;
     }
 }
 
@@ -883,6 +983,9 @@ pub(crate) fn on_load_begun() {
 /// The user asked to look for older rooms: ask every archived generation again,
 /// then read every asked generation again.
 pub(crate) fn look_again() {
+    if app_move::look_at_first_address() {
+        return;
+    }
     with_state(|s| s.forced = true);
     set_look_status(LookStatus::Looking);
     on_load_begun();
@@ -961,6 +1064,7 @@ fn read_active_again() {
     with_state(|s| {
         s.sweep_wanted = true;
         s.carried_now.clear();
+        s.read_now.clear();
     });
     super::migration_journal::rearm_for_new_lineage();
     chat_delegate::retry_rooms_load();
@@ -1077,13 +1181,26 @@ pub(crate) fn refresh_offers() {
 fn refresh_after_decision() {
     refresh_offers();
     let undecided = !OFFERS.peek().is_empty();
-    let unread = with_state(|s| !s.carried_now.is_empty());
+    let unread = with_state(|s| offers_unseen(s));
     set_record(|r| r.review = review_after(r.review, undecided, unread));
 }
 
-/// Whether the offers are still to be reviewed. While a generation is held back
-/// (`unread`, see [`State::carried_now`]) its offers have not been seen, so none
-/// on show does not mean none left. Pure.
+/// Whether an active generation was not read whole on this page load, so that an
+/// identity only it has is not on offer: it was held back
+/// ([`State::carried_now`]), did not answer, or cannot (at River's new address).
+fn offers_unseen(state: &State) -> bool {
+    let read = |key: &[u8; 32]| {
+        [Part::PerRoom, Part::Blob]
+            .iter()
+            .all(|part| state.read_now.contains(&(*key, *part)))
+    };
+    let record = state.record.as_ref();
+    record.is_some_and(|r| !r.active.iter().all(read))
+}
+
+/// Whether the offers are still to be reviewed. While a generation is `unread`
+/// ([`offers_unseen`]) its offers have not been seen, so none on show does not
+/// mean none left. Pure.
 fn review_after(review: bool, undecided: bool, unread: bool) -> bool {
     undecided || (review && unread)
 }

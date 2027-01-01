@@ -7,6 +7,7 @@ mod put_response;
 mod subscribe_response;
 pub(crate) mod update_notification;
 
+use super::archived_recovery::{note_read, Part};
 use super::delegate_migration::{is_migration_bookkeeping_key, SweepWrite};
 use super::error::SynchronizerError;
 use super::migration_journal::{
@@ -422,6 +423,11 @@ impl ResponseHandler {
                                                                         ) {
                                                                             schedule_subscription_timeout_check();
                                                                         }
+                                                                        note_read_once_merged(
+                                                                            legacy_key,
+                                                                            Part::Blob,
+                                                                            worker.attempt(),
+                                                                        );
                                                                     } else {
                                                                         // Known-stored data not
                                                                         // merged: Retry, never a
@@ -497,6 +503,10 @@ impl ResponseHandler {
                                             } else {
                                                 info!("No rooms data found in delegate");
                                                 if is_legacy_delegate {
+                                                    note_read(
+                                                        responding_delegate.bytes(),
+                                                        Part::Blob,
+                                                    );
                                                     // A legacy delegate with NO `rooms_data` blob is
                                                     // NOT necessarily empty: since freenet/river#345
                                                     // rooms are stored under dynamic `room:<vk>` keys,
@@ -1515,7 +1525,10 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
         // handled by the fixed rooms_data probe. Nothing per-room to migrate, so
         // do NOT touch the load state here (freenet/river#397 Codex review 2: an
         // EMPTY legacy index must not show Migrating).
-        LoadPlan::MigrateCurrentBlob | LoadPlan::ProbeLegacy => return,
+        LoadPlan::MigrateCurrentBlob | LoadPlan::ProbeLegacy => {
+            note_read(legacy_key.bytes(), Part::PerRoom);
+            return;
+        }
     };
     // This generation holds per-room copies: note it for the legacy-copy
     // cleanup now, before waiting for the slot fan-out, so the cleanup (which
@@ -1552,6 +1565,7 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
     // keeps the predecessor pending for good) and NOT rooms inside a
     // `rooms_data` blob (one item to the walk).
     let mut items_read: u32 = 0;
+    let mut all_read = true;
     // Fetched in concurrent waves, as the current delegate's per-room load is
     // (`ROOM_LOAD_CONCURRENCY`): one round trip per room held the first load
     // after a re-key for N round trips (freenet/river#809). Each waiter is
@@ -1606,6 +1620,7 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
                     Ok(slot) => slots.push((vk, slot)),
                     Err(e) => {
                         error!("Unparseable legacy room slot for {:?}: {}", vk, e);
+                        all_read = false;
                         worker.mark_fetch_failure();
                     }
                 }
@@ -1623,10 +1638,12 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
                 // shows a false Empty.
                 let reply = describe_delegate_response(&other);
                 error!("Unexpected response loading legacy room {vk:?}: {reply}");
+                all_read = false;
                 worker.mark_fetch_failure();
             }
             Err(e) => {
                 error!("Failed to load legacy room {:?}: {}", vk, e);
+                all_read = false;
                 worker.mark_fetch_failure();
             }
         }
@@ -1652,6 +1669,7 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
             // send-side audit); a definitive Ok(None) is a legitimate skip.
             Err(e) => {
                 error!("Failed to load legacy rooms_meta: {}", e);
+                all_read = false;
                 worker.mark_fetch_failure();
                 None
             }
@@ -1669,6 +1687,9 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
         // one empty probe could stomp a peer probe that is mid-`Migrating`. The
         // universal 60s backstop resolves the all-nothing case; a probe that DOES
         // find rooms sets `Migrating` and hydrates (`room_count > 0` → `List`).
+        if all_read {
+            note_read(legacy_key.bytes(), Part::PerRoom);
+        }
         return;
     }
 
@@ -1712,6 +1733,19 @@ async fn migrate_legacy_per_room(legacy_key: DelegateKey, keys: Vec<ChatDelegate
             });
         });
     }
+    if all_read {
+        note_read_once_merged(legacy_key, Part::PerRoom, worker.attempt());
+    }
+}
+
+/// [`note_read`] after the deferred merge of [`hydrate_loaded_rooms`], which an
+/// outdated load `attempt` skips.
+fn note_read_once_merged(legacy_key: DelegateKey, part: Part, attempt: u32) {
+    crate::util::defer(move || {
+        if attempt == crate::components::app::chat_delegate::current_load_attempt() {
+            note_read(legacy_key.bytes(), part);
+        }
+    });
 }
 
 /// Ask the migration journal whether the sweep may merge data it read from the

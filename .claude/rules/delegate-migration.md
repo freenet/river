@@ -340,3 +340,16 @@ take, and visits only generations that answered with room data on that load.
 
 See also `.claude/rules/river-publish.md` for the publish-side workflow
 (including the runtime legacy-migration probe gate).
+
+## Two web addresses, one storage
+
+River is moving to a new web address (`docs/river-address-move.md`). The delegate
+files data under the calling app's address, and `app_address.rs` gives both of
+River's the same storage. Keep that mapping in every later generation: a generation
+without it shows no rooms at the new address.
+
+V44 and older answer the new address as if they were empty. Code that asks older
+generations must take them from `archived_recovery::asked_generations()`, which
+leaves those out there, and must never record their silence as "no data".
+If a re-key is published before the first one that has the mapping, move
+`LAST_GENERATION_BEFORE_MOVE` in `ui/src/components/app/app_move.rs` to it.

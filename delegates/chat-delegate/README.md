@@ -32,6 +32,7 @@ The node attests which web app sent a request (`MessageOrigin::WebApp`).
 `check_origin` turns that contract ID into an `Origin` and rejects a missing origin or another delegate as caller.
 `create_origin_key` prefixes every key-value key with the origin in base58 and the `:` separator (`ORIGIN_KEY_SEPARATOR`).
 A web app with a different contract ID therefore reads and lists a different set of keys.
+The one exception is River itself: its next web address gets the `Origin` of its first (`src/app_address.rs`).
 
 With an origin of `abc123`:
 
