@@ -1422,6 +1422,7 @@ fn a_returning_user_is_not_offered_the_first_screen_before_their_rooms_are_read(
     ] {
         let mut s = node_chat();
         s.chat.issues = issues;
+        assert!(!super::view::no_rooms_hint(&s.chat).contains("  "));
         none_offered(&render(s, WINDOW_SIZE), title);
     }
 }

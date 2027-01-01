@@ -1309,7 +1309,8 @@ pub(super) fn no_rooms_hint(chat: &Chat) -> &'static str {
             "After an update this can take a minute or two."
         }
         Source::Node(_) if chat.issues.older_rooms == OlderRooms::Failed => {
-            "River couldn't bring over all your rooms from an earlier version. The room list says              why, and what helps."
+            "River couldn't bring over all your rooms from an earlier version. The room list says \
+             why, and what helps."
         }
         Source::Node(_) if chat.issues.unreadable > 0 => {
             "You have rooms saved on this computer, but River couldn't read them."

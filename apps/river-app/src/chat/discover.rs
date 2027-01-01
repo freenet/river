@@ -500,7 +500,10 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
             let chips = chat.discover_chips(hits);
             let all_tags = chat.discover.all_tags;
             // Nothing more to show: no button for it.
-            let more = all_tags || tag_chips(hits).len() > chips.len();
+            let more = all_tags
+                || tag_chips(hits)
+                    .iter()
+                    .any(|t| !chips.iter().any(|c| same_tag(c, t)));
             if !chips.is_empty() {
                 body = body.child(
                     row()
