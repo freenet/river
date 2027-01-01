@@ -67,6 +67,13 @@ test("the header button is there with rooms, and the list shows listed rooms but
   await expect(cards.nth(0).getByTestId("discover-card-attribution")).toHaveText("Curated by Atlas");
   await expect(cards.nth(1).getByTestId("discover-card-attribution")).toHaveText("Summarised by Atlas (automated)");
   await expect(cards.nth(0).getByTestId("discover-card-snippet")).toContainText("decentralised software");
+  // How active each room is, most active first after featured ones. Nothing for a room Atlas could not read.
+  await expect(page.getByTestId("discover-card-activity")).toHaveText([
+    "Active today · 20+ people this week",
+    "Active this week · 5+ people",
+    "No recent messages",
+  ]);
+  await expect(cards.nth(2).getByTestId("discover-card-activity")).toHaveCount(0);
   // The owner's description is not on cards.
   await expect(page.getByTestId("discover")).not.toContainText("Anyone with the link can read this.");
   // A quiet note on the unreachable room only; it is still listed and never called dead.

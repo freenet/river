@@ -45,6 +45,7 @@
 //! every signature fail. That reads as "Discover unavailable" with a
 //! verification error, never as an empty list.
 
+use crate::activity::Activity;
 use std::collections::BTreeMap;
 
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -64,6 +65,8 @@ pub const LANDING_GENERAL: &str = "general";
 
 const EXT_SNIPPET_SRC: &str = "ss";
 const EXT_CONFIG_VERSION: &str = "cv";
+/// How active the room is ([`Activity::decode`]).
+const EXT_ACTIVITY: &str = "ac";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct SubjectId(String);
@@ -350,6 +353,9 @@ pub struct RoomHit {
     pub landing: Option<String>,
     pub has_adult_sections: Option<bool>,
     pub config_version: Option<u32>,
+    /// How active the room was when Atlas last read it. `None` unless that
+    /// reading succeeded.
+    pub activity: Option<Activity>,
 }
 
 #[derive(Clone, Debug)]
@@ -482,6 +488,12 @@ fn hit(e: &IndexEntry, f: &RoomFilter) -> Option<RoomHit> {
             .as_ref()
             .and_then(|m| m.get(EXT_CONFIG_VERSION))
             .and_then(|v| v.parse().ok()),
+        activity: e
+            .ext
+            .as_ref()
+            .filter(|_| e.verified.as_ref().is_some_and(|v| v.status.0 == "live"))
+            .and_then(|m| m.get(EXT_ACTIVITY))
+            .and_then(|v| Activity::decode(v)),
     })
 }
 

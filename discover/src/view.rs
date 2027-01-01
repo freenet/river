@@ -4,6 +4,8 @@
 //! `ui/src/components/discover.rs`, the native app in
 //! `apps/river-app/src/chat/discover.rs`.
 
+pub use crate::activity::activity_label;
+use crate::activity::most_active_first;
 use crate::atlas::{Availability, RoomHit, TextSource};
 use crate::{DiscoverIndex, Unavailable};
 
@@ -112,14 +114,23 @@ fn score(h: &RoomHit, q: &str) -> u8 {
 }
 
 /// `hits` narrowed to those matching `text` (over title, snippet and tags) and
-/// carrying every selected tag. The input order (featured first) is kept;
-/// with text, better matches (title, then tag, then snippet) come first.
-pub fn narrow(hits: &[RoomHit], text: &str, tags: &[String]) -> Vec<RoomHit> {
-    narrowed(hits, text, tags).into_iter().cloned().collect()
+/// carrying every selected tag. With text, better matches (title, then tag, then
+/// snippet) come first; then featured rooms, then the most active at `now` (Unix
+/// seconds), and otherwise the input order is kept.
+pub fn narrow(hits: &[RoomHit], text: &str, tags: &[String], now: u64) -> Vec<RoomHit> {
+    narrowed(hits, text, tags, now)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// [`narrow`], borrowing the hits rather than copying them.
-pub fn narrowed<'a>(hits: &'a [RoomHit], text: &str, tags: &[String]) -> Vec<&'a RoomHit> {
+pub fn narrowed<'a>(
+    hits: &'a [RoomHit],
+    text: &str,
+    tags: &[String],
+    now: u64,
+) -> Vec<&'a RoomHit> {
     let q = text.trim().to_lowercase();
     let wanted: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
     let mut scored: Vec<(u8, &RoomHit)> = hits
@@ -138,14 +149,20 @@ pub fn narrowed<'a>(hits: &'a [RoomHit], text: &str, tags: &[String]) -> Vec<&'a
             }
         })
         .collect();
-    // Stable: equal scores keep Atlas's order.
-    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+    // Stable: what is equal keeps Atlas's order.
+    scored.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then(b.featured.cmp(&a.featured))
+            .then_with(|| most_active_first(a.activity.as_ref(), b.activity.as_ref(), now))
+    });
     scored.into_iter().map(|(_, h)| h).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: u64 = 1_800_000_000;
 
     fn hit(title: &str, snippet: &str, tags: &[&str], featured: bool) -> RoomHit {
         RoomHit {
@@ -162,6 +179,7 @@ mod tests {
             landing: Some("general".into()),
             has_adult_sections: Some(false),
             config_version: None,
+            activity: None,
         }
     }
 
@@ -226,14 +244,14 @@ mod tests {
             hit("Cooking", "recipes", &["Rusty"], false),
             hit("Music", "songs", &["art"], false),
         ];
-        let got: Vec<_> = narrow(&hits, "rust", &[])
+        let got: Vec<_> = narrow(&hits, "rust", &[], NOW)
             .into_iter()
             .map(|h| h.title)
             .collect();
         // Title match first, then tag, then snippet.
         assert_eq!(got, ["Rust Lounge", "Cooking", "Gardeners"]);
-        assert!(narrow(&hits, "zzz", &[]).is_empty());
-        assert_eq!(narrow(&hits, "  ", &[]).len(), 4);
+        assert!(narrow(&hits, "zzz", &[], NOW).is_empty());
+        assert_eq!(narrow(&hits, "  ", &[], NOW).len(), 4);
     }
 
     #[test]
@@ -248,6 +266,7 @@ mod tests {
                 &hits,
                 "",
                 &tags.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                NOW,
             )
             .into_iter()
             .map(|h| h.title)
@@ -256,6 +275,50 @@ mod tests {
         assert_eq!(got(&["x"]), ["A", "B", "C"]);
         assert_eq!(got(&["x", "y"]), ["A", "C"]);
         assert!(got(&["nope"]).is_empty());
+    }
+
+    #[test]
+    fn active_rooms_come_first_after_better_matches_and_featured_rooms() {
+        use crate::activity::Activity;
+        let room = |title: &str, tags: &[&str], featured, ago: Option<u64>| RoomHit {
+            activity: ago.and_then(|a| Activity::decode(&format!("{NOW}.{}.5", NOW - a))),
+            ..hit(title, "", tags, featured)
+        };
+        let day = 24 * 3600;
+        let hits = vec![
+            room("Quiet chat", &[], false, Some(20 * day)),
+            room("Unmeasured chat", &[], false, None),
+            room("Busy", &["chat"], false, Some(60)),
+            room("Lively chat", &[], false, Some(60)),
+            room("Featured chat", &[], true, None),
+        ];
+        let got = |text| -> Vec<String> {
+            narrow(&hits, text, &[], NOW)
+                .into_iter()
+                .map(|h| h.title)
+                .collect()
+        };
+        assert_eq!(
+            got(""),
+            [
+                "Featured chat",
+                "Busy",
+                "Lively chat",
+                "Unmeasured chat",
+                "Quiet chat"
+            ]
+        );
+        // "Busy" matches by its tag only.
+        assert_eq!(
+            got("chat"),
+            [
+                "Featured chat",
+                "Lively chat",
+                "Unmeasured chat",
+                "Quiet chat",
+                "Busy"
+            ]
+        );
     }
 
     #[test]
