@@ -286,6 +286,14 @@ bug from #251: newly-joined private-room members render
 because the back-filled blob arrives in a *subsequent* state update that
 the in-memory map never sees.
 
+`room_state.recent_messages.actions_state` (edits, reactions, deletions) is
+`#[serde(skip)]` too, and `apply_delta`, merges and `post_apply_cleanup` rebuild
+it from public actions only. Without a rebuild that decrypts, a private room
+shows deleted messages and old text again. So a fetched state goes through
+`RoomData::after_fetched_state` (secrets first, then actions), a normalized one
+through `RoomData::store_normalized`, and any other path calls
+`RoomData::rebuild_actions_state`.
+
 `repopulate_secrets_from_state` also folds in `room_data.invitation_secrets`
 (secrets carried in the `Invitation` artifact) for versions the contract
 has not yet provided an owner-signed blob for; the owner-signed blob is

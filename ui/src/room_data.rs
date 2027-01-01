@@ -1014,6 +1014,36 @@ impl RoomData {
             .rebuild_actions_state_with_decrypted(&decrypted_actions);
     }
 
+    /// [`Self::rebuild_private_actions_state`] for a private room, the public
+    /// rebuild for a public one. Needed wherever a state arrives decoded:
+    /// `actions_state` is `#[serde(skip)]`.
+    pub fn rebuild_actions_state(&mut self) {
+        if self.is_private() {
+            self.rebuild_private_actions_state();
+        } else {
+            self.room_state.recent_messages.rebuild_actions_state();
+        }
+    }
+
+    /// Replace the state with its `ChatRoomStateV1::normalized` form. That
+    /// cleanup rebuilds only the public actions.
+    pub fn store_normalized(&mut self, normalized: ChatRoomStateV1) {
+        self.room_state = normalized;
+        self.rebuild_private_actions_state();
+    }
+
+    /// Bring everything derived from `room_state` up to date after a fetched
+    /// state was merged into it or replaced it. True when a DM purge this
+    /// device signed had to be signed again, so the room needs a sync.
+    pub fn after_fetched_state(&mut self) -> bool {
+        self.capture_self_membership_data(&self.parameters());
+        // The fetched state may be the first to carry a secret for this member
+        // (#251). The actions are decrypted with the secrets, so they go second.
+        self.repopulate_secrets_from_state();
+        self.rebuild_actions_state();
+        self.heal_own_purges()
+    }
+
     /// Get a reference to the current secret (convenience method)
     pub fn current_secret(&self) -> Option<&[u8; 32]> {
         self.current_secret_version
@@ -7564,6 +7594,190 @@ mod tests {
         );
     }
 
+    /// A room whose owner sent two messages, then edited and reacted to the
+    /// first and deleted the second. Returns the ids of both.
+    fn room_with_actions(privacy: PrivacyMode) -> (RoomData, MessageId, MessageId) {
+        use river_core::room_state::content::{
+            ActionContentV1, TextContentV1, ACTION_CONTENT_VERSION, CONTENT_TYPE_ACTION,
+            CONTENT_TYPE_TEXT, TEXT_CONTENT_VERSION,
+        };
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+
+        let mut rng = rand::thread_rng();
+        let owner_sk = SigningKey::generate(&mut rng);
+        let owner_id: MemberId = owner_sk.verifying_key().into();
+        let mut room = make_private_owner_room(&owner_sk, &SigningKey::generate(&mut rng));
+        if privacy == PrivacyMode::Public {
+            let config = Configuration {
+                owner_member_id: owner_id,
+                ..Configuration::default()
+            };
+            room.room_state.configuration = AuthorizedConfigurationV1::new(config, &owner_sk);
+        }
+        let (secret, version) = room.get_secret().map(|(s, v)| (*s, v)).unwrap();
+        let start = get_current_system_time();
+        let mut send = |content: RoomMessageBody| {
+            let messages = &mut room.room_state.recent_messages.messages;
+            let message = MessageV1 {
+                room_owner: owner_id,
+                author: owner_id,
+                time: (start + std::time::Duration::from_secs(messages.len() as u64)).into(),
+                content,
+            };
+            messages.push(AuthorizedMessageV1::new(message, &owner_sk));
+            messages.last().unwrap().id()
+        };
+        let body = |content_type, content_version, data: Vec<u8>| match privacy {
+            PrivacyMode::Public => RoomMessageBody::public_raw(content_type, content_version, data),
+            PrivacyMode::Private => {
+                let (ciphertext, nonce) =
+                    crate::util::ecies::encrypt_with_symmetric_key(&secret, &data);
+                RoomMessageBody::private(content_type, content_version, ciphertext, nonce, version)
+            }
+        };
+        let text = |text: &str| {
+            let data = TextContentV1::new(text.to_string()).encode();
+            body(CONTENT_TYPE_TEXT, TEXT_CONTENT_VERSION, data)
+        };
+        let action = |action: ActionContentV1| {
+            body(CONTENT_TYPE_ACTION, ACTION_CONTENT_VERSION, action.encode())
+        };
+        let kept = send(text("before the edit"));
+        let deleted = send(text("delete me"));
+        send(action(ActionContentV1::edit(
+            kept.clone(),
+            "edited".to_string(),
+        )));
+        send(action(ActionContentV1::reaction(
+            kept.clone(),
+            "👍".to_string(),
+        )));
+        send(action(ActionContentV1::delete(deleted.clone())));
+        (room, kept, deleted)
+    }
+
+    fn assert_actions_show(room: &RoomData, kept: &MessageId, deleted: &MessageId) {
+        let messages = &room.room_state.recent_messages;
+        let edited = messages.messages.iter().find(|m| m.id() == *kept).unwrap();
+        let text = messages.effective_text(edited);
+        assert_eq!(text.as_deref(), Some("edited"), "the edit is lost");
+        assert!(
+            messages
+                .reactions(kept)
+                .is_some_and(|r| r.contains_key("👍")),
+            "the reaction is lost"
+        );
+        assert!(messages.is_deleted(deleted), "the deleted message is back");
+    }
+
+    /// `room`'s state as a peer sends it: without the `actions_state` cache.
+    fn fetched(room: &RoomData) -> ChatRoomStateV1 {
+        crate::util::from_cbor_slice(&to_cbor_vec(&room.room_state))
+    }
+
+    /// Merging a fetched state into a private room used to undo its edits,
+    /// reactions and deletions on screen until the next message.
+    #[test]
+    fn private_actions_survive_merging_a_fetched_state() {
+        use crate::components::app::freenet_api::response_handler::get_response::merge_recovered_into_room;
+        let (mut room, kept, deleted) = room_with_actions(PrivacyMode::Private);
+        room.rebuild_private_actions_state();
+        assert_actions_show(&room, &kept, &deleted);
+
+        let fetched = fetched(&room);
+        let owner_vk = room.owner_vk;
+        assert!(merge_recovered_into_room(&mut room, fetched, owner_vk));
+        assert_actions_show(&room, &kept, &deleted);
+    }
+
+    /// A decoded state that replaces the room's, as on the first sync of an
+    /// imported room, brings no `actions_state` in a public room either. The
+    /// secrets, not stored either (#251), must be back before the actions.
+    #[test]
+    fn actions_show_after_a_fetched_state_replaces_the_room() {
+        for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
+            let (mut room, kept, deleted) = room_with_actions(privacy);
+            room.room_state = fetched(&room);
+            room.invitation_secrets = room.secrets.drain().collect();
+            room.current_secret_version = None;
+            room.after_fetched_state();
+            assert_actions_show(&room, &kept, &deleted);
+        }
+    }
+
+    use crate::components::app::freenet_api::room_synchronizer::RoomSynchronizer;
+
+    /// Put `room` in `ROOMS`, run `step` as the app would, and return the room.
+    fn after_step(room: RoomData, step: impl AsyncFnOnce(&mut RoomSynchronizer)) -> RoomData {
+        use crate::components::app::ROOMS;
+        use dioxus::prelude::*;
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let owner_vk = room.owner_vk;
+            ROOMS.with_mut(|rooms| rooms.map.insert(owner_vk, room));
+            futures::executor::block_on(step(&mut RoomSynchronizer::new()));
+            let room = ROOMS.read().map[&owner_vk].clone();
+            room
+        })
+    }
+
+    /// A reload, through the real GET handler: for a room this device holds,
+    /// and for an imported one that is still a placeholder.
+    #[test]
+    fn actions_show_after_the_get_handler_refreshes_a_room() {
+        use crate::components::app::freenet_api::response_handler::get_response::handle_get_response;
+        for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
+            for imported in [false, true] {
+                let (mut room, kept, deleted) = room_with_actions(privacy.clone());
+                room.rebuild_actions_state();
+                let state = to_cbor_vec(&room.room_state);
+                let key = crate::util::owner_vk_to_contract_key(&room.owner_vk);
+                if imported {
+                    room.room_state = ChatRoomStateV1::default();
+                } else {
+                    // The actions are news to this device.
+                    room.room_state.recent_messages.messages.truncate(2);
+                    room.rebuild_actions_state();
+                }
+                let room = after_step(room, async |sync| {
+                    handle_get_response(sync, key, vec![], state).await.unwrap()
+                });
+                assert_actions_show(&room, &kept, &deleted);
+            }
+        }
+    }
+
+    /// The rooms of an older chat delegate arrive decoded too.
+    #[test]
+    fn actions_show_in_a_room_from_an_older_delegate() {
+        use crate::components::app::freenet_api::delegate_migration::{
+            LiveImportSeam, RiverImportSeam,
+        };
+        for privacy in [PrivacyMode::Public, PrivacyMode::Private] {
+            let (room, kept, deleted) = room_with_actions(privacy);
+            let stored = rooms_holding(room.owner_vk, room.clone());
+            let room = after_step(room, async |_| {
+                crate::components::app::chat_delegate::mark_room_set_complete(0);
+                LiveImportSeam::new(0).merge_rooms(stored, 0).await.unwrap()
+            });
+            assert_actions_show(&room, &kept, &deleted);
+        }
+    }
+
+    /// Before it sends a room, the sync stores the state as cleanup leaves it.
+    #[test]
+    fn private_actions_survive_the_cleanup_before_a_sync() {
+        let (mut room, kept, deleted) = room_with_actions(PrivacyMode::Private);
+        room.rebuild_actions_state();
+        let normalized = room.room_state.normalized(&room.parameters()).unwrap();
+        assert!(
+            !normalized.recent_messages.is_edited(&kept),
+            "premise: cleanup drops the private actions"
+        );
+        room.store_normalized(normalized);
+        assert_actions_show(&room, &kept, &deleted);
+    }
+
     /// Fix 1 (#228 PR 2 v2): UI-side `rotate_secret` derives the new
     /// secret deterministically via `key_derivation::derive_room_secret`,
     /// so two replicas (UI + delegate, or two devices) produce the
@@ -8853,14 +9067,16 @@ mod tests {
 
     /// Source-grep pin test: every state-ingestion path in the
     /// synchronizer AND response-handler must call
-    /// `repopulate_secrets_from_state`. The helper is the load-bearing
-    /// fix for #251 — if a future refactor drops the call from any
-    /// path, the regression returns silently (the unit tests above only
+    /// `repopulate_secrets_from_state`, itself or through
+    /// `after_fetched_state`. `repopulate_secrets_from_state` is the
+    /// load-bearing fix for #251 — if a future refactor drops the call from
+    /// any path, the regression returns silently (the unit tests above only
     /// verify the helper's contract, not that its call sites still
-    /// exist). See the bug-prevention-patterns guidance on source-grep
-    /// pins in `~/code/freenet/.claude/rules/bug-prevention-patterns.md`.
+    /// exist). The other entries pin the calls that restore the edits,
+    /// reactions and deletions. See the bug-prevention-patterns guidance on
+    /// source-grep pins in `~/code/freenet/.claude/rules/bug-prevention-patterns.md`.
     ///
-    /// The match is a literal substring (`"repopulate_secrets_from_state("`)
+    /// The match is a literal substring (e.g. `"repopulate_secrets_from_state("`)
     /// rather than a regex, so a comment elsewhere in the file that
     /// merely mentions the function name will inflate the count and
     /// fail the assertion — that's a deliberate fail-closed posture.
@@ -8872,23 +9088,55 @@ mod tests {
     /// expected count.
     #[test]
     fn repopulate_secrets_call_sites_pinned() {
-        // (path-for-error-messages, expected_call_count, file_contents)
-        let sites: &[(&str, usize, &str)] = &[
+        // (path-for-error-messages, call, expected_call_count, file_contents)
+        let sites: &[(&str, &str, usize, &str)] = &[
             (
                 "ui/src/components/app/freenet_api/room_synchronizer.rs",
+                "repopulate_secrets_from_state(",
                 2, // apply_delta_inner + update_room_state_inner
                 include_str!("components/app/freenet_api/room_synchronizer.rs"),
             ),
             (
                 "ui/src/components/app/freenet_api/response_handler.rs",
+                "repopulate_secrets_from_state(",
                 1, // handle_load_rooms_response
                 include_str!("components/app/freenet_api/response_handler.rs"),
             ),
             (
+                "ui/src/components/app/freenet_api/room_synchronizer.rs",
+                "store_normalized(",
+                1, // process_rooms
+                include_str!("components/app/freenet_api/room_synchronizer.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/delegate_migration.rs",
+                "repopulate_secrets_from_state(",
+                1, // merge_rooms
+                include_str!("components/app/freenet_api/delegate_migration.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/delegate_migration.rs",
+                "rebuild_actions_state(",
+                1, // merge_rooms
+                include_str!("components/app/freenet_api/delegate_migration.rs"),
+            ),
+            (
                 "ui/src/components/app/freenet_api/response_handler/get_response.rs",
-                // re-accept refresh (freenet/river#367) + pending-invite branch
-                // + existing-room (replace) + existing-room (merge)
-                // + `merge_recovered_into_room`.
+                "rebuild_actions_state(",
+                1, // pending-invite branch
+                include_str!("components/app/freenet_api/response_handler/get_response.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/response_handler/get_response.rs",
+                "repopulate_secrets_from_state(",
+                1, // pending-invite branch
+                include_str!("components/app/freenet_api/response_handler/get_response.rs"),
+            ),
+            (
+                "ui/src/components/app/freenet_api/response_handler/get_response.rs",
+                "after_fetched_state(",
+                // re-accept refresh (freenet/river#367) + existing-room (replace)
+                // + existing-room (merge) + `merge_recovered_into_room`.
                 // The #367 path is the structural re-accept backstop: when a GET
                 // for a pending invite arrives for a room the user is ALREADY in
                 // under their held self_sk, the handler short-circuits to a no-op
@@ -8898,19 +9146,19 @@ mod tests {
                 // is adopted into RoomData (placeholder replace or CRDT merge,
                 // one call after either) and its private-room secrets must be
                 // repopulated, exactly like the normal existing-room GET path.
-                5,
+                4,
                 include_str!("components/app/freenet_api/response_handler/get_response.rs"),
             ),
         ];
 
-        for (path, expected, contents) in sites {
-            let actual = contents.matches("repopulate_secrets_from_state(").count();
+        for (path, call, expected, contents) in sites {
+            let actual = contents.matches(call).count();
             assert_eq!(
                 actual, *expected,
-                "expected {} call(s) to `repopulate_secrets_from_state` in {}, found {}. \
-                 Removing this call regresses #251 — see RoomData::repopulate_secrets_from_state \
-                 doc-comment.",
-                expected, path, actual
+                "expected {} `{}` call(s) in {}, found {}. Removing one regresses #251 or \
+                 undoes edits, reactions and deletions on screen — see \
+                 RoomData::after_fetched_state.",
+                expected, call, path, actual
             );
         }
     }

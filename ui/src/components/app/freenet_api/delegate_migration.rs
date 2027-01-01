@@ -1364,10 +1364,11 @@ impl RiverImportSeam for LiveImportSeam {
                 let merged = chat_delegate::with_identity_source_ranks(|ranks| {
                     apply_recovered_rooms(current, rooms, source_rank, ranks)
                 });
-                // Re-decrypt secrets for merged rooms (they are #[serde(skip)]),
-                // as the sweep's hydrate does. Idempotent and cheap.
+                // Rebuild the secrets and actions of merged rooms (they are
+                // #[serde(skip)]), as the sweep's hydrate does. Idempotent and cheap.
                 for room_data in current.map.values_mut() {
                     room_data.repopulate_secrets_from_state();
+                    room_data.rebuild_actions_state();
                 }
                 crate::components::direct_messages::commit_dm_cutoff_plan(
                     crate::components::direct_messages::dm_cutoff_plan(

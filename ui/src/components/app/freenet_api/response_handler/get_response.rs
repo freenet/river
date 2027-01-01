@@ -232,11 +232,11 @@ pub async fn handle_get_response(
                 );
 
                 // Refresh-only: merge the retrieved network state into the
-                // existing RoomData and repopulate secrets, exactly as the
-                // existing-room refresh path does. Do NOT touch `self_sk`,
-                // membership, or self-credentials. Deferred (like every other
-                // ROOMS mutation in this handler) to avoid a borrow conflict
-                // with the synchronous signal reads above.
+                // existing RoomData, exactly as the existing-room refresh
+                // path does. Do NOT touch `self_sk`, membership, or
+                // self-credentials. Deferred (like every other ROOMS mutation
+                // in this handler) to avoid a borrow conflict with the
+                // synchronous signal reads above.
                 crate::util::defer(move || {
                     let purges_healed = ROOMS.with_mut(|rooms| {
                         let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
@@ -248,13 +248,7 @@ pub async fn handle_get_response(
                             &params,
                             &retrieved_state,
                         ) {
-                            Ok(_) => {
-                                room_data.capture_self_membership_data(&params);
-                                let _ = room_data.repopulate_secrets_from_state();
-                                // A DM purge this device signed that the
-                                // network's winning envelope omits.
-                                room_data.heal_own_purges()
-                            }
+                            Ok(_) => room_data.after_fetched_state(),
                             Err(e) => {
                                 error!(
                                     "Re-accept refresh: failed to merge state for room \
@@ -712,7 +706,7 @@ pub async fn handle_get_response(
                     // publish, so this is treated as "already a member" — it
                     // SKIPS the membership block below and nothing else. Do not
                     // early-return here: real work follows this block
-                    // (`rebuild_private_actions_state` and the rest of the
+                    // (`rebuild_actions_state` and the rest of the
                     // accept path) that has nothing to do with the identity.
                     // Unreachable in practice on this path, which assigns
                     // `self_sk` a few lines above.
@@ -784,13 +778,7 @@ pub async fn handle_get_response(
 
                     // Rebuild actions_state from action messages (edit, delete, reaction)
                     // This is needed because actions_state is #[serde(skip)] and not serialized
-                    if room_data.is_private() {
-                        // Re-derive with decrypted private action payloads (#310).
-                        room_data.rebuild_private_actions_state();
-                    } else {
-                        // Public room - rebuild from public action messages
-                        room_data.room_state.recent_messages.rebuild_actions_state();
-                    }
+                    room_data.rebuild_actions_state();
                 });
             });
 
@@ -1131,22 +1119,7 @@ pub async fn handle_get_response(
                             // until the post-PUT subscription delivers the
                             // network state back. Transient and self-healing.
                             room_data.room_state = retrieved_state;
-                            room_data.capture_self_membership_data(&params);
-                            // #251: a refresh/suspension GET on an imported room
-                            // may be the first state arrival carrying our
-                            // encrypted_secrets back-fill. The wholesale
-                            // `room_state = retrieved_state` above does NOT
-                            // touch the in-memory `secrets` HashMap (that's a
-                            // separate #[serde(skip)] field on `RoomData`), so
-                            // any stale entries from a previous state would
-                            // linger; repopulate decrypts whatever versions
-                            // the new state carries for us, and the contains-
-                            // key guard inside the helper makes lingering
-                            // entries from a prior state harmless.
-                            let _ = room_data.repopulate_secrets_from_state();
-                            // A DM purge this device signed that the network's
-                            // winning envelope omits.
-                            room_data.heal_own_purges()
+                            room_data.after_fetched_state()
                         } else {
                             match crate::room_data::merge_converging(
                                 &mut room_data.room_state,
@@ -1158,17 +1131,7 @@ pub async fn handle_get_response(
                                         "Successfully merged refreshed state for room {:?}",
                                         MemberId::from(owner_vk)
                                     );
-                                    room_data.capture_self_membership_data(&params);
-                                    // #251: the refresh/suspension GET may be
-                                    // the first response carrying a
-                                    // newly-back-filled or newly-rotated
-                                    // encrypted_secrets blob for us. Without
-                                    // this, the in-memory `secrets` map stays
-                                    // stale until the next subscription update.
-                                    let _ = room_data.repopulate_secrets_from_state();
-                                    // A DM purge this device signed that the
-                                    // network's winning envelope omits.
-                                    room_data.heal_own_purges()
+                                    room_data.after_fetched_state()
                                 }
                                 Err(e) => {
                                     error!(
@@ -1826,11 +1789,8 @@ pub(crate) fn merge_recovered_into_room(
         }
         room_data.room_state = merged;
     }
-    room_data.capture_self_membership_data(&params);
-    let _ = room_data.repopulate_secrets_from_state();
-    // A DM purge this device signed that the recovered state's winning
-    // envelope omits (published with the room's next sync).
-    let _ = room_data.heal_own_purges();
+    // A purge signed again here is published with the room's next sync.
+    let _ = room_data.after_fetched_state();
     true
 }
 
