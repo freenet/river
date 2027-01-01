@@ -33,10 +33,6 @@ jobs:
     - name: Test the base resolution and both WASM migration gates on throwaway repos
       run: ./scripts/tests/ci-published-base-test.sh
 
-    - name: Test that the legacy-delegate gate builds core with core's own toolchain
-      # Here because it needs full history and b3sum. The gate itself runs only at publish.
-      run: ./scripts/tests/legacy-delegate-gate-toolchain-test.sh
-
     - name: Verify committed delegate WASM changes include a migration entry
       # Compared against the published lineage, not a stacked PR's unpublished
       # base (scripts/ci-published-base.sh). Passed via env: a branch name is
@@ -52,3 +48,9 @@ jobs:
     - name: Verify every retired delegate generation is in the legacy-delegate gate manifest
       if: always()
       run: ./scripts/legacy-delegate-gate/check-manifest-coverage.sh
+
+    - name: Test that the legacy-delegate gate builds core with core's own toolchain
+      # Here because it needs full history and b3sum. The gate itself runs only at publish.
+      # Last, because it also runs the checks above and would hide which one failed.
+      if: always()
+      run: ./scripts/tests/legacy-delegate-gate-toolchain-test.sh
