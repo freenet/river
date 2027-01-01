@@ -21,6 +21,13 @@ Builds and deploys River to Freenet, handling delegate/contract key migration to
 
 **CRITICAL: CodeHash = BLAKE3(wasm), NOT SHA256(wasm).** A Feb 2026 incident produced wrong migration keys because SHA256 was used instead of BLAKE3, breaking delegate migration and losing user rooms.
 
+## Moving to the new web address
+
+River will move to another web address once. Until `docs/river-address-move.md` says
+otherwise, publish only at the current one. Never run `fdev website forward` on it, with
+or without `--final`: only a page at that address can read delegates up to V44, so rooms
+not yet copied would be out of reach, with `--final` for good.
+
 ## Pre-Publish Checklist
 
 ### Step 1: Determine if Delegate/Contract WASM Changed

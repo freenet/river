@@ -82,9 +82,9 @@ state = "00000016392571fc44bf854a9a809de9b938c2ec17501f4b152de3a916ff51f17e3d1bb
 app_id = "river.chat-delegate"
 wasm_path = "ui/public/contracts/chat_delegate.wasm"
 pointer_key = "6qF2H5JRPBxbKC45UtPnzdDzyfsejYFW1UwDLGDU66mu"
-version = 20
-code_hash = "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3"
-state = "00000014c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3687da2a6293bda94218d8dab32c01e26b80d0d796bef96bf6696a982fde1f807582122b86b04807c1f7dd11f5ab3e3860bb38fbd5deacbbb054730fea730ea06"
+version = 21
+code_hash = "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e"
+state = "000000150077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e8a732c14b14a05c2e37fdcb34c15d6b2ef3a7a1538fc9947f1db46c51113a768ca1d973215fd5b21fc547784c00472e585ba49bc582709a9c59f89005d75c50c"
 # SCOPE, and it matters most here. Resolving this pointer correctly tells you
 # the delegate's current key. It does NOT tell you that the user's secrets came
 # with it: delegate secrets only move when River's own UI has run on that user's
