@@ -185,7 +185,7 @@ jobs:
         run: desktop-file-validate desktop/packaging/linux/org.freenet.River.desktop
       - name: Package
         run: desktop/packaging/package-linux.sh target/release/river "$VERSION" ../dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Linux is not signed, so this is the release asset as-is.
           name: release-linux
@@ -256,7 +256,7 @@ jobs:
         run: bash desktop/packaging/update-keys.sh check target/aarch64-apple-darwin/release/river
       - name: Check the build has Anyone can join
         run: scripts/check-open-admission.sh target/aarch64-apple-darwin/release/river
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-bin-arm64
           path: apps/target/aarch64-apple-darwin/release/river
@@ -293,7 +293,7 @@ jobs:
       # lowers the short key literals into immediate stores, so a byte grep cannot see them, and
       # this arm64 runner cannot execute the binary to ask it. The view tests cover the controls
       # on every OS.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-bin-x86_64
           path: apps/target/x86_64-apple-darwin/release/river
@@ -339,7 +339,7 @@ jobs:
       # Checks its contents; the uploaded copy is only for inspecting a dry run.
       - name: Build River.dmg (unsigned)
         run: desktop/packaging/make-dmg.sh ../dist/River.app "$VERSION" ../dist/unsigned-dmg
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-macos-dmg
           path: dist/unsigned-dmg/River-*.dmg
@@ -347,7 +347,7 @@ jobs:
       # upload-artifact drops file modes; a tarball keeps the executable bit.
       - name: Archive River.app
         run: tar -czf ../dist/River-unsigned.app.tar.gz -C ../dist River.app
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-macos
           path: dist/River-unsigned.app.tar.gz
@@ -387,7 +387,7 @@ jobs:
       - name: Package (unsigned, for checking)
         shell: pwsh
         run: desktop/packaging/package-windows.ps1 -Exe target/release/river.exe -Version $env:VERSION -OutDir ../dist -Suffix '-UNSIGNED'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-windows
           path: |
@@ -429,7 +429,7 @@ jobs:
 
           EOF
           cat notes/header.md
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # Not release-*: github-release downloads that pattern as assets.
           name: notes-header
@@ -520,7 +520,7 @@ jobs:
           apps/desktop/packaging/sign-macos.sh dist/River.app \
             "release/River-$VERSION-macos-universal.zip"
       # The zip is uploaded first, so a slow or hung DMG step can never cost the release.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
           path: release/River-*-macos-universal.zip
@@ -549,7 +549,7 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/cert.p12" || true
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.dmg.outcome == 'success'
         with:
           name: release-macos-dmg
@@ -686,7 +686,7 @@ jobs:
           if ($a -ne $b) { throw "the bare river.exe ($a) is not the exe inside the zip ($b)" }
           $sig = Get-AuthenticodeSignature $bare
           if ($sig.Status -ne 'Valid') { throw "Unsigned or invalid: $bare" }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
           path: |
