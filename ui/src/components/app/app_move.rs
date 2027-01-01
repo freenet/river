@@ -41,7 +41,7 @@ pub(crate) const RIVER_APP_NEXT: &str = "GG5tGcBPGmRpGhNsyyo961pwxzjch4TmFBFkPtp
 /// The last registered delegate generation that does not know the new address
 /// (V44). If another re-key is published before the one that knows it, this
 /// must become that newer generation.
-const LAST_GENERATION_BEFORE_MOVE: [u8; 32] = [
+pub(crate) const LAST_GENERATION_BEFORE_MOVE: [u8; 32] = [
     0x58, 0x6a, 0x64, 0x18, 0x1e, 0x33, 0x4b, 0x72, 0x35, 0x53, 0xfc, 0x02, 0x52, 0x98, 0x21, 0x5d,
     0x91, 0xa3, 0x44, 0x6c, 0x8d, 0xa4, 0x4e, 0xed, 0x29, 0x1e, 0xc0, 0xff, 0x7a, 0x80, 0xb6, 0x10,
 ];
@@ -480,7 +480,8 @@ async fn save_and_record(value: &[u8]) -> Result<(), String> {
     // take that for data to copy.
     let (tx, rx) = futures::channel::oneshot::channel();
     crate::util::defer(move || {
-        let _ = tx.send(super::ROOMS.peek().map.is_empty());
+        let rooms = super::ROOMS.peek();
+        let _ = tx.send(rooms.map.is_empty() && rooms.removed_rooms.is_empty());
     });
     if !rx.await.unwrap_or(false) {
         super::chat_delegate::flush_rooms_to_delegate().await?;

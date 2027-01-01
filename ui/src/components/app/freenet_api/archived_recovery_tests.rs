@@ -696,6 +696,73 @@ fn a_generation_given_up_on_stays_so_across_a_re_key() {
     assert!(left_unread(&state));
 }
 
+/// The delegates up to V44 dropped that count when they carried a record, so
+/// "done" in a carried one may hide a generation that never answered. It is
+/// asked once more.
+#[test]
+fn a_carried_record_that_may_hide_a_silent_generation_is_asked_again() {
+    let from = app_move::LAST_GENERATION_BEFORE_MOVE;
+    let carried = |old: Record| record_carried(None, old, from);
+    let old = Record {
+        done: true,
+        carried_from: Some([7; 32]),
+        ..Default::default()
+    };
+    let record = carried(old.clone());
+    assert!(!record.done);
+    assert!(probe_wanted(Some(&record), false, false, 0));
+    // Its own search: the count is there, or every generation answered.
+    let own = carried(Record {
+        carried_from: None,
+        ..old
+    });
+    assert!(own.done);
+}
+
+/// The offer of an older identity comes back by reading its generation again. A
+/// load on which that generation stays silent, or is read only in part, must not
+/// count as a decision.
+#[test]
+fn an_offer_stays_open_while_its_generation_was_not_read() {
+    let mut state = State {
+        record: Some(Record {
+            done: true,
+            review: true,
+            active: vec![[1; 32], [2; 32]],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let open = |state: &State| review_after(true, false, offers_unseen(state));
+    assert!(open(&state), "both silent");
+    for (key, part) in [
+        ([1; 32], Part::PerRoom),
+        ([1; 32], Part::Blob),
+        ([2; 32], Part::Blob),
+    ] {
+        state.read_now.push((key, part));
+        assert!(open(&state), "{state:?}", state = state.read_now);
+    }
+    state.read_now.push(([2; 32], Part::PerRoom));
+    assert!(!open(&state), "read, and nothing is on offer");
+}
+
+/// Every end of the sweep's two reads says whether the generation was read, and
+/// every failure of the per-room one that it was not.
+#[test]
+fn the_sweep_says_what_it_read() {
+    let src = crate::util::strip_comments(include_str!("response_handler.rs"));
+    let src = src.split("mod tests {").next().unwrap();
+    let from = src.find("async fn migrate_legacy_per_room(").unwrap();
+    let per_room = &src[from..from + src[from..].find("\n}\n").unwrap()];
+    let failures = per_room.matches("worker.mark_fetch_failure();").count();
+    // The last failure, a refused merge, returns.
+    assert_eq!(per_room.matches("all_read = false;").count(), failures - 1);
+    assert_eq!(per_room.matches("Part::PerRoom").count(), 3);
+    assert_eq!(per_room.matches("if all_read {").count(), 2);
+    assert_eq!(src.matches("Part::Blob").count(), 2);
+}
+
 /// The sweep under way counts its answers against the generations it asked, so
 /// one found in an earlier record waits for the next read.
 #[test]

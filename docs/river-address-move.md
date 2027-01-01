@@ -28,7 +28,8 @@ address as if they held nothing, and always will.
   acceptable.
 - **When in doubt, no record.** The old page does not write it while a generation is
   unread, silent or given up on, while a copy failed or was refused, or while an older
-  identity is on offer. The next load tries again.
+  identity is on offer. The next load tries again, except for a generation given up
+  on: only "Look for rooms from older versions" asks that one again.
 - **The old page writes the record already today**, so most people will not notice
   the move. Someone whose rooms came from V41 or older needs a second load of the old
   page after this release. A later re-key copies the record from the generation before it.

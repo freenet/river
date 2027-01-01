@@ -1258,7 +1258,8 @@ pub(crate) trait RiverImportSeam {
         record: super::archived_recovery::Record,
     ) -> impl Future<Output = Result<(), String>>;
 
-    /// Whether a walk carried the archived-generation record (or found none).
+    /// Whether the newest archived-generation record was carried, or there is
+    /// none.
     fn note_record_carried(&mut self, _carried: bool) {}
 
     /// Persist everything merged so far; `Ok` only when the save REALLY
@@ -2619,9 +2620,7 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
     // Before anything is imported, so a tab closed during the walk keeps it. A
     // failure must not hold up the rooms: the next walk tries again, or, once
     // this predecessor is resolved, the top-up ([`top_up_from_with`]).
-    let carried = carry_newest_record(&mut reader, &mut seam, lineage).await;
-    seam.note_record_carried(carried.is_ok());
-    if let Err(e) = carried {
+    if let Err(e) = carry_newest_record(&mut reader, &mut seam, lineage).await {
         warn!("archived generations: the earlier record was not carried over ({e})");
     }
     let mut writer = RiverSuccessorIo::new(channel, seam, successor.clone()).with_lineage(lineage);
@@ -2644,32 +2643,46 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
 }
 
 /// Carry the archived-generation record of the newest predecessor in `lineage`
-/// that has one. `reader` must be pre-warmed for `lineage`.
+/// that has one, and tell `seam` whether that one is known. `reader` must be
+/// pre-warmed for `lineage`.
 async fn carry_newest_record<C: RiverDelegateChannel, S: RiverImportSeam>(
     reader: &mut RiverPredecessorIo<'_, C>,
     seam: &mut S,
     lineage: &[DelegateLineageEntry],
 ) -> Result<(), String> {
-    match newest_archived_record(reader, lineage).await? {
-        Some((from, record)) => seam.carry_archived_record(from, record).await,
-        None => Ok(()),
+    let mut passed_over = false;
+    let result = match newest_archived_record(reader, lineage, &mut passed_over).await {
+        Ok(Some((from, record))) => seam.carry_archived_record(from, record).await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if !lineage.is_empty() {
+        seam.note_record_carried(result.is_ok() && !passed_over);
     }
+    result
 }
 
 /// The archived-generation record of the newest predecessor that has one, with
 /// that predecessor's key (freenet/river#1276). Asks only a predecessor whose
 /// pre-warm listing names one, so without one it sends nothing. `Err` when that
 /// record could not be read; an older one must not stand in for it.
+/// `passed_over`: a newer predecessor is installed or silent, and did not say
+/// whether it has one.
 async fn newest_archived_record<C: RiverDelegateChannel>(
     reader: &mut RiverPredecessorIo<'_, C>,
     lineage: &[DelegateLineageEntry],
+    passed_over: &mut bool,
 ) -> Result<Option<([u8; 32], super::archived_recovery::Record)>, String> {
     let mut newest_first: Vec<&DelegateLineageEntry> = lineage.iter().collect();
     newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.generation));
     for entry in newest_first {
         let listed = match reader.prewarmed.get(&entry.delegate_key[..]) {
             Some(Prewarmed::Listed(keys)) => keys.clone(),
-            _ => continue,
+            Some(Prewarmed::NotInstalled) => continue,
+            _ => {
+                *passed_over = true;
+                continue;
+            }
         };
         let key = DelegateKey::new(entry.delegate_key, CodeHash::new(entry.code_hash));
         if let Some(record) = read_archived_record(reader, &key, &listed).await? {
@@ -4798,6 +4811,22 @@ mod tests {
         seam.fail_record = false;
         block_on(top_up_from_with(&channel, &mut seam, newest, &[])).unwrap();
         assert_eq!(seam.archived_records, [(newest.delegate_key, record)]);
+    }
+
+    /// A predecessor that did not say whether it has a record may have one.
+    #[test]
+    fn a_silent_predecessor_leaves_the_record_unknown() {
+        let channel = MockChannel::default()
+            .with_delegate(&pred_key(0), DelegateSim::default())
+            .with_delegate(&pred_key(1), DelegateSim::default())
+            .with_delegate(&pred_key(2), DelegateSim::default())
+            .with_delegate(&successor_key(), DelegateSim::default());
+        channel.silence(&pred_key(1), true);
+        let (_, seam) = walk_j(&channel, MemorySeam::new());
+        assert_eq!(seam.record_carried, Some(false));
+        channel.silence(&pred_key(1), false);
+        let (_, seam) = walk_j(&channel, MemorySeam::new());
+        assert_eq!(seam.record_carried, Some(true));
     }
 
     /// As above, for a record only an OLDER predecessor has: the newest is
