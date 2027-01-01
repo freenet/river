@@ -65,6 +65,8 @@ for (const { label, viewport, isMobile } of [
 
       // The bug: the false-empty invitation to create a room.
       await expect(page.getByText(WELCOME)).toHaveCount(0);
+      for (const id of ["welcome-lobby-button", "welcome-create-button", "welcome-code-button"])
+        await expect(page.getByTestId(id)).toHaveCount(0);
 
       // The connection pill must SURVIVE this state, not be hidden by it.
       // A node that never connects leaves the load state at its `Loading`

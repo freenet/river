@@ -10892,6 +10892,17 @@ mod rekey {
             let expected: Vec<DelegateKey> = preds.iter().map(|p| p.key.clone()).collect();
             assert_eq!(order, expected);
         });
+        // No empty list was reported as settled: that would greet the user as a newcomer.
+        let mut looked = false;
+        for u in session.updates() {
+            if let RoomsUpdate::Rooms { rooms, issues, .. } = u
+                && rooms.is_empty()
+            {
+                assert_eq!(issues.older_rooms, crate::rooms::OlderRooms::Looking);
+                looked = true;
+            }
+        }
+        assert!(looked, "the list was empty at first");
         // While it worked, the list said so.
         assert!(
             work_lines(&session)

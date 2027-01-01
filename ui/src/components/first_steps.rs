@@ -11,6 +11,8 @@ use river_discover::start::{
     BROWSE_BUTTON, CODE_LINK, CREATE_LINK, INVITE_FORM_URL, LOBBY_BUTTON, LOBBY_NOTE,
     LOBBY_OWNER_KEY, OFFICIAL_LINK,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 
 /// Where an invitation to Freenet Official is given out. A visitor to River on
 /// the website goes to the page that brings them back to the same hostname,
@@ -81,6 +83,19 @@ pub(crate) fn OfficialInviteLink() -> Element {
 pub(crate) fn OwnRoomOrCode() -> Element {
     let local_modals = use_context::<LocalModals>();
     let mut join_with_code = local_modals.join_with_code;
+    // The dialog was opened from here, so closing it comes back here.
+    let from_here = use_hook(|| Rc::new(Cell::new(false)));
+    let opened = from_here.clone();
+    use_effect(move || {
+        crate::util::signal_guard::anchor();
+        let Ok(open) = join_with_code.try_read().map(|v| *v) else {
+            crate::util::signal_guard::schedule_nudge();
+            return;
+        };
+        if !open && from_here.replace(false) {
+            crate::util::defer(|| *MOBILE_VIEW.write() = MobileView::Chat);
+        }
+    });
     const LINK: &str = "px-2 min-h-10 rounded-md hover:text-text hover:underline transition-colors";
     rsx! {
         div { class: "mt-1 flex flex-wrap items-center justify-center text-xs text-text-muted",
@@ -101,12 +116,14 @@ pub(crate) fn OwnRoomOrCode() -> Element {
                 "data-testid": "welcome-code-button",
                 class: LINK,
                 onclick: move |_| {
+                    let opened = opened.clone();
                     crate::util::defer(move || {
                         // The dialog lives in the room list, which a phone hides
                         // behind the conversation.
                         *MOBILE_VIEW.write() = MobileView::Rooms;
                         if let Ok(mut open) = join_with_code.try_write() {
                             *open = true;
+                            opened.set(true);
                         }
                     });
                 },

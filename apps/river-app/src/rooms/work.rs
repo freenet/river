@@ -1002,6 +1002,8 @@ enum Space {
 /// The tasks, oldest first. Only the oldest one still working works.
 #[derive(Default)]
 pub struct Work {
+    /// The stored rooms were read since the carry last finished, so what it wrote is listed.
+    carry_listed: bool,
     /// There is a message history that can give up space, so a refused write is not the end.
     pub(super) history_kept: bool,
     space: Space,
@@ -1125,6 +1127,7 @@ impl Work {
             }
         }
         self.tasks.retain(|t| !t.is_carry());
+        self.carry_listed = false;
         self.push(Kind::Carry(Box::new(carry)), Step::Walk);
     }
 
@@ -2732,9 +2735,26 @@ impl Work {
             .collect()
     }
 
+    /// Whether rooms of earlier River versions may still be missing from the list.
+    pub fn older_rooms(&self) -> super::OlderRooms {
+        use super::OlderRooms::{Failed, Looking, Settled};
+        let Some(t) = self.tasks.iter().find(|t| t.is_carry()) else {
+            return Settled;
+        };
+        match (&t.failed, &t.kind) {
+            (Some((_, true)), _) => Failed,
+            (Some((_, false)), _) => Settled,
+            (None, _) if t.step != Step::Done => Looking,
+            // Written, and not read back into the list yet.
+            (None, Kind::Carry(c)) if c.carried > 0 && !self.carry_listed => Looking,
+            (None, _) => Settled,
+        }
+    }
+
     /// The stored rooms were just read, and say which rooms there are: a finished leave has
     /// done its work (the read does not list the room, or a rejoin since put it back).
     pub fn rooms_read(&mut self) {
+        self.carry_listed = !self.tasks.iter().any(|t| t.is_carry() && t.running());
         self.tasks
             .retain(|t| !(t.is_leave() && t.step == Step::Done && t.failed.is_none()));
     }

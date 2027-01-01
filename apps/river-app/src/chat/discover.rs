@@ -33,7 +33,7 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
 use river_discover::atlas::RoomHit;
 use river_discover::view::{
     DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
-    activity_label, attribution, availability_note, narrowed, pane, tag_chips,
+    activity_label, attribution, availability_note, narrowed, pane, short_chips, tag_chips,
 };
 use river_discover::{DiscoverIndex, Unavailable};
 
@@ -71,6 +71,8 @@ pub struct DiscoverUi {
     pub query: TextEdit,
     /// The tag chips switched on.
     pub tags: Vec<String>,
+    /// Every tag is offered, rather than one short row.
+    pub all_tags: bool,
     host: Option<Box<dyn DiscoverHost>>,
 }
 
@@ -81,6 +83,7 @@ impl Default for DiscoverUi {
             index: DiscoverIndex::Loading,
             query: TextEdit::new(""),
             tags: Vec::new(),
+            all_tags: false,
             host: None,
         }
     }
@@ -148,6 +151,7 @@ impl Chat {
         self.discover.open = false;
         self.discover.query = TextEdit::new("");
         self.discover.tags.clear();
+        self.discover.all_tags = false;
         if let Some(h) = &self.discover.host {
             h.close();
         }
@@ -193,11 +197,16 @@ impl Chat {
         hits
     }
 
-    /// The chips offered: the [`MAX_CHIPS`] most listed tags, and every one switched on
+    /// The chips offered: one short row, or the [`MAX_CHIPS`] most listed tags once all are
+    /// asked for, and every one switched on
     /// besides, even one the index no longer lists (an update arrived while it was on), so a
     /// filter in force always has a chip to switch it off.
     pub fn discover_chips(&self, hits: &[RoomHit]) -> Vec<String> {
-        let mut chips = tag_chips(hits);
+        let mut chips = if self.discover.all_tags {
+            tag_chips(hits)
+        } else {
+            short_chips(hits, &self.discover.tags)
+        };
         chips.truncate(MAX_CHIPS);
         for t in &self.discover.tags {
             if !chips.iter().any(|c| same_tag(c, t)) {
@@ -306,6 +315,24 @@ fn chip(tag: &str, on: bool, p: &Palette) -> El {
         c = c.fill(f);
     }
     c
+}
+
+/// Shows every tag, or the short row again.
+fn more_tags(all: bool, p: &Palette) -> El {
+    let words = if all { "Fewer tags" } else { "More tags" };
+    row()
+        .key("discover-tags-more")
+        .role("button")
+        .label(words)
+        .focusable(true)
+        .h(24.0)
+        .px(10.0)
+        .radius(12.0)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(p.surface_hover)
+        .on_press(|s: &mut RiverApp| s.chat.discover.all_tags ^= true)
+        .child(label(words, st::SMALL, p.accent))
 }
 
 fn small_tag(text: String, p: &Palette) -> El {
@@ -471,6 +498,9 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                 );
             body = body.child(search);
             let chips = chat.discover_chips(hits);
+            let all_tags = chat.discover.all_tags;
+            // Nothing more to show: no button for it.
+            let more = all_tags || tag_chips(hits).len() > chips.len();
             if !chips.is_empty() {
                 body = body.child(
                     row()
@@ -481,7 +511,8 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
                         .children(chips.iter().map(|t| {
                             let on = chat.discover.tags.iter().any(|s| same_tag(s, t));
                             chip(t, on, &p)
-                        })),
+                        }))
+                        .children(more.then(|| more_tags(all_tags, &p))),
                 );
             }
             let list = chat.discover_shown();

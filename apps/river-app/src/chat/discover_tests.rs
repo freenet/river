@@ -623,7 +623,23 @@ fn a_long_index_lays_out_a_page_of_cards_and_says_how_to_find_the_rest() {
             h
         })
         .collect();
-    let (rt, _) = open(DiscoverIndex::Ready(hits));
+    let (mut rt, _) = open(DiscoverIndex::Ready(hits));
+    let count = |rt: &Runtime<RiverApp>| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("discover-tag-"))
+            })
+            .count()
+    };
+    assert_eq!(
+        count(&rt),
+        river_discover::view::SHORT_CHIPS,
+        "one short row"
+    );
+    press(&mut rt, "discover-tags-more");
     let cards = rt
         .elements()
         .into_iter()
@@ -634,21 +650,14 @@ fn a_long_index_lays_out_a_page_of_cards_and_says_how_to_find_the_rest() {
         })
         .count();
     assert_eq!(cards, super::discover::MAX_CARDS);
-    let chips = rt
-        .elements()
-        .into_iter()
-        .filter(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("discover-tag-"))
-        })
-        .count();
     assert_eq!(
-        chips,
+        count(&rt),
         super::discover::MAX_CHIPS,
         "one tag per room, capped"
     );
     assert!(rt.find("discover-more").is_some());
+    press(&mut rt, "discover-tags-more");
+    assert_eq!(count(&rt), river_discover::view::SHORT_CHIPS, "and back");
     assert!(shows(&rt, &format!("of {n} rooms")));
 }
 

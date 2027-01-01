@@ -54,6 +54,10 @@ for (const { label, viewport } of [
       await expect(page.getByTestId("create-room-name-input")).toHaveCount(0);
       await page.getByTestId("welcome-code-button").click();
       await expect(page.getByRole("dialog")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      // Back where the dialog was opened, on a phone too.
+      await expect(page.getByTestId("welcome-lobby-button")).toBeVisible();
       expect(panics).toEqual([]);
     });
 

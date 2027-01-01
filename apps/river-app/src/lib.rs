@@ -2839,6 +2839,18 @@ pub const SCENES: &[Scene] = &[
             0,
         );
     }),
+    // Rooms of an earlier River version are still being looked for.
+    ("chat-looking-for-rooms", |s| {
+        connect(s);
+        s.chat = Chat::new(
+            chat::Source::Node(chat::LinkStatus::Live),
+            Vec::new(),
+            0,
+            0,
+            0,
+        );
+        s.chat.issues.older_rooms = rooms::OlderRooms::Looking;
+    }),
     // The connection dot and its words, for each state of the link.
     ("chat-connection-live", |s| {
         connect(s);
