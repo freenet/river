@@ -116,7 +116,8 @@ fn score(h: &RoomHit, q: &str) -> u8 {
 /// `hits` narrowed to those matching `text` (over title, snippet and tags) and
 /// carrying every selected tag. With text, better matches (title, then tag, then
 /// snippet) come first; then featured rooms, then the most active at `now` (Unix
-/// seconds), and otherwise the input order is kept.
+/// seconds), with those Atlas could not reach last, and otherwise the input order
+/// is kept.
 pub fn narrow(hits: &[RoomHit], text: &str, tags: &[String], now: u64) -> Vec<RoomHit> {
     narrowed(hits, text, tags, now)
         .into_iter()
@@ -149,10 +150,12 @@ pub fn narrowed<'a>(
             }
         })
         .collect();
+    let unreachable = |h: &RoomHit| h.availability == Availability::Unreachable;
     // Stable: what is equal keeps Atlas's order.
     scored.sort_by(|(sa, a), (sb, b)| {
         sb.cmp(sa)
             .then(b.featured.cmp(&a.featured))
+            .then(unreachable(a).cmp(&unreachable(b)))
             .then_with(|| most_active_first(a.activity.as_ref(), b.activity.as_ref(), now))
     });
     scored.into_iter().map(|(_, h)| h).collect()
@@ -285,7 +288,12 @@ mod tests {
             ..hit(title, "", tags, featured)
         };
         let day = 24 * 3600;
+        let mut gone = room("Gone chat", &[], false, None);
+        gone.availability = Availability::Unreachable;
+        let by_tag = room("Featured", &["chat"], true, None);
         let hits = vec![
+            gone,
+            by_tag,
             room("Quiet chat", &[], false, Some(20 * day)),
             room("Unmeasured chat", &[], false, None),
             room("Busy", &["chat"], false, Some(60)),
@@ -301,14 +309,16 @@ mod tests {
         assert_eq!(
             got(""),
             [
+                "Featured",
                 "Featured chat",
                 "Busy",
                 "Lively chat",
                 "Unmeasured chat",
-                "Quiet chat"
+                "Quiet chat",
+                "Gone chat"
             ]
         );
-        // "Busy" matches by its tag only.
+        // "Featured" and "Busy" match by their tags only.
         assert_eq!(
             got("chat"),
             [
@@ -316,6 +326,8 @@ mod tests {
                 "Lively chat",
                 "Unmeasured chat",
                 "Quiet chat",
+                "Gone chat",
+                "Featured",
                 "Busy"
             ]
         );

@@ -18,6 +18,9 @@ const MONTH: u64 = 30 * DAY;
 /// A measurement older than this says nothing.
 const SHOWN_FOR_SECS: u64 = 2 * DAY;
 
+/// The counts Atlas publishes: the highest of these that was reached.
+const BANDS: [u32; 7] = [1, 2, 5, 10, 20, 50, 100];
+
 /// One reading of a room, from the index entry's `ext.ac`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Activity {
@@ -26,7 +29,7 @@ pub struct Activity {
     /// When the newest message kept by the room was sent, if it has one.
     last_message_at: Option<u64>,
     /// At least this many people posted in the week before `measured_at`.
-    /// Atlas rounds it down to 1, 2, 5, 10, 20, 50 or 100.
+    /// One of [`BANDS`], or 0.
     people: u32,
 }
 
@@ -51,10 +54,11 @@ impl Activity {
         if last > measured_at {
             return None;
         }
+        let people = u32::try_from(people).ok()?;
         Some(Self {
             measured_at,
             last_message_at: (last > 0).then_some(last),
-            people: u32::try_from(people).ok()?,
+            people: BANDS.into_iter().rfind(|b| *b <= people).unwrap_or(0),
         })
     }
 
@@ -119,7 +123,7 @@ mod tests {
     #[test]
     fn the_words_are_atlass() {
         for (ago, people, want) in [
-            (0, 20, "Active today · 20+ people this week"),
+            (0, 27, "Active today · 20+ people this week"),
             (DAY, 2, "Active today · 2+ people this week"),
             (3600, 1, "Active today"),
             (DAY + 1, 5, "Active this week · 5+ people"),
@@ -187,6 +191,11 @@ mod tests {
             at(10 * DAY, 0),
             at(60 * DAY, 0),
         ];
+        // How many posted says nothing about a room that has gone quiet.
+        assert_eq!(
+            most_active_first(at(10 * DAY, 50).as_ref(), at(10 * DAY, 0).as_ref(), NOW),
+            Ordering::Equal
+        );
         let mut sorted = order;
         sorted.reverse();
         sorted.sort_by(|a, b| most_active_first(a.as_ref(), b.as_ref(), NOW));

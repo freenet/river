@@ -156,8 +156,9 @@ pub fn DiscoverPane() -> Element {
                             }
                         },
                         Pane::List(hits) => {
+                            let now = now_secs();
                             let chips = tag_chips(hits);
-                            let shown = narrow(hits, &query.read(), &selected.read(), now_secs());
+                            let shown = narrow(hits, &query.read(), &selected.read(), now);
                             rsx! {
                                 div { class: "relative mb-3",
                                     span { class: "absolute left-3 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none",
@@ -212,7 +213,12 @@ pub fn DiscoverPane() -> Element {
                                 } else {
                                     ul { class: "space-y-3", "data-testid": "discover-list",
                                         for hit in shown {
-                                            Card { key: "{hit.owner_key}", hit }
+                                            Card {
+                                                key: "{hit.owner_key}",
+                                                // Made here: a card whose hit is the same is not drawn again.
+                                                activity: activity_label(hit.activity.as_ref(), now),
+                                                hit,
+                                            }
                                         }
                                     }
                                 }
@@ -255,8 +261,7 @@ fn now_secs() -> u64 {
 }
 
 #[component]
-fn Card(hit: RoomHit) -> Element {
-    let activity = activity_label(hit.activity.as_ref(), now_secs());
+fn Card(hit: RoomHit, activity: Option<String>) -> Element {
     let note = availability_note(hit.availability);
     let owner_key = hit.owner_key.clone();
     rsx! {

@@ -160,7 +160,7 @@ fn entries() -> Vec<super::atlas::IndexEntry> {
     let mut member = room(7, 1, "Atlas Team Room", owner_of("member"));
     member.snippet = "A room the reader already belongs to.".into();
     member.tags = vec!["team".into()];
-    // Newer than most, yet last: it is the quietest.
+    // Listed later than the quiet room, yet below it: nobody has posted lately.
     member.added_at = 25;
     member.ext = ext("c");
     member
