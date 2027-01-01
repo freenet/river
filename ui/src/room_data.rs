@@ -6981,6 +6981,23 @@ mod tests {
         }
     }
 
+    /// The owner is never in `members`, and never pruned: their edit holds as
+    /// it is, with no join event.
+    #[test]
+    fn publish_own_record_takes_the_owners_edit_without_a_join_event() {
+        let owner_sk = SigningKey::from_bytes(&[51u8; 32]);
+        let mut room = make_rejoin_test_room(&owner_sk, &owner_sk, false);
+        room.room_state
+            .member_info
+            .member_info
+            .push(keyed_owner_record(&owner_sk));
+        let record = own_record(&owner_sk, 4, "New name", true);
+        room.publish_own_record(record.clone()).expect("kept");
+        let state = &room.room_state;
+        assert_eq!(state.member_info.canonical(room.owner_id()), Some(&record));
+        assert!(state.recent_messages.messages.is_empty());
+    }
+
     /// Someone the room would not take back is told so, and nothing changes.
     #[test]
     fn publish_own_record_refuses_what_the_room_would_not_keep() {
