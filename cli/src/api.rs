@@ -7600,10 +7600,11 @@ impl ApiClient {
             // `WebApi::recv()` is documented as not cancellation-safe, but the
             // only thing a cancelled read can lose is a response the node
             // announced with a `StreamHeader`, and it sends that header for
-            // `GetResponse` alone, which this loop does not wait for. A
-            // notification over 512 KiB comes as chunks without a header, and
-            // those are joined in `WebApi`'s own task, which the timeout does
-            // not touch (`a_chunked_notification_survives_cancelled_reads`).
+            // `GetResponse` alone (freenet-core's `extract_stream_content`),
+            // which this loop does not wait for. A notification over 512 KiB
+            // comes as chunks without a header, and those are joined in
+            // `WebApi`'s own task, which the timeout does not touch
+            // (`a_chunked_notification_survives_cancelled_reads`).
             //
             // The guard is taken in both branches so the notification handler
             // below can still `drop(web_api)` before it calls `get_room`.

@@ -683,8 +683,8 @@ pub fn ban_removal_set(state: &ChatRoomStateV1, target: MemberId) -> HashSet<Mem
 /// `target` and without anyone a ban already removes.
 ///
 /// It includes a descendant who was pruned for inactivity and is held as ban
-/// evidence: the ban would void the bans they issued and keep them from
-/// returning. One who is already banned loses nothing more, and counting them
+/// evidence: the ban would keep them from returning and void any bans they
+/// issued. One who is already banned loses nothing more, and counting them
 /// would stop a moderator who bans only members without descendants from ever
 /// banning whoever invited them.
 pub fn descendants_newly_removed(
@@ -2258,6 +2258,29 @@ mod tests {
         let grant = d.grant(id(&stranger), id(&child));
         assert!(grant.active);
         assert_eq!(grant.members_deputy_can_ban, 0);
+    }
+
+    /// A moderator held only as ban evidence cannot use a ban on their own
+    /// inviter either: the contract voids it, so it is not counted.
+    #[test]
+    fn an_evidence_backed_moderators_reach_excludes_their_own_inviter() {
+        let (owner, alpha, moderator, other) = (key(1), key(2), key(3), key(4));
+        let mut state = room(&owner, &[&alpha, &other]);
+        state.ban_evidence.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&owner),
+                invited_by: id(&alpha),
+                member_vk: moderator.verifying_key(),
+            },
+            &alpha,
+        ));
+        push_info(&mut state, &owner, 1, "owner", vec![id(&moderator)]);
+        push_info(&mut state, &moderator, 1, "mod", vec![]);
+        let secrets = no_secrets();
+        let d = RoomDeputies::new(&state, &owner.verifying_key(), &secrets);
+        let grant = d.grant(id(&owner), id(&moderator));
+        assert!(grant.active);
+        assert_eq!(grant.members_deputy_can_ban, 1, "only `other`");
     }
 
     /// The reported reach must not advertise authority riverctl's write path
