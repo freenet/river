@@ -98,9 +98,18 @@ impl DelegateInterface for ChatDelegate {
                     "unexpected message type: UserResponse".into(),
                 ))
             }
+            // The outcome of an update the rotation pipeline sent: log and
+            // drop. A rotation that failed is sent again on the room's next
+            // notification (see `handle_contract_notification`).
+            InboundDelegateMsg::UpdateContractResponse(resp) => {
+                logging::info(&format!(
+                    "UpdateContractResponse for {:?}: {:?}",
+                    resp.contract_id, resp.result
+                ));
+                Ok(vec![])
+            }
             InboundDelegateMsg::GetContractResponse(_)
             | InboundDelegateMsg::PutContractResponse(_)
-            | InboundDelegateMsg::UpdateContractResponse(_)
             | InboundDelegateMsg::DelegateMessage(_) => {
                 logging::info(&format!(
                     "Received unexpected contract response: {message_type}"

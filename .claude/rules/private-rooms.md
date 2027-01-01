@@ -393,6 +393,9 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   such a notification). Keep it that way: carrying that cache forward would
   remove the rotation. A room whose owner uses only riverctl, or never
   updates, rotates only on a ban or a manual rotation.
+- The cache also holds the version the delegate rotated to. Until the room
+  shows it, each notification sends that rotation again, so a lost UPDATE
+  does not leave a removed member reading.
 - Signatures are still Ed25519 only (hybrid signatures are a separate, later
   piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
   Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the
