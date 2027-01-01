@@ -5273,6 +5273,63 @@ fn the_warning_follows_the_vectors_the_web_ui_runs() {
     }
 }
 
+/// The records a warning is worked out from count what is still on its way, as the web UI's do:
+/// each case is sent through the outbox here.
+#[test]
+fn the_pending_cases_hold_in_the_view_as_in_the_web_ui() {
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../ui/src/components/conversation/newcomer-warning-vectors.json"
+    ))
+    .unwrap();
+    let flags = |s: &str| -> Vec<bool> { s.chars().map(|ch| ch == 't').collect() };
+    let cases = v["pending_cases"].as_array().unwrap();
+    assert!(cases.len() >= 6, "pending_cases went vacuous");
+    for c in cases {
+        let f = Fixture::new();
+        let mut stored = open_room(&f, true).stored;
+        let theirs = stored.room_state.recent_messages.messages[0].id();
+        let messages = &mut stored.room_state.recent_messages.messages;
+        messages.retain(|m| m.message.author != f.me_id());
+        let mut keys = Vec::new();
+        for (i, text) in flags(c["held"].as_str().unwrap()).into_iter().enumerate() {
+            let body = if text {
+                RoomMessageBody::public(format!("m{i}"))
+            } else {
+                RoomMessageBody::reaction(theirs.clone(), "👍".into())
+            };
+            let m = f.message(&f.me, BASE - 50 + i as u64, body);
+            keys.push(message_key(&m.id()));
+            messages.push(m);
+        }
+        let room = LiveRoom::new(stored);
+        let mut ob = outbox();
+        let mut deletes = c["deletes"].as_array().unwrap().iter();
+        for text in flags(c["pending"].as_str().unwrap()) {
+            let action = if text {
+                say("on its way")
+            } else if let Some(i) = deletes.next() {
+                Action::Delete {
+                    target: keys[i.as_u64().unwrap() as usize].clone(),
+                }
+            } else {
+                Action::React {
+                    target: message_key(&theirs),
+                    emoji: "👍".into(),
+                }
+            };
+            assert!(ob.command(&room, action), "{c}");
+        }
+        let ev = ob.view(&room, &minutes).newcomer_eviction.unwrap();
+        assert_eq!(ev.allowance as u64, c["allowance"].as_u64().unwrap(), "{c}");
+        assert_eq!(ev.records, flags(c["records"].as_str().unwrap()), "{c}");
+        assert_eq!(
+            send_would_drop(ev.allowance, &ev.records),
+            c["warn"].as_bool().unwrap(),
+            "{c}"
+        );
+    }
+}
+
 #[test]
 fn newcomer_eviction_view_tracks_allowance_records_and_delete_keys() {
     let f = Fixture::new();
@@ -8024,4 +8081,124 @@ fn listed_edit_refuses_private_room() {
         }
     );
     assert!(dbg.contains("listed: Some(true)"), "{dbg}");
+}
+
+/// Every message time of the outbox's entries, in the order they were written.
+fn entry_times(ob: &Outbox) -> Vec<Vec<SystemTime>> {
+    ob.entries
+        .iter()
+        .map(|e| e.messages.iter().map(|m| m.message.time.into()).collect())
+        .collect()
+}
+
+/// A newcomer at the message limit who changes a reaction keeps the new one, also after their
+/// next message pushes out the older of the two records the change made.
+#[test]
+fn a_reaction_changed_at_the_newcomer_limit_keeps_the_new_one() {
+    let f = Fixture::new();
+    for allowance in [1, 2] {
+        for (old, new) in [
+            ("👍", "😂"),
+            ("😂", "👍"),
+            ("🎉", "👍"),
+            ("👍", "🎉"),
+            ("😂", "🎉"),
+        ] {
+            let mut room = open_room(&f, true);
+            room.apply_delta(ChatRoomStateV1Delta {
+                configuration: Some(
+                    with_config(&f, room.stored.room_state.clone(), |c| {
+                        c.public_admission
+                            .as_mut()
+                            .unwrap()
+                            .max_provisional_messages = allowance;
+                    })
+                    .configuration,
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+            let target = key_of(&room, &f.owner);
+            let mut ob = outbox();
+            let mut send = |action: Action| {
+                assert!(ob.command(&room, action));
+                let d = next(&mut ob, &room, Instant::now()).expect("goes out");
+                assert!(ob.answered(&mut room, Ok(())));
+                assert!(ob.is_empty(), "the room took it");
+                message_times(&d)
+            };
+            let react = |emoji: &str| Action::React {
+                target: target.clone(),
+                emoji: emoji.into(),
+            };
+            send(react(old));
+            let times = send(react(new));
+            assert_eq!(times.len(), 2, "the removal and the new reaction");
+            assert!(times[0] < times[1], "{times:?}");
+            if allowance == 2 {
+                send(say("and a message"));
+            }
+            assert_eq!(
+                reactions_by_me(&ob, &room, &target),
+                [new],
+                "{old} to {new}, {allowance} kept"
+            );
+        }
+    }
+}
+
+/// A send queued behind a reaction swap is dated after both of its messages, also when all are
+/// stamped again once a proof of work is found.
+#[test]
+fn messages_stamped_after_a_proof_follow_every_message_of_a_reaction_swap() {
+    let f = Fixture::new();
+    let mut room = open_room(&f, false);
+    raise_difficulty(&f, &mut room, 10);
+    let target = key_of(&room, &f.owner);
+    let clock = Arc::new(AtomicU64::new(BASE));
+    let mut ob = outbox_at(&clock);
+    assert!(ob.command(&room, say("before")));
+    assert!(ob.command(
+        &room,
+        Action::React {
+            target,
+            emoji: "😂".into(),
+        }
+    ));
+    // As it was made before the room dropped this newcomer, with the reaction it replaces.
+    let Some(Intent::Actions { actions, .. }) = &mut ob.entries[1].intent else {
+        panic!("a reaction is an action");
+    };
+    let replaced = actions[0].target.clone();
+    actions.insert(0, ActionContentV1::remove_reaction(replaced, "👍".into()));
+    assert!(ob.command(&room, say("after the swap")));
+    clock.store(BASE + 1000, Ordering::Relaxed);
+    next_solved(&mut ob, &room);
+    let times = entry_times(&ob);
+    assert_eq!(times.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 1]);
+    let all = times.concat();
+    assert!(all[0] >= at(BASE + 1000), "{all:?}");
+    assert!(all.is_sorted_by(|a, b| a < b), "{all:?}");
+}
+
+/// An entry that will never land (refused, or written as an identity since replaced) does not
+/// push the time of what is sent after it.
+#[test]
+fn entries_that_never_land_do_not_date_later_sends() {
+    let f = Fixture::new();
+    let mut room = public_room(&f);
+    let clock = Arc::new(AtomicU64::new(BASE + 20));
+    let mut ob = outbox_at(&clock);
+    assert!(ob.command(&room, say("refused")));
+    next(&mut ob, &room, Instant::now()).unwrap();
+    ob.answered(&mut room, Err("no".into()));
+    clock.store(BASE, Ordering::Relaxed);
+    assert_eq!(ob.send_stamp(&room, &[]), at(BASE), "refused");
+
+    clock.store(BASE + 20, Ordering::Relaxed);
+    assert!(ob.command(&room, say("waiting")));
+    clock.store(BASE, Ordering::Relaxed);
+    assert!(ob.send_stamp(&room, &[]) > at(BASE + 20), "still to land");
+    ob.entries.last_mut().unwrap().author = Some(f.owner.verifying_key());
+    assert_eq!(ob.send_stamp(&room, &[]), at(BASE), "another identity's");
 }

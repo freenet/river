@@ -2025,9 +2025,9 @@ fn composer(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
     // A newcomer is told what the room keeps of their messages before it drops one, as the web
     // UI tells them above its composer.
     if can_send && let Some(note) = &room.newcomer_note {
-        // Before the note: the next send would drop their oldest message (when editing,
-        // `Mode::Edit` shows the edit-specific eviction warning in the mode bar instead).
-        if !matches!(chat.mode, Mode::Edit { .. })
+        // Before the note: the next send would drop their oldest message. An edit or a delete
+        // has its own warning in the mode bar instead.
+        if !matches!(chat.mode, Mode::Edit { .. } | Mode::Delete(_))
             && let Some(warning) = &room.newcomer_send_warning
         {
             column = column.child(

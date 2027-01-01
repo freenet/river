@@ -1228,3 +1228,74 @@ fn newest_for_send_ignores_far_future_pending_entry() {
         *OUTBOX.write() = Outbox::default();
     });
 }
+
+/// A reaction swap's removal and new reaction never tie, whatever the newest message
+/// before them: at the edge of `SEND_FUTURE_CAP` too. A later send follows both.
+#[test]
+fn the_messages_of_one_action_are_stamped_in_order() {
+    use crate::util::send_time::{send_cap, SEND_FUTURE_CAP};
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let target = MessageId(freenet_scaffold::util::FastHash(7));
+    for newest in [
+        None,
+        Some(now + Duration::from_secs(5)),
+        Some(now + SEND_FUTURE_CAP),
+    ] {
+        let bodies = vec![
+            (
+                RoomMessageBody::remove_reaction(target.clone(), "a".into()),
+                None,
+            ),
+            (RoomMessageBody::reaction(target.clone(), "b".into()), None),
+        ];
+        let messages = super::super::unsigned_messages_at(
+            room(),
+            &author().verifying_key(),
+            bodies.clone(),
+            now,
+            newest.map(Into::into),
+        )
+        .unwrap();
+        let times: Vec<_> = messages.iter().map(|(m, _, _)| m.time).collect();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|(m, _, _)| &m.content)
+                .collect::<Vec<_>>(),
+            bodies.iter().map(|(b, _)| b).collect::<Vec<_>>(),
+        );
+        assert!(times[0] < times[1], "{newest:?}: {times:?}");
+        assert_eq!(times[1], times[0] + Duration::from_millis(1));
+
+        let mut outbox = Outbox::default();
+        outbox.enqueue_sealed(
+            room(),
+            PendingKind::Action {
+                label: "reaction",
+                effects: vec![],
+            },
+            author().verifying_key(),
+            messages,
+        );
+        let later = now + Duration::from_millis(1);
+        assert_eq!(
+            outbox.newest_pending_time(&room(), &author().verifying_key(), send_cap(later.into())),
+            Some(times[1]),
+        );
+    }
+}
+
+/// A failed entry never reaches the room, so it does not push a later send's time.
+#[test]
+fn a_failed_entry_does_not_date_later_sends() {
+    let mut outbox = Outbox::default();
+    let me = author().verifying_key();
+    let max = (SystemTime::UNIX_EPOCH + Duration::from_secs(10)).into();
+    let (_, _) = send(&mut outbox, "waiting", 10);
+    let (failed, _) = send(&mut outbox, "failed", 20);
+    outbox.record_failure(&room(), failed, "no".to_string());
+    assert_eq!(
+        outbox.newest_pending_time(&room(), &me, max),
+        Some((SystemTime::UNIX_EPOCH + Duration::from_millis(10)).into())
+    );
+}
