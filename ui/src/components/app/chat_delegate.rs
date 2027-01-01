@@ -6855,12 +6855,15 @@ mod tests {
     /// Updated for V44 (the delegate gives River's next web address the storage
     /// of its first, freenet/freenet-core#6568). V44 (`c104ed88…`) is the
     /// outgoing generation.
+    ///
+    /// Updated for V45 (room merge fixes, river-core 0.8.0 -> 0.8.1). V45
+    /// (`0077cdfe…`) is the outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e",
+            "db04db63f24c4dce22b89d0c742997980fb3a2c1f7e2df3c35515685f0698ef3",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"
