@@ -27,6 +27,10 @@ All notable changes to riverctl will be documented in this file.
   before it solves the proof of work, and says which one is too long. A message
   that was too long used to fail only after the work, with the wrong reason,
   and a nickname over the limit was published or silently dropped.
+- `member ban --require-no-descendants` also counts people the member invited
+  who were removed for inactivity but whose record the room keeps because of a
+  ban: the ban would keep them out too. People who are already banned do not
+  count. The refusal says how many of those it counts are not in the room now.
 
 ## [0.2.39] - 2026-12-31
 

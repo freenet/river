@@ -7066,12 +7066,11 @@ impl ApiClient {
         let room_state = self.get_room(room_owner_key, false).await?;
 
         let my_member_id: MemberId = signing_key.verifying_key().into();
-        let owner_member_id: MemberId = room_owner_key.into();
 
         let banned_member_id = ban_preflight(
             &room_state,
             my_member_id,
-            owner_member_id,
+            room_owner_key,
             member_id_short,
             safety,
         )?;
@@ -7653,7 +7652,17 @@ impl ApiClient {
                 ));
             }
 
-            // Wait for next message with a short timeout to allow checking shutdown
+            // Wait for next message with a short timeout to allow checking shutdown.
+            //
+            // `WebApi::recv()` is documented as not cancellation-safe, but the
+            // only thing a cancelled read can lose is a response the node
+            // announced with a `StreamHeader`, and it sends that header for
+            // `GetResponse` alone (freenet-core's `extract_stream_content`),
+            // which this loop does not wait for. A notification over 512 KiB
+            // comes as chunks without a header, and those are joined in
+            // `WebApi`'s own task, which the timeout does not touch
+            // (`a_chunked_notification_survives_cancelled_reads`).
+            //
             // The guard is taken in both branches so the notification handler
             // below can still `drop(web_api)` before it calls `get_room`.
             let mut web_api = self.web_api.lock().await;
@@ -7796,10 +7805,11 @@ fn member_infos_of_present_members(room_state: &ChatRoomStateV1) -> Vec<Authoriz
 fn ban_preflight(
     room_state: &ChatRoomStateV1,
     me: MemberId,
-    owner_id: MemberId,
+    owner_vk: &VerifyingKey,
     member_id_short: &str,
     safety: BanSafety,
 ) -> Result<MemberId> {
+    let owner_id = MemberId::from(owner_vk);
     // Resolve the member to ban via the same shared resolver the deputy
     // commands use: a full base58 verifying key (from `member list`) matches
     // its exact derived id, anything else the 8-char short ID (prefix /
@@ -7844,12 +7854,18 @@ fn ban_preflight(
     // A provisional member has no inviter and no descendants and cannot be
     // a deputy, so these two preflights hold vacuously for them.
     if safety.require_no_descendants && !provisional_only {
-        let removal = crate::deputies::ban_removal_set(room_state, banned_member_id);
-        if removal.len() != 1 {
+        let removal =
+            crate::deputies::descendants_newly_removed(room_state, owner_vk, banned_member_id);
+        if !removal.is_empty() {
+            // `member list` does not show the absent ones, so say they exist.
+            let present = room_state.members.members_by_member_id();
+            let absent = removal.iter().filter(|m| !present.contains_key(m)).count();
             return Err(anyhow!(
-                "Safety preflight refused: banning '{}' would remove {} descendants.",
+                "Safety preflight refused: banning '{}' would remove {} descendants \
+                 (not in the room now: {}).",
                 banned_member_id,
-                removal.len().saturating_sub(1)
+                removal.len(),
+                absent
             ));
         }
     }
@@ -16578,6 +16594,58 @@ mod await_response_tests {
         );
     }
 
+    /// The monitor loop in `subscribe_and_stream` cancels `WebApi::recv()` every
+    /// 500 ms, and the node splits a notification over 512 KiB into chunks that
+    /// can take longer than that to arrive. It must still be delivered, over a
+    /// real `WebApi`: see the comment at that loop for why it is.
+    #[tokio::test]
+    async fn a_chunked_notification_survives_cancelled_reads() {
+        use freenet_stdlib::client_api::streaming::{chunk_response, CHUNK_THRESHOLD};
+        use freenet_stdlib::prelude::{bincode, StateDelta};
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        type HostResult = std::result::Result<HostResponse, ClientError>;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let large: HostResult = Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateNotification {
+                    key: key(),
+                    update: UpdateData::Delta(StateDelta::from(vec![7u8; CHUNK_THRESHOLD + 1])),
+                },
+            ));
+            for chunk in chunk_response(bincode::serialize(&large).unwrap(), 1) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let chunk: HostResult = Ok(chunk);
+                let bytes = bincode::serialize(&chunk).unwrap();
+                ws.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let (ws, _) = connect_async(url).await.unwrap();
+        let mut api = WebApi::start(ws);
+        let mut cancelled = 0;
+        let response = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match tokio::time::timeout(Duration::from_millis(50), api.recv()).await {
+                    Ok(response) => break response.unwrap(),
+                    Err(_) => cancelled += 1,
+                }
+            }
+        })
+        .await
+        .expect("the notification was lost to a cancelled read");
+        assert_eq!(response_kind(&response), "UpdateNotification");
+        assert!(
+            cancelled > 0,
+            "no read was cancelled, so nothing was tested"
+        );
+    }
+
     /// Callers tell a deadline from a node refusal by TYPE, not by message text
     /// (the short-handle lookup does): pin both shapes.
     #[tokio::test(start_paused = true)]
@@ -17532,9 +17600,15 @@ mod provisional_ban_tests {
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
         );
-        let err = ban_preflight(&f.state, owner_id, owner_id, &input, BanSafety::default())
-            .unwrap_err()
-            .to_string();
+        let err = ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &input,
+            BanSafety::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
@@ -17542,7 +17616,14 @@ mod provisional_ban_tests {
         // The full key still names one.
         let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
         assert!(sponsor_preflight(&f.state, owner_id, owner_id, &full).is_ok());
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &full, BanSafety::default()).is_ok());
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &full,
+            BanSafety::default()
+        )
+        .is_ok());
         // Padded full-key input is trimmed before the key check, as the id
         // resolver trims it.
         let padded = format!("  {full}\n");
@@ -17602,14 +17683,14 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let none = BanSafety::default();
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), none).unwrap(),
             id(&f.a)
         );
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.m), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.m), none).unwrap(),
             id(&f.m)
         );
-        assert!(ban_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ", none).is_err());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, "ZZZZZZZZ", none).is_err());
     }
 
     #[test]
@@ -17618,12 +17699,12 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let all = safety(true, true, true);
         // Provisional: all three hold (exact id given, no descendants, no deputy).
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), all).is_ok());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), all).is_ok());
         // A prefix is not an exact id, for either kind.
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.a)[..5],
             safety(true, false, false)
         )
@@ -17632,7 +17713,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.d),
             safety(false, false, true)
         )
@@ -17642,7 +17723,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[0]),
             safety(false, true, false),
         )
@@ -17653,11 +17734,83 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[1]),
             safety(true, true, true)
         )
         .is_ok());
+    }
+
+    /// `m`'s ban under `--require-no-descendants`, by the owner.
+    fn ban_m_without_descendants(f: &Fixture) -> Result<MemberId> {
+        ban_preflight(
+            &f.state,
+            id(&f.owner),
+            &f.params.owner,
+            &short(&f.m),
+            safety(true, true, false),
+        )
+    }
+
+    /// A member pruned for inactivity whose record the room keeps for a ban
+    /// they issued is still in the ban's reach: it voids that ban and keeps
+    /// them out. `members` alone does not show them.
+    #[test]
+    fn require_no_descendants_counts_a_pruned_descendant_kept_as_ban_evidence() {
+        let mut f = fixture();
+        assert!(ban_m_without_descendants(&f).is_ok());
+        f.state.ban_evidence.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&f.owner),
+                invited_by: id(&f.m),
+                member_vk: sk(40).verifying_key(),
+            },
+            &f.m,
+        ));
+        let err = ban_m_without_descendants(&f).unwrap_err().to_string();
+        assert!(err.contains("would remove 1 descendants"), "{err}");
+        assert!(err.contains("not in the room now: 1"), "{err}");
+    }
+
+    /// A descendant another ban already removed loses nothing more, so they do
+    /// not stop a moderator from banning whoever invited them. Goes through
+    /// `apply_delta`, so the evidence is what a real room would hold.
+    #[test]
+    fn require_no_descendants_ignores_a_descendant_already_banned() {
+        let mut f = fixture();
+        let x = sk(40);
+        let join = ChatRoomStateV1Delta {
+            members: Some(MembersDelta::new(vec![AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&f.owner),
+                    invited_by: id(&f.m),
+                    member_vk: x.verifying_key(),
+                },
+                &f.m,
+            )])),
+            recent_messages: Some(vec![msg(&f.owner, &x, 6)]),
+            ..Default::default()
+        };
+        apply(&mut f, join);
+        assert!(ban_m_without_descendants(&f).is_err(), "x is present");
+
+        let ban = user_ban_delta(
+            id(&f.owner),
+            id(&f.d),
+            &f.d,
+            id(&x),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_010),
+        );
+        apply(&mut f, ban);
+        let held: Vec<MemberId> = f
+            .state
+            .ban_evidence
+            .members
+            .iter()
+            .map(|r| r.member.id())
+            .collect();
+        assert_eq!(held, vec![id(&x)], "the room keeps x's record for the ban");
+        ban_m_without_descendants(&f).expect("x is already banned");
     }
 
     #[test]
@@ -17666,7 +17819,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&f.m),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17677,7 +17830,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )
@@ -17697,7 +17850,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17708,7 +17861,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.m),
             BanSafety::default(),
         );
@@ -17717,7 +17870,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )

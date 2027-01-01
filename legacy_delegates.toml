@@ -345,3 +345,10 @@ description = "Chat delegate before river-core 0.8.1 (room merge fixes)"
 date = "2027-01-01"
 delegate_key = "616cd35464c91e2bb83844855fbf0e88dc6e89679a897d6bb05d5182a8544dfb"
 code_hash = "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e"
+
+[[entry]]
+version = "V46"
+description = "Chat delegate before a lost room-secret rotation was sent again (backlog #762)"
+date = "2027-01-01"
+delegate_key = "1452ae3accd8f4e695f4c02e0d6623ca50b8b9daeb234a2ec271e4e2995e088d"
+code_hash = "db04db63f24c4dce22b89d0c742997980fb3a2c1f7e2df3c35515685f0698ef3"

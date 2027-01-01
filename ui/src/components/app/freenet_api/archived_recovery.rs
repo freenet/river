@@ -52,6 +52,7 @@
 //! it ([`KEPT_DMS_PREFIX`], the only readable copy of them), so switching back
 //! brings both back.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -1333,6 +1334,13 @@ pub(crate) trait SwitchIo {
     fn get(&self, key: Vec<u8>) -> impl Future<Output = Result<Option<Vec<u8>>, String>>;
     /// Durable once `Ok`.
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> impl Future<Output = Result<(), String>>;
+    /// Replace the value under `key` with what `edit` makes of it (`None`: leave
+    /// it), in one step: another tab may be storing there.
+    fn edit(
+        &self,
+        key: Vec<u8>,
+        edit: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>,
+    ) -> impl Future<Output = Result<(), String>>;
     /// Use `old` in the room, unless its identity is no longer `replaced`.
     fn adopt(
         &self,
@@ -1382,7 +1390,9 @@ pub(crate) async fn switch_with<IO: SwitchIo>(
     let unchanged = |e: String| format!("Nothing was changed: {e}");
     let sent = io.sent_dms().await.map_err(unchanged)?;
     // Read before the switch: failing after it would leave them behind.
+    let purged = purged_in(&current);
     let to_restore = kept_dms(io, &owner, &identity).await.map_err(unchanged)?;
+    let to_restore = without_purged(to_restore, &purged);
     // Some may be there still: a switch back that was cut short never showed
     // them, and this is the only readable copy.
     let still_kept = kept_dms(io, &owner, &current_identity)
@@ -1391,6 +1401,7 @@ pub(crate) async fn switch_with<IO: SwitchIo>(
     let mut to_keep = sent;
     let missing = missing_dms(&to_keep, still_kept);
     to_keep.entries.extend(missing.entries);
+    let to_keep = without_purged(to_keep, &purged);
     let replaced = crate::components::members::identity_copy(&current);
     let slot = cbor(&RoomSlot::Present(Box::new(replaced.clone()))).map_err(unchanged)?;
     io.put(
@@ -1405,6 +1416,7 @@ pub(crate) async fn switch_with<IO: SwitchIo>(
     io.adopt(current_identity, old).await?;
     // The kept copy stays: were it cleared, a room save or a second client that
     // puts the other identity back would take the last readable copy with it.
+    // Only purged messages leave it (`forget_purged`).
     let restored = io.restore_dms(to_restore).await;
     io.save_rooms().await.map_err(not_saved)?;
     if let Err(e) = restored {
@@ -1425,6 +1437,54 @@ async fn kept_dms<IO: SwitchIo>(
     }
 }
 
+/// The `(recipient, token)` of each message purged in a room.
+type Purged = HashSet<(
+    river_core::room_state::member::MemberId,
+    river_core::room_state::direct_messages::PurgeToken,
+)>;
+
+fn purged_in(room: &RoomData) -> Purged {
+    chat_delegate::purged_dms(room).collect()
+}
+
+/// `sent`, all of one room, without the messages purged in it.
+fn without_purged(mut sent: OutboundDmStore, purged: &Purged) -> OutboundDmStore {
+    sent.entries
+        .retain(|e| !purged.contains(&(e.recipient, e.purge_token)));
+    sent
+}
+
+/// The messages kept under `identity`, without the purged ones, which are also
+/// removed from the stored copy. That copy is rewritten, never deleted, even
+/// when no message is left: a re-key or a sweep fills a missing key from an
+/// older generation, purged messages included.
+async fn forget_purged<IO: SwitchIo>(
+    io: &IO,
+    owner: &VerifyingKey,
+    identity: &VerifyingKey,
+    purged: &Purged,
+) -> Result<OutboundDmStore, String> {
+    let kept = kept_dms(io, owner, identity).await?;
+    let before = kept.entries.len();
+    let kept = without_purged(kept, purged);
+    if kept.entries.len() < before {
+        let edited = io
+            .edit(kept_dms_key(owner, identity), |stored| {
+                let Some(bytes) = stored else {
+                    return Ok(None);
+                };
+                let stored = ciborium::from_reader(bytes).map_err(|e| e.to_string())?;
+                cbor(&without_purged(stored, purged)).map(Some)
+            })
+            .await;
+        if let Err(e) = edited {
+            // The next load tries again.
+            warn!("archived generations: could not remove purged direct messages ({e})");
+        }
+    }
+    Ok(kept)
+}
+
 /// The messages only `kept` has. Its archived threads are not compared: the
 /// user may have opened one again since.
 fn missing_dms(live: &OutboundDmStore, kept: OutboundDmStore) -> OutboundDmStore {
@@ -1442,12 +1502,29 @@ fn missing_dms(live: &OutboundDmStore, kept: OutboundDmStore) -> OutboundDmStore
 }
 
 /// Show again the sent messages kept under the identity a room uses NOW: a
-/// switch (or a switch back) was cut short after they were set aside.
-pub(crate) async fn restore_stranded<IO: SwitchIo>(io: &IO, owner: VerifyingKey) {
-    let Some(identity) = io.current().await.and_then(|r| r.self_verifying_key()) else {
+/// switch (or a switch back) was cut short after they were set aside. Messages
+/// purged since are not shown, and leave the copies of `others` (the room's
+/// other kept identities) too.
+pub(crate) async fn restore_stranded<IO: SwitchIo>(
+    io: &IO,
+    owner: VerifyingKey,
+    others: &[VerifyingKey],
+) {
+    let Some(room) = io.current().await else {
         return;
     };
-    let Ok(kept) = kept_dms(io, &owner, &identity).await else {
+    let Some(identity) = room.self_verifying_key() else {
+        return;
+    };
+    let purged = purged_in(&room);
+    if !purged.is_empty() {
+        for other in others.iter().filter(|other| **other != identity) {
+            if let Err(e) = forget_purged(io, &owner, other, &purged).await {
+                warn!("archived generations: could not read kept direct messages ({e})");
+            }
+        }
+    }
+    let Ok(kept) = forget_purged(io, &owner, &identity, &purged).await else {
         return;
     };
     // The stored ones are read first, or restoring would replace them.
@@ -1466,12 +1543,17 @@ pub(crate) async fn restore_stranded<IO: SwitchIo>(io: &IO, owner: VerifyingKey)
 /// [`restore_stranded`] for every room with a kept identity. Call once the load
 /// has settled.
 async fn restore_stranded_dms() {
-    let mut owners: Vec<VerifyingKey> = with_state(|s| s.kept.iter().map(|(o, _)| *o).collect());
-    owners.sort_by_key(|o| o.to_bytes());
-    owners.dedup();
-    for owner in owners {
+    let mut kept: HashMap<VerifyingKey, Vec<VerifyingKey>> = HashMap::new();
+    with_state(|s| {
+        for (owner, room) in &s.kept {
+            kept.entry(*owner)
+                .or_default()
+                .extend(room.self_verifying_key());
+        }
+    });
+    for (owner, identities) in kept {
         if claim_switch() {
-            restore_stranded(&LiveSwitch(owner), owner).await;
+            restore_stranded(&LiveSwitch(owner), owner, &identities).await;
             SWITCHING.store(false, Ordering::Relaxed);
         }
     }
@@ -1498,6 +1580,15 @@ impl SwitchIo for LiveSwitch {
     async fn put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
         let successor = chat_delegate::current_delegate_key();
         put_current(&NodeDelegateChannel, &successor, key, &value).await
+    }
+    async fn edit(
+        &self,
+        key: Vec<u8>,
+        edit: impl FnMut(Option<&[u8]>) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<(), String> {
+        chat_delegate::cas_write_delegate_key(key, edit)
+            .await
+            .map(|_| ())
     }
     async fn adopt(&self, replaced: VerifyingKey, old: RoomData) -> Result<(), String> {
         crate::components::members::adopt_older_identity(self.0, replaced, old).await
