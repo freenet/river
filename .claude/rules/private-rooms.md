@@ -355,8 +355,10 @@ the UI does — storage waste only.
 
 The CLI persists the member's own nickname in
 `StoredRoomInfo.self_nickname` (set on `accept_invitation`,
-`set_nickname`, and public-room `import_identity`). When a member is
-pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
+`set_nickname`, and public-room `import_identity`). It belongs to the
+stored identity: under a signing-key override for another key it is neither
+used nor written, and the stored membership credentials are not used. When
+a member is pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
 re-adds them AND restores this nickname via the free helper
 `rejoin_preferred_nickname` instead of the generic `"Member"`
 placeholder. The helper routes the nickname through
@@ -366,6 +368,15 @@ stored, a private room has no secret (so the plaintext is never leaked),
 OR the stored nickname exceeds the room's current `max_nickname_size`
 (a client rule: riverctl and the UI do not sign a nickname over it; the
 room itself holds nicknames only to a fixed 1000-byte ceiling).
+
+That applies when the room holds no record for the member. A record it kept
+(a stored ban not signed by the owner was issued by, or targets, the member or
+someone below them in the invite tree) wins over the stored nickname:
+`rejoin_member_info` republishes it unchanged, or re-signs it one version up,
+deputies included, when it lacks the post-quantum key or its nickname cannot be
+used. Never sign a different record at the kept version: the signature digest
+would pick the winner, and bans by the member's deputies would be dropped half
+the time.
 
 This is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
 full #304 heal: it only restores the nickname on the rejoin/send path,

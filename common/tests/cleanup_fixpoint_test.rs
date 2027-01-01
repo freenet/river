@@ -321,6 +321,96 @@ fn normalized_returns_a_cleanup_fixpoint() {
     assert_eq!(ser(&n.normalized(&p).unwrap()), ser(&n), "idempotent");
 }
 
+/// A state as a whole-state PUT could carry it, with the given members and
+/// bans; every key in `authors` has posted.
+fn raw_state(
+    o: &SigningKey,
+    max_members: usize,
+    members: Vec<AuthorizedMember>,
+    bans: Vec<AuthorizedUserBan>,
+    authors: &[&SigningKey],
+) -> ChatRoomStateV1 {
+    let owner = id(o);
+    ChatRoomStateV1 {
+        configuration: AuthorizedConfigurationV1::new(
+            Configuration {
+                owner_member_id: owner,
+                max_members,
+                ..Default::default()
+            },
+            o,
+        ),
+        members: MembersV1 { members },
+        bans: BansV1(bans),
+        recent_messages: MessagesV1 {
+            messages: authors
+                .iter()
+                .enumerate()
+                .map(|(i, s)| msg(owner, s, i as u64))
+                .collect(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Checks that cleanup's result is one the contract stores and a merge with
+/// itself keeps.
+fn assert_canonical(p: &ChatRoomParametersV1, n: &ChatRoomStateV1) {
+    n.validate_whole_state(p, &ser(n)).expect("canonical");
+    assert_eq!(ser(&merge(p, n, n)), ser(n), "a fixpoint of merge(S, S)");
+}
+
+/// Two records for one member count once against `max_members`: cleanup keeps
+/// one of them, and removes nobody from a room whose distinct members fit.
+#[test]
+fn a_member_held_twice_takes_one_member_slot() {
+    let o = sk(1);
+    let owner = id(&o);
+    let p = ChatRoomParametersV1 {
+        owner: o.verifying_key(),
+    };
+    let (a, b) = (sk(2), sk(3));
+    let a1 = rec(owner, owner, a.verifying_key(), &o);
+    let a2 = rec(owner, id(&b), a.verifying_key(), &b);
+    let b1 = rec(owner, owner, b.verifying_key(), &o);
+    for members in [
+        vec![a1.clone(), a2.clone(), b1.clone()],
+        vec![b1.clone(), a2, a1.clone()],
+    ] {
+        let raw = raw_state(&o, 2, members, vec![], &[&a, &b]);
+        let n = raw.normalized(&p).unwrap();
+        let mut want = vec![a1.clone(), b1.clone()];
+        want.sort_by_key(|m| m.member.id());
+        assert_eq!(n.members.members, want);
+        assert_eq!(n.recent_messages.messages.len(), 2);
+        assert_canonical(&p, &n);
+    }
+}
+
+/// Cleanup stores bans in the canonical order, each once, in a room under
+/// `max_user_bans` too.
+#[test]
+fn bans_under_the_cap_are_sorted_and_held_once() {
+    let o = sk(1);
+    let owner = id(&o);
+    let p = ChatRoomParametersV1 {
+        owner: o.verifying_key(),
+    };
+    let early = ban(owner, &o, id(&sk(8)), 10);
+    let late = ban(owner, &o, id(&sk(9)), 20);
+    for bans in [
+        vec![late.clone(), early.clone()],
+        vec![early.clone(), late.clone(), early.clone()],
+    ] {
+        let raw = raw_state(&o, 10, vec![], bans, &[&o]);
+        raw.verify(&raw, &p).expect("premise: verify accepts it");
+        let n = raw.normalized(&p).unwrap();
+        assert_eq!(n.bans.0, vec![early.clone(), late.clone()]);
+        assert_canonical(&p, &n);
+    }
+}
+
 fn ser(s: &ChatRoomStateV1) -> Vec<u8> {
     let mut v = vec![];
     ciborium::ser::into_writer(s, &mut v).unwrap();
