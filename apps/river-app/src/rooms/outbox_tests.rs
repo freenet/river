@@ -10,6 +10,7 @@ use ed25519_dalek::SigningKey;
 use freenet_scaffold::ComposableState;
 use freenet_stdlib::prelude::ContractInstanceId;
 use river_core::ecies::decrypt_with_symmetric_key;
+use river_core::room_state::ChatRoomParametersV1;
 use river_core::room_state::ChatRoomStateV1;
 use river_core::room_state::ChatRoomStateV1Delta;
 use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
@@ -729,6 +730,212 @@ fn a_pruned_member_rejoins_in_a_private_room_with_a_sealed_nickname() {
             .unwrap(),
         b"Mia"
     );
+}
+
+/// `me`'s record with the post-quantum key and one deputy.
+fn record_with_deputy(
+    f: &Fixture,
+    version: u32,
+    nickname: SealedBytes,
+    deputy: &SigningKey,
+) -> AuthorizedMemberInfo {
+    AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: f.me_id(),
+            version,
+            preferred_nickname: nickname,
+            deputies: vec![MemberId::from(&deputy.verifying_key())],
+            kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+        },
+        &f.me,
+    )
+}
+
+/// `state` without a record of `me`'s, but for `kept`.
+fn holding(
+    f: &Fixture,
+    mut state: ChatRoomStateV1,
+    kept: &AuthorizedMemberInfo,
+) -> ChatRoomStateV1 {
+    let records = &mut state.member_info.member_info;
+    records.retain(|i| i.member_info.member_id != f.me_id());
+    records.push(kept.clone());
+    state
+}
+
+/// Through the contract's own apply: a member whose deputy banned someone they invited is
+/// pruned, and the record the room kept for them is public in a room that is now private, so it
+/// cannot be republished. After the rejoin the deputy and the ban are still there, whichever
+/// record a peer sees first. Several deputies, because signing at the kept version left the
+/// outcome to which signature digest was greater.
+#[test]
+fn rejoining_past_an_unusable_record_keeps_the_deputies_and_their_bans() {
+    let f = Fixture::new();
+    let me = f.me_id();
+    let params = ChatRoomParametersV1 {
+        owner: f.owner.verifying_key(),
+    };
+    let target = SigningKey::from_bytes(&[3; 32]);
+    let target_id = MemberId::from(&target.verifying_key());
+    for (seed, cached) in (10..18).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let case = format!("deputy {seed}, cached {cached}");
+        let deputy = SigningKey::from_bytes(&[seed; 32]);
+        let deputy_id = MemberId::from(&deputy.verifying_key());
+        let kept = record_with_deputy(&f, 3, SealedBytes::public(b"Mia".to_vec()), &deputy);
+        let mut state = holding(&f, pruned(&f, f.private_state()), &kept);
+        state.members.members = vec![
+            admitted(&f),
+            admitted_by(&f, &f.owner, &deputy),
+            admitted_by(&f, &f.me, &target),
+        ];
+        state.bans.0 = vec![AuthorizedUserBan::new(
+            UserBan {
+                owner_member_id: f.owner_id(),
+                banned_at: at(BASE).into(),
+                banned_user: target_id,
+            },
+            deputy_id,
+            &deputy,
+        )];
+        state.recent_messages.messages.push(f.message(
+            &deputy,
+            BASE,
+            f.private_body(CONTENT_TYPE_TEXT, 1, b"banned them"),
+        ));
+        // The room does not prune whoever a current secret is sealed to. The app has the secret
+        // from the invitation instead.
+        state.secrets.encrypted_secrets.clear();
+        state.post_apply_cleanup(&params).unwrap();
+
+        // Preconditions: pruned, yet the record and the ban are kept.
+        let listed =
+            |state: &ChatRoomStateV1| state.members.members.iter().any(|m| m.member.id() == me);
+        assert!(!listed(&state), "{case}");
+        assert_eq!(state.member_info.canonical(me), Some(&kept), "{case}");
+        assert_eq!(state.bans.0.len(), 1, "{case}");
+
+        let mut stored = f.stored(state.clone());
+        stored.self_authorized_member = Some(admitted(&f));
+        stored.self_nickname = Some("Mia".into());
+        stored.self_member_info = cached.then(|| kept.clone());
+        stored.invitation_secrets.insert(0, SECRET);
+        let delta = rejoin_delta(&LiveRoom::new(stored));
+        let info = delta.member_info.as_ref().unwrap()[0].clone();
+        assert_eq!(
+            river_core::ecies::unseal_bytes(&info.member_info.preferred_nickname, Some(&SECRET))
+                .unwrap(),
+            b"Mia"
+        );
+        assert!(info.member_info.preferred_nickname.is_private(), "{case}");
+
+        let mut rejoined = state.clone();
+        rejoined.apply_delta(&state, &params, &Some(delta)).unwrap();
+        // A peer that meets the rejoin record first and the old one after.
+        let mut reversed = holding(&f, rejoined.clone(), &info);
+        reversed.merge(&reversed.clone(), &params, &state).unwrap();
+        for (order, state) in [("rejoin last", &rejoined), ("rejoin first", &reversed)] {
+            assert!(listed(state), "{order}, {case}");
+            let held = state.member_info.canonical(me).unwrap();
+            assert_eq!(held.member_info.deputies, [deputy_id], "{order}, {case}");
+            assert_eq!(held, &info, "the sealed nickname wins ({order}, {case})");
+            assert_eq!(state.bans.0.len(), 1, "{order}, {case}");
+        }
+    }
+}
+
+/// With nothing cached, a usable record the room kept is the member's last signed word: it goes
+/// back as it is, whether or not a nickname is stored.
+#[test]
+fn a_usable_record_the_room_kept_is_sent_back_unchanged() {
+    let f = Fixture::new();
+    let deputy = SigningKey::from_bytes(&[3; 32]);
+    let kept = record_with_deputy(&f, 3, SealedBytes::public(b"Renamed".to_vec()), &deputy);
+    for nickname in [Some("Older".to_string()), None] {
+        let mut stored = f.stored(holding(&f, pruned(&f, public_state(&f)), &kept));
+        stored.self_authorized_member = Some(admitted(&f));
+        stored.self_member_info = None;
+        stored.self_nickname = nickname;
+        let delta = rejoin_delta(&LiveRoom::new(stored));
+        assert_eq!(delta.member_info.unwrap(), vec![kept.clone()]);
+    }
+}
+
+/// A kept record without the post-quantum key goes back one version up with the key and its
+/// deputies. An older stored copy does not stand in for it: re-signing that one would reuse the
+/// kept record's version.
+#[test]
+fn a_rejoin_adds_the_key_to_the_kept_record_not_to_an_older_stored_one() {
+    let f = Fixture::new();
+    let deputy = SigningKey::from_bytes(&[3; 32]);
+    let public = SealedBytes::public(b"Mia".to_vec());
+    let mut kept = record_with_deputy(&f, 4, public, &deputy).member_info;
+    kept.kem_public_key = None;
+    let older = MemberInfo {
+        version: 3,
+        deputies: Vec::new(),
+        ..kept.clone()
+    };
+    let sign = |info: &MemberInfo| AuthorizedMemberInfo::new_with_member_key(info.clone(), &f.me);
+    for cached in [None, Some(sign(&older))] {
+        let mut stored = f.stored(holding(&f, pruned(&f, public_state(&f)), &sign(&kept)));
+        stored.self_authorized_member = Some(admitted(&f));
+        stored.self_member_info = cached;
+        let delta = rejoin_delta(&LiveRoom::new(stored));
+        assert_eq!(
+            delta.member_info.unwrap()[0].member_info,
+            MemberInfo {
+                version: 5,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+                ..kept.clone()
+            }
+        );
+    }
+}
+
+/// The record to start from is the newer of the cached one and the one the room kept, so an
+/// older copy does not bring back a revoked deputy. With no nickname stored, the record's own is
+/// sealed.
+#[test]
+fn a_rejoin_starts_from_the_newer_of_the_cached_and_kept_records() {
+    let f = Fixture::new();
+    let deputy = SigningKey::from_bytes(&[3; 32]);
+    let older = record_with_deputy(&f, 3, SealedBytes::public(b"Mia".to_vec()), &deputy);
+    let newer = AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            version: 4,
+            deputies: Vec::new(),
+            ..older.member_info.clone()
+        },
+        &f.me,
+    );
+    for (cached, kept) in [(&older, &newer), (&newer, &older)] {
+        let mut stored = f.stored(holding(&f, pruned(&f, f.private_state()), kept));
+        stored.self_authorized_member = Some(admitted(&f));
+        stored.self_member_info = Some(cached.clone());
+        stored.self_nickname = None;
+        let delta = rejoin_delta(&LiveRoom::new(stored));
+        let info = &delta.member_info.unwrap()[0].member_info;
+        assert_eq!((info.version, info.deputies.len()), (5, 0));
+        assert_eq!(
+            river_core::ecies::unseal_bytes(&info.preferred_nickname, Some(&SECRET)).unwrap(),
+            b"Mia"
+        );
+    }
+}
+
+/// Nothing can outrank an unusable record at the last version, so the rejoin sends none and the
+/// member is still re-added.
+#[test]
+fn a_rejoin_with_no_version_left_sends_no_record() {
+    let f = Fixture::new();
+    let deputy = SigningKey::from_bytes(&[3; 32]);
+    let last = record_with_deputy(&f, u32::MAX, SealedBytes::public(b"Mia".to_vec()), &deputy);
+    let mut stored = f.stored(holding(&f, pruned(&f, f.private_state()), &last));
+    stored.self_authorized_member = Some(admitted(&f));
+    stored.self_nickname = Some("Mia".into());
+    let delta = rejoin_delta(&LiveRoom::new(stored));
+    assert!(delta.members.is_some());
+    assert_eq!(delta.member_info, None);
 }
 
 #[test]

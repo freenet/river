@@ -120,7 +120,7 @@ use river_core::room_state::content::{
 };
 use river_core::room_state::direct_messages::{AuthorizedDirectMessage, PurgeToken};
 use river_core::room_state::member::{AuthorizedMember, MemberId, MembersDelta};
-use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, MemberInfoV1};
 use river_core::room_state::message::{AuthorizedMessageV1, MessageId, MessageV1, RoomMessageBody};
 use river_core::room_state::privacy::SealedBytes;
 use river_core::room_state::provisional::{AuthorizedProvisionalMember, ProvisionalDelta};
@@ -1060,48 +1060,64 @@ pub(super) fn rejoin(room: &LiveRoom) -> (Option<MembersDelta>, Option<Vec<Autho
     (Some(MembersDelta::new(add)), info.map(|i| vec![i]))
 }
 
-/// The record to publish for the user's own nickname when the room no longer holds one: the
-/// stored one, or one made from the nickname they chose.
+/// The user's own record to publish when a send re-adds them, as the web UI's
+/// `rejoin_member_info`. It starts from their newest record: the stored one, or the one the room
+/// kept (it keeps a pruned member's while a stored ban needs it, because bans by their deputies
+/// count only through its `deputies`). In a private room a plain nickname must not be
+/// republished, so such a record is re-signed with the nickname sealed, one version up and with
+/// its deputies. Never sign a different record at a version already used: the greater signature
+/// digest would decide which of the two the room keeps.
+///
+/// `None` with no record and no chosen nickname, in a private room without its secret, or when
+/// no version is left to sign at.
 fn own_record(room: &LiveRoom, sk: &ed25519_dalek::SigningKey) -> Option<AuthorizedMemberInfo> {
-    let vk = sk.verifying_key();
-    let state = &room.stored.room_state;
-    // A stored record is reused, but in a private room only a sealed one: a plain nickname
-    // must not be republished there.
-    let reusable = room.stored.self_member_info.as_ref().filter(|info| {
-        !room.is_private()
-            || matches!(
-                info.member_info.preferred_nickname,
-                SealedBytes::Private { .. }
-            )
-    });
-    match reusable {
-        Some(info) => Some(with_kem_key(info, sk)),
-        None => room.stored.self_nickname.as_ref().and_then(|nickname| {
-            let me = MemberId::from(&vk);
-            let version = state
-                .member_info
-                .canonical(me)
-                .map_or(0, |i| i.member_info.version);
-            let sealed = if room.is_private() {
-                room.current_secret()
-                    .map(|(secret, v)| seal_bytes(nickname.as_bytes(), &secret, v))
-            } else {
-                Some(SealedBytes::public(nickname.clone().into_bytes()))
-            };
-            sealed.map(|preferred_nickname| {
-                AuthorizedMemberInfo::new_with_member_key(
-                    MemberInfo {
-                        member_id: me,
-                        version,
-                        preferred_nickname,
-                        deputies: Vec::new(),
-                        kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
-                    },
-                    sk,
-                )
-            })
-        }),
+    let me = MemberId::from(&sk.verifying_key());
+    // `canonical` ranks the two as the room would (version, then signature digest).
+    let own = MemberInfoV1 {
+        member_info: room
+            .stored
+            .self_member_info
+            .iter()
+            .chain(room.stored.room_state.member_info.canonical(me))
+            .cloned()
+            .collect(),
+    };
+    let newest = own.canonical(me);
+    if let Some(info) = newest
+        && (!room.is_private() || info.member_info.preferred_nickname.is_private())
+    {
+        return Some(with_kem_key(info, sk));
     }
+
+    let (version, deputies) = match newest {
+        Some(info) => (
+            info.member_info.version.checked_add(1)?,
+            info.member_info.deputies.clone(),
+        ),
+        None => (0, Vec::new()),
+    };
+    // The nickname they chose, else the one their record shows.
+    let nickname = room
+        .stored
+        .self_nickname
+        .clone()
+        .or_else(|| newest.map(|i| i.member_info.preferred_nickname.to_string_lossy()))?;
+    let preferred_nickname = if room.is_private() {
+        let (secret, secret_version) = room.current_secret()?;
+        seal_bytes(nickname.as_bytes(), &secret, secret_version)
+    } else {
+        SealedBytes::public(nickname.into_bytes())
+    };
+    Some(AuthorizedMemberInfo::new_with_member_key(
+        MemberInfo {
+            member_id: me,
+            version,
+            preferred_nickname,
+            deputies,
+            kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
+        },
+        sk,
+    ))
 }
 
 /// `info`, a stored record of the user's, carrying their post-quantum key: as it is when it
