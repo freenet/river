@@ -2352,6 +2352,12 @@ mod tests {
              over-long nickname could be signed."
         );
         assert!(
+            api_src.contains("let authorized_info = rejoin_member_info("),
+            "build_rejoin_delta must take its record from `rejoin_member_info`, \
+             which keeps the deputies and nickname of a record the room kept \
+             for a pruned member."
+        );
+        assert!(
             api_src.contains("update_self_nickname(&room_owner_vk, nickname)"),
             "accept_invitation must persist the chosen nickname via \
              Storage::update_self_nickname."
