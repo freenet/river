@@ -1258,6 +1258,9 @@ pub(crate) trait RiverImportSeam {
         record: super::archived_recovery::Record,
     ) -> impl Future<Output = Result<(), String>>;
 
+    /// Whether a walk carried the archived-generation record (or found none).
+    fn note_record_carried(&mut self, _carried: bool) {}
+
     /// Persist everything merged so far; `Ok` only when the save REALLY
     /// landed. This is the durability boundary the crate's flush contract
     /// exists for — a failure here re-counts this predecessor's optimistic
@@ -1339,6 +1342,10 @@ impl RiverImportSeam for LiveImportSeam {
         record: super::archived_recovery::Record,
     ) -> Result<(), String> {
         super::archived_recovery::carry_record(from, record).await
+    }
+
+    fn note_record_carried(&mut self, carried: bool) {
+        super::archived_recovery::note_record_carried(carried);
     }
 
     async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -2612,7 +2619,9 @@ pub(crate) async fn walk_with<C: RiverDelegateChannel, S: RiverImportSeam>(
     // Before anything is imported, so a tab closed during the walk keeps it. A
     // failure must not hold up the rooms: the next walk tries again, or, once
     // this predecessor is resolved, the top-up ([`top_up_from_with`]).
-    if let Err(e) = carry_newest_record(&mut reader, &mut seam, lineage).await {
+    let carried = carry_newest_record(&mut reader, &mut seam, lineage).await;
+    seam.note_record_carried(carried.is_ok());
+    if let Err(e) = carried {
         warn!("archived generations: the earlier record was not carried over ({e})");
     }
     let mut writer = RiverSuccessorIo::new(channel, seam, successor.clone()).with_lineage(lineage);
@@ -3467,6 +3476,8 @@ mod tests {
         mentions: Vec<crate::mentions_log::MentionsLog>,
         archived_records: Vec<([u8; 32], super::super::archived_recovery::Record)>,
         fail_record: bool,
+        /// What the walk said about carrying the record.
+        record_carried: Option<bool>,
     }
 
     impl MemorySeam {
@@ -3489,6 +3500,7 @@ mod tests {
                 mentions: Vec::new(),
                 archived_records: Vec::new(),
                 fail_record: false,
+                record_carried: None,
             }
         }
     }
@@ -3509,6 +3521,10 @@ mod tests {
             }
             self.archived_records.push((from, record));
             Ok(())
+        }
+
+        fn note_record_carried(&mut self, carried: bool) {
+            self.record_carried = Some(carried);
         }
 
         async fn merge_rooms(&mut self, rooms: Rooms, source_rank: u32) -> Result<(), String> {
@@ -4775,6 +4791,7 @@ mod tests {
             journaled.status.is_some_and(|s| s.is_complete()),
             "no later walk would try again"
         );
+        assert_eq!(seam.record_carried, Some(false), "the page must know");
         let newest = &lineage3()[2];
         assert!(block_on(top_up_from_with(&channel, &mut seam, newest, &[])).is_err());
         assert!(seam.archived_records.is_empty());
@@ -5956,31 +5973,31 @@ mod tests {
     /// must leave the old page's copying whole, in either order.
     #[test]
     fn a_journal_begun_at_the_new_address_hides_nothing_from_the_old_page() {
-        use crate::components::app::app_move::{copying, Copying};
+        use crate::components::app::app_move::{tests::copying_ended, Copying};
         let channel = channel_with_gen0(gen0_with_blob());
         block_on(begin_with(&channel, successor_key(), &[])).expect("begin at the new address");
         block_on(walk_with(&channel, MemorySeam::new(), successor_key(), &[]));
         assert_eq!(channel.requests_to_predecessors(""), 0, "none is asked");
 
         let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
-        assert_eq!(copying(true, Some(&begun), false), Copying::Incomplete);
+        assert_eq!(copying_ended(Some(&begun)), Copying::Incomplete);
         let (walked, seam) = walk_j(&channel, MemorySeam::new());
         assert!(
             !seam.rooms.map.is_empty(),
             "the old page still copies the rooms"
         );
-        assert_eq!(copying(true, walked.status.as_ref(), false), Copying::Done);
+        assert_eq!(copying_ended(walked.status.as_ref()), Copying::Done);
 
         block_on(begin_with(&channel, successor_key(), &[])).expect("begin again");
         let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
-        assert_eq!(copying(true, Some(&begun), false), Copying::Done);
+        assert_eq!(copying_ended(Some(&begun)), Copying::Done);
     }
 
     /// The old page was closed, or its save refused, between flagging an import
     /// and saving it: nothing may say that it is done.
     #[test]
     fn an_interrupted_copy_is_not_done() {
-        use crate::components::app::app_move::{copying, Copying};
+        use crate::components::app::app_move::{tests::copying_ended, Copying};
         let channel = channel_with_gen0(gen0_with_blob());
         block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
         assert_eq!(note(&channel, 0, Some(1)), SweepWrite::Merge);
@@ -5989,10 +6006,10 @@ mod tests {
         walk_j(&channel, failing);
         let begun = block_on(begin_with(&channel, successor_key(), &lineage3())).unwrap();
         assert!(begun.interrupted_import(), "{begun:?}");
-        assert_eq!(copying(true, Some(&begun), false), Copying::Incomplete);
+        assert_eq!(copying_ended(Some(&begun)), Copying::Incomplete);
 
         let (walked, _) = walk_j(&channel, MemorySeam::new());
-        assert_eq!(copying(true, walked.status.as_ref(), false), Copying::Done);
+        assert_eq!(copying_ended(walked.status.as_ref()), Copying::Done);
     }
 
     /// A predecessor's own migration bookkeeping (its journal, its markers, its

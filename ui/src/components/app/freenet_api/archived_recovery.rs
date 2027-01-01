@@ -305,6 +305,8 @@ struct State {
     /// ([`carry_record`]). Not asked until the generations are read again: the
     /// sweep and the journal under way were sized without them.
     carried_now: Vec<[u8; 32]>,
+    /// An earlier delegate's record could not be carried ([`note_record_carried`]).
+    carry_failed: bool,
     /// Identities replaced earlier, as stored under [`KEPT_IDENTITY_PREFIX`].
     kept: Vec<(VerifyingKey, RoomData)>,
 }
@@ -460,8 +462,13 @@ fn record_carried(live: Option<Record>, old: Record, from: [u8; 32]) -> Record {
         done: true,
         ..Default::default()
     });
-    if record.done && !old.done {
-        record.open_loads = 0;
+    if record.done {
+        // Given up on there is given up on here ([`left_unread`]).
+        record.open_loads = if old.done {
+            record.open_loads.max(old.open_loads)
+        } else {
+            0
+        };
     }
     record.done &= old.done;
     record.checked_at_ms = record.checked_at_ms.max(old.checked_at_ms);
@@ -490,6 +497,7 @@ pub(crate) async fn carry_record(from: [u8; 32], old: Record) -> Result<(), Stri
     ensure_loaded().await?;
     let new = carry_with(&LiveIo, from, old).await?;
     with_state(|s| s.carried_now.extend(new));
+    note_record_carried(true);
     Ok(())
 }
 
@@ -562,19 +570,24 @@ pub(crate) fn probe_wanted(
     }
 }
 
-/// Whether the archived generations may still hold rooms that nobody looked
-/// for: the search is unfinished, or none was made although one is `wanted`.
-/// Pure.
-pub(crate) fn search_pending(record: Option<&Record>, wanted: bool) -> bool {
-    record.map_or(wanted, |r| !r.done)
+/// Whether an archived generation may hold something that was neither copied nor
+/// decided on, once this page load's search has ended (`app_move`): it was not
+/// read on this load, stayed silent until it was given up on, or has an older
+/// identity on offer. Pure.
+fn left_unread(state: &State) -> bool {
+    let open = |r: &Record| !r.done || r.review || r.open_loads >= MAX_OPEN_LOADS;
+    state.carry_failed || !state.carried_now.is_empty() || state.record.as_ref().is_some_and(open)
 }
 
-/// [`search_pending`] by the record this page load read.
-pub(crate) fn search_pending_now() -> bool {
-    with_state(|s| {
-        let wanted = s.listed_no_rooms != Some(false) || s.desktop_carried;
-        search_pending(s.record.as_ref(), wanted)
-    })
+/// [`left_unread`] on this page load.
+pub(crate) fn left_unread_now() -> bool {
+    with_state(|s| left_unread(s))
+}
+
+/// Whether the walk could carry an earlier delegate's record. If not, nobody
+/// knows yet what that record names.
+pub(crate) fn note_record_carried(carried: bool) {
+    with_state(|s| s.carry_failed = !carried);
 }
 
 /// Whether this page load's search ran to its end (or was not needed).
@@ -685,6 +698,11 @@ pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
     let Some(wanted) = io.settled(forced).await else {
         return Outcome::Failed;
     };
+    if app_move::here() == app_move::Address::Next {
+        // No archived generation answers this address. Asking would record, in
+        // the store the old address shares, that they hold nothing.
+        return Outcome::NotNeeded;
+    }
     let before = io.record();
     if !probe_wanted(before.as_ref(), wanted, forced, io.now_ms()) {
         return Outcome::NotNeeded;
@@ -923,11 +941,6 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Called when a load lists the current delegate, on every load attempt: a run
 /// that failed is tried again after a reconnect or a Retry.
 pub(crate) fn on_load_begun() {
-    if app_move::here() == app_move::Address::Next {
-        // No archived generation answers this address. Asking would record, in
-        // the store the old address shares, that they hold nothing.
-        return;
-    }
     if !RUNNING.swap(true, Ordering::Relaxed) {
         crate::util::safe_spawn_local(run());
     }
@@ -1133,8 +1146,15 @@ pub(crate) fn refresh_offers() {
 fn refresh_after_decision() {
     refresh_offers();
     let undecided = !OFFERS.peek().is_empty();
-    let unread = with_state(|s| !s.carried_now.is_empty());
+    let unread = with_state(|s| offers_unseen(s));
     set_record(|r| r.review = review_after(r.review, undecided, unread));
+}
+
+/// Whether an active generation was not read on this page load: held back by
+/// [`State::carried_now`], or silent at River's new address.
+fn offers_unseen(state: &State) -> bool {
+    let active = state.record.as_ref().is_some_and(|r| !r.active.is_empty());
+    !state.carried_now.is_empty() || (active && app_move::here() == app_move::Address::Next)
 }
 
 /// Whether the offers are still to be reviewed. While a generation is held back

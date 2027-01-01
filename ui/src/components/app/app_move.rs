@@ -21,6 +21,7 @@ use super::freenet_api::archived_recovery::{self, ArchiveIo};
 use super::freenet_api::delegate_migration::{
     get_current, put_current, NodeDelegateChannel, RiverDelegateChannel,
 };
+use super::freenet_api::migration_journal::JournalSession;
 use super::freenet_api::{generation_watch, migration_journal};
 use dioxus::logger::tracing::{info, warn};
 use dioxus::prelude::*;
@@ -200,8 +201,23 @@ pub(crate) fn gate_open() -> bool {
     }
 }
 
+/// Once open, it stays open: closing it would take River from under the user.
+fn gate_after(now: Gate, found: Gate) -> Gate {
+    if now == Gate::Open {
+        now
+    } else {
+        found
+    }
+}
+
 fn set_gate(gate: Gate) {
-    crate::util::defer(move || *GATE.write() = gate);
+    crate::util::defer(move || {
+        let now = *GATE.peek();
+        let next = gate_after(now, gate);
+        if next != now {
+            *GATE.write() = next;
+        }
+    });
 }
 
 /// What the page at the new address finds. `blind`: the generations that
@@ -260,10 +276,14 @@ fn blind_generations() -> Vec<([u8; 32], [u8; 32])> {
 const CHECK_TIMEOUT_MS: u64 = 45_000;
 
 fn arm_check_timeout() {
-    crate::util::safe_spawn_local(async {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // Only the newest timer counts, so "Try again" gets its full time.
+    static ARMED: AtomicU32 = AtomicU32::new(0);
+    let mine = ARMED.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::util::safe_spawn_local(async move {
         crate::util::sleep(std::time::Duration::from_millis(CHECK_TIMEOUT_MS)).await;
-        crate::util::defer(|| {
-            if *GATE.peek() == Gate::Checking {
+        crate::util::defer(move || {
+            if ARMED.load(Ordering::Relaxed) == mine && *GATE.peek() == Gate::Checking {
                 *GATE.write() = Gate::Failed;
             }
         });
@@ -285,14 +305,39 @@ pub(crate) enum Copying {
     Done,
 }
 
-/// `archived_pending`: generations the journal leaves out (the archived ones,
-/// `archived_recovery`) are still to be searched.
-pub(crate) fn copying(
-    ended: bool,
-    status: Option<&JournalStatus>,
-    archived_pending: bool,
-) -> Copying {
-    let Some(status) = status.filter(|_| ended) else {
+/// What decides [`Copying`], as it stands now (`migration_journal::page_load`).
+/// Whatever copies between generations must be in here.
+#[derive(Clone, Debug)]
+pub(crate) struct PageLoad {
+    /// The journal was begun, and the walk and the top-up it calls for asked for.
+    pub(crate) walk_decided: bool,
+    /// The search of the archived generations ran, or was not needed.
+    pub(crate) search_ended: bool,
+    /// The current room set was read whole.
+    pub(crate) rooms_read: bool,
+    pub(crate) load_workers: u32,
+    /// The sweep has generations left to ask.
+    pub(crate) sweep_pacing: bool,
+    /// A walk or a top-up is wanted or running.
+    pub(crate) driver_busy: bool,
+    /// An archived generation may hold something that was not copied or decided
+    /// on (`archived_recovery::left_unread`).
+    pub(crate) archived_unread: bool,
+    pub(crate) journal: JournalSession,
+}
+
+pub(crate) fn copying(load: &PageLoad) -> Copying {
+    let journal = &load.journal;
+    let ended = load.walk_decided
+        && load.search_ended
+        && load.rooms_read
+        && load.load_workers == 0
+        && !load.sweep_pacing
+        && !load.driver_busy
+        && !journal.walk_in_flight
+        && !journal.walk_status_unknown
+        && !journal.sweep_flagged_since_status;
+    let Some(status) = journal.status.as_ref().filter(|_| ended) else {
         return Copying::Running;
     };
     let begun = matches!(
@@ -300,7 +345,8 @@ pub(crate) fn copying(
         JournalStatus::Complete { .. } | JournalStatus::Incomplete { .. }
     );
     if begun
-        && !archived_pending
+        && !load.archived_unread
+        && !journal.topup_failed
         && !status.interrupted_import()
         && status.rejected_items() == 0
         && !migration_journal::a_pending_predecessor_may_hold_data(status)
@@ -387,23 +433,30 @@ fn settle() {
             archived_recovery::look_again();
         }
         let mut waited = 0;
-        let done = loop {
-            match migration_journal::copying_now() {
-                Copying::Done => break true,
-                Copying::Incomplete => break false,
-                Copying::Running if waited >= SETTLE_MAX_MS => break false,
-                Copying::Running => {}
+        let mut offered = false;
+        loop {
+            let over = match migration_journal::copying_now() {
+                Copying::Done => break,
+                Copying::Incomplete => true,
+                Copying::Running => waited >= SETTLE_MAX_MS,
+            };
+            // Keep waiting: a reconnect, or a decision on an older identity,
+            // may still end it.
+            if MOVED && over && !offered {
+                offered = true;
+                crate::util::defer(|| *OFFER.write() = Some(false));
             }
             crate::util::sleep(std::time::Duration::from_millis(POLL_MS)).await;
             waited += POLL_MS;
-        };
-        let recorded = done && record_copied().await;
+        }
+        let recorded = record_copied().await;
         if !MOVED {
             return;
         }
         crate::util::defer(move || *OFFER.write() = Some(recorded));
-        // A reader who is writing something keeps the page and the banner.
-        if recorded && !stay && !generation_watch::user_is_busy_now() {
+        // Not once the banner is up, or while the reader is writing something:
+        // then they go when they choose to.
+        if recorded && !stay && !offered && !generation_watch::user_is_busy_now() {
             go_to_next_address(COPIED).await;
         }
     });
@@ -423,7 +476,15 @@ async fn record_copied() -> bool {
 }
 
 async fn save_and_record(value: &[u8]) -> Result<(), String> {
-    super::chat_delegate::flush_rooms_to_delegate().await?;
+    // A save of no rooms still stores the room index, and the next re-key would
+    // take that for data to copy.
+    let (tx, rx) = futures::channel::oneshot::channel();
+    crate::util::defer(move || {
+        let _ = tx.send(super::ROOMS.peek().map.is_empty());
+    });
+    if !rx.await.unwrap_or(false) {
+        super::chat_delegate::flush_rooms_to_delegate().await?;
+    }
     write_record(value).await
 }
 
@@ -461,8 +522,9 @@ fn offer_text(done: bool) -> &'static str {
     if done {
         "River has moved to a new address. Your rooms come with you."
     } else {
-        "River has moved to a new address. Some rooms from older versions may not have been copied \
-         yet. Reload this page to try again, or go on without them."
+        "River has moved to a new address. Something from older versions may still be only here. \
+         Reload this page to try again. If you go on without it and join a room you had before, \
+         you will be a new member there."
     }
 }
 
@@ -571,6 +633,10 @@ pub fn MoveGate() -> Element {
                     }),
                     "Start without my older rooms"
                 }
+                p { class: "text-xs text-text-muted max-w-md",
+                    "If you start without them and join a room you had before, you will be a new \
+                     member there."
+                }
             }
             if gate == Gate::Failed {
                 button {
@@ -591,4 +657,4 @@ pub fn MoveGate() -> Element {
 
 #[cfg(test)]
 #[path = "app_move_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -614,6 +614,88 @@ fn a_record_is_carried_durably_and_once() {
     assert_eq!(io.stored.borrow().len(), 1);
 }
 
+/// The old page may only record that everything was copied (`app_move`) when no
+/// archived generation can hold anything more.
+#[test]
+fn nothing_in_an_archived_generation_is_left_unnoticed() {
+    let found = askable()[5];
+    let with = |record: Option<Record>| State {
+        record,
+        ..Default::default()
+    };
+    let done = Record {
+        done: true,
+        active: vec![found],
+        ..Default::default()
+    };
+    assert!(!left_unread(&with(None)), "the search was not needed");
+    assert!(!left_unread(&with(Some(done.clone()))), "found and read");
+    for (what, record) in [
+        ("unfinished", Record::default()),
+        (
+            "an identity on offer",
+            Record {
+                review: true,
+                ..done.clone()
+            },
+        ),
+        (
+            "silent until given up on",
+            Record {
+                open_loads: MAX_OPEN_LOADS,
+                ..done.clone()
+            },
+        ),
+    ] {
+        assert!(left_unread(&with(Some(record))), "{what}");
+    }
+    let failed = State {
+        carry_failed: true,
+        ..Default::default()
+    };
+    assert!(left_unread(&failed), "an earlier record was not carried");
+}
+
+/// The earlier delegate found a generation, and its import may have been cut
+/// short there. On the page load that carries its record nothing reads that
+/// generation, so the load must not count as complete.
+#[test]
+fn a_carried_generation_is_unread_until_the_next_load() {
+    let from = legacy_delegate_pairs().last().unwrap().0;
+    let found = askable()[5];
+    let old = Record {
+        done: true,
+        active: vec![found],
+        ..Default::default()
+    };
+    let io = FakeIo::default();
+    let carried_now = block_on(carry_with(&io, from, old)).unwrap();
+    let mut state = State {
+        record: io.record(),
+        carried_now,
+        ..Default::default()
+    };
+    assert!(left_unread(&state));
+    state.carried_now.clear();
+    assert!(!left_unread(&state), "asked from the next load on");
+}
+
+/// Giving up on a silent generation is not forgotten by a re-key.
+#[test]
+fn a_generation_given_up_on_stays_so_across_a_re_key() {
+    let from = legacy_delegate_pairs().last().unwrap().0;
+    let old = Record {
+        done: true,
+        open_loads: MAX_OPEN_LOADS,
+        ..Default::default()
+    };
+    let state = State {
+        record: Some(record_carried(None, old, from)),
+        ..Default::default()
+    };
+    assert!(left_unread(&state));
+}
+
 /// The sweep under way counts its answers against the generations it asked, so
 /// one found in an earlier record waits for the next read.
 #[test]

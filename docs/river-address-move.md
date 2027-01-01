@@ -22,9 +22,16 @@ address as if they held nothing, and always will.
   writes when its copying has ended with nothing left behind. Without it, the page
   offers only the way to the old address, or to start without the older rooms.
 - **Newcomers skip the detour.** If the node says that none of V44 and older is
-  installed, the new page writes the record itself and opens.
+  installed, the new page writes the record itself and opens. On a hosted node that
+  asks about the whole node, not the user: once anyone there has used V44 or older,
+  every newcomer is offered the detour. Decide before step 4 whether that is
+  acceptable.
+- **When in doubt, no record.** The old page does not write it while a generation is
+  unread, silent or given up on, while a copy failed or was refused, or while an older
+  identity is on offer. The next load tries again.
 - **The old page writes the record already today**, so most people will not notice
-  the move. A later re-key copies the record from the generation before it.
+  the move. Someone whose rooms came from V41 or older needs a second load of the old
+  page after this release. A later re-key copies the record from the generation before it.
 - **The way back stays.** At the new address, "Look for rooms from older versions"
   opens the old page, which searches and does not forward by itself.
 - **The desktop app keeps the old address's identity.** It can therefore read every
@@ -50,12 +57,14 @@ address as if they held nothing, and always will.
    Other files name the address too: search for it in `Makefile.toml` and `scripts/`.
    Publish that build at the new address first, then at the old one. The old page
    then copies, records it, and goes to the new address by itself. If something may
-   be left behind, it says so and lets the user choose.
+   be left behind, it says so and lets the user choose. Going on without it has a
+   price the page names: whoever then joins a room they had before is a new member
+   there, and a key from V42 to V44 is not offered again later.
 5. Publish later releases that change the delegate at both addresses.
 
 Anything else that is copied between generations outside the migration journal (the
 local message history, backlog #1550) must also be finished before the record is
-written: add it to `migration_journal::copying_now`.
+written: add it to `app_move::PageLoad`.
 
 ## Proposal: stop the old address reading keys (not built)
 

@@ -76,6 +76,8 @@ pub(crate) struct JournalSession {
     /// The sweep flagged an import after `status` was computed, so `status`
     /// does not know about it yet.
     pub(crate) sweep_flagged_since_status: bool,
+    /// The last top-up did not finish, so the newest predecessor may hold more.
+    pub(crate) topup_failed: bool,
 }
 
 impl JournalSession {
@@ -318,15 +320,21 @@ pub(crate) fn current_import_gate() -> ImportGate {
 
 /// Where this page load's loading and copying stands ([`app_move`]).
 pub(crate) fn copying_now() -> app_move::Copying {
-    let s = session();
-    let ended = WALK_DECIDED.load(Ordering::Relaxed)
-        && super::archived_recovery::search_ended()
-        && chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
-        && chat_delegate::pending_load_workers() == 0
-        && !chat_delegate::legacy_sweep_pacing()
-        && !(s.walk_in_flight || s.walk_status_unknown || s.sweep_flagged_since_status);
-    let archived_pending = super::archived_recovery::search_pending_now();
-    app_move::copying(ended, s.status.as_ref(), archived_pending)
+    app_move::copying(&page_load())
+}
+
+fn page_load() -> app_move::PageLoad {
+    app_move::PageLoad {
+        walk_decided: WALK_DECIDED.load(Ordering::Relaxed),
+        search_ended: super::archived_recovery::search_ended(),
+        rooms_read: chat_delegate::room_set_complete(chat_delegate::current_load_attempt()),
+        load_workers: chat_delegate::pending_load_workers(),
+        sweep_pacing: chat_delegate::legacy_sweep_pacing(),
+        driver_busy: WALK_DRIVER_RUNNING.load(Ordering::Relaxed)
+            || TOPUP_PENDING.load(Ordering::Relaxed),
+        archived_unread: super::archived_recovery::left_unread_now(),
+        journal: session().clone(),
+    }
 }
 
 /// Test hook (`__riverTest.completeMigrationJournal`): this page load's journal
@@ -977,6 +985,7 @@ async fn walk_driver_with<E: WalkEnv>(env: &E) {
                 // spends neither the walk budget nor a top-up run.
                 WALK_WANTED.store(false, Ordering::Relaxed);
                 TOPUP_PENDING.store(false, Ordering::Relaxed);
+                WALK_DECIDED.store(false, Ordering::Relaxed);
                 LOAD_ARMED.store(false, Ordering::Relaxed);
                 continue;
             }
@@ -1083,6 +1092,8 @@ pub(crate) async fn run_work_with<C: RiverDelegateChannel, S: RiverImportSeam>(
             let topped_up =
                 top_up_in_window_with(channel, &mut seam(), &successor, newest, &older, now_ms())
                     .await;
+            let failed = topped_up.is_err();
+            update_session(move |s| s.topup_failed = failed);
             match topped_up {
                 Ok(TopUpOutcome::Ran { merged, window }) => info!(
                     "migration journal: top-up merged {merged} item(s) from the newest \
@@ -1951,9 +1962,12 @@ mod tests {
     fn a_topup_alone_runs_without_a_walk() {
         let _g = fresh_load();
         let env = ScriptedEnv::default();
+        WALK_DRIVER_RUNNING.store(true, Ordering::Relaxed);
         poke_topup();
         assert!(!session().walk_in_flight, "a top-up does not hold the gate");
+        assert!(page_load().driver_busy, "but it may still copy rooms");
         futures::executor::block_on(walk_driver_with(&env));
+        assert!(!page_load().driver_busy);
         assert_eq!((topups(&env), walks(&env)), (1, 0));
         assert_eq!(WALKS_THIS_LOAD.load(Ordering::Relaxed), 0);
         // Even with the walk budget spent, a top-up still runs.
@@ -1985,6 +1999,7 @@ mod tests {
         assert_eq!(topups(&env), 0);
         assert!(!TOPUP_PENDING.load(Ordering::Relaxed));
         assert!(!LOAD_ARMED.load(Ordering::Relaxed));
+        assert!(!page_load().walk_decided, "it is still to run");
     }
 
     // ---------------- the sweep gate's retries (review A2) ----------------
@@ -2405,6 +2420,20 @@ mod tests {
             "{:?}",
             mock.log.borrow()
         );
+        // `NoImports` refuses the record, so something was left behind.
+        assert!(page_load().journal.topup_failed);
+        futures::executor::block_on(run_work_with(
+            &mock,
+            || NoImports,
+            successor_key(),
+            &river_delegate_lineage(&table[1..]),
+            DriverWork {
+                walk: false,
+                topup: true,
+            },
+            |_| {},
+        ));
+        assert!(!page_load().journal.topup_failed);
     }
 
     fn poke_and_drive_env(env: &impl WalkEnv) {

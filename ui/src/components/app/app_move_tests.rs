@@ -1,7 +1,7 @@
 use super::*;
 use crate::components::app::chat_delegate::{self, legacy_delegate_pairs};
 use crate::components::app::freenet_api::archived_recovery::{
-    asked_generations, asked_lineage, is_unasked_archived, look_again, search_pending, Answer,
+    asked_generations, asked_lineage, drive, is_unasked_archived, look_again, Answer, Outcome,
     Record,
 };
 use crate::components::app::freenet_api::delegate_migration::tests_support::{
@@ -128,9 +128,37 @@ fn looking_for_older_rooms_goes_to_the_old_address() {
     };
     let look = body("pub(crate) fn look_again() {");
     assert!(look.find("look_at_first_address()").unwrap() < look.find("s.forced = true").unwrap());
-    let begun = body("pub(crate) fn on_load_begun() {");
-    assert!(begun.find("Address::Next").unwrap() < begun.find("RUNNING").unwrap());
     let _ = look_again;
+}
+
+/// At the new address the archived search neither asks nor records anything,
+/// pressed or not: every answer would be empty, and the old page shares the
+/// record.
+#[test]
+fn the_new_address_runs_no_archived_search() {
+    struct Settled;
+    impl ArchiveIo for Settled {
+        async fn settled(&self, _forced: bool) -> Option<bool> {
+            Some(true)
+        }
+        async fn probe(&self, _: &[DelegateKey]) -> Result<Vec<Answer>, String> {
+            panic!("asked")
+        }
+        fn record(&self) -> Option<Record> {
+            None
+        }
+        async fn update(&self, _: impl FnOnce(Option<Record>) -> Record) -> Result<(), String> {
+            panic!("recorded")
+        }
+        async fn sleep(&self, _ms: u64) {}
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+    for forced in [false, true] {
+        let outcome = at(Address::Next, || block_on(drive(&Settled, forced)));
+        assert_eq!(outcome, Outcome::NotNeeded);
+    }
 }
 
 /// A node that answers each probe as told; nothing else is asked of it.
@@ -230,55 +258,95 @@ fn the_record_survives_a_re_key() {
     assert_eq!(gate(&channel, &installed, &earlier), Ok(Gate::Open));
 }
 
+/// A page load on which everything ended, with this journal status.
+fn ended(status: Option<&JournalStatus>) -> PageLoad {
+    PageLoad {
+        walk_decided: true,
+        search_ended: true,
+        rooms_read: true,
+        load_workers: 0,
+        sweep_pacing: false,
+        driver_busy: false,
+        archived_unread: false,
+        journal: JournalSession {
+            begun: true,
+            status: status.cloned(),
+            ..Default::default()
+        },
+    }
+}
+
+pub(crate) fn copying_ended(status: Option<&JournalStatus>) -> Copying {
+    copying(&ended(status))
+}
+
 #[test]
 fn copying_is_done_only_when_nothing_can_be_left_behind() {
     let complete = JournalStatus::Complete { rejected_items: 0 };
-    let done = |status: &JournalStatus| copying(true, Some(status), false);
-    assert_eq!(done(&complete), Copying::Done);
-    assert_eq!(done(&all_absent_status(1)), Copying::Done);
-    assert_eq!(done(&JournalStatus::NotStarted), Copying::Incomplete);
+    assert_eq!(copying_ended(Some(&complete)), Copying::Done);
+    assert_eq!(copying_ended(Some(&all_absent_status(1))), Copying::Done);
     assert_eq!(
-        done(&JournalStatus::Complete { rejected_items: 1 }),
+        copying_ended(Some(&JournalStatus::NotStarted)),
         Copying::Incomplete
     );
-    // The journal leaves out the archived generations until one is found.
-    assert_eq!(copying(true, Some(&complete), true), Copying::Incomplete);
-    assert_eq!(copying(false, Some(&complete), false), Copying::Running);
-    assert_eq!(copying(true, None, false), Copying::Running);
+    assert_eq!(
+        copying_ended(Some(&JournalStatus::Complete { rejected_items: 1 })),
+        Copying::Incomplete
+    );
+    assert_eq!(copying_ended(None), Copying::Running);
 }
 
+/// Each thing that still copies keeps the page waiting, and each that failed or
+/// was left out keeps it from being recorded as done.
 #[test]
-fn an_archived_search_is_pending_until_it_finished() {
-    let record = |done| Record {
-        done,
-        ..Default::default()
+fn every_part_of_a_page_load_counts() {
+    type Change = fn(&mut PageLoad);
+    let after = |change: Change| {
+        let mut load = ended(Some(&JournalStatus::Complete { rejected_items: 0 }));
+        change(&mut load);
+        copying(&load)
     };
-    assert!(search_pending(Some(&record(false)), false));
-    assert!(!search_pending(Some(&record(true)), true));
-    assert!(search_pending(None, true), "no rooms, and nobody looked");
-    assert!(!search_pending(None, false));
+    let running: [(&str, Change); 9] = [
+        ("walk decision", |l| l.walk_decided = false),
+        ("archived search", |l| l.search_ended = false),
+        ("room set", |l| l.rooms_read = false),
+        ("load worker", |l| l.load_workers = 1),
+        ("sweep", |l| l.sweep_pacing = true),
+        ("walk or top-up", |l| l.driver_busy = true),
+        ("walk", |l| l.journal.walk_in_flight = true),
+        ("walk status", |l| l.journal.walk_status_unknown = true),
+        ("sweep flag", |l| {
+            l.journal.sweep_flagged_since_status = true
+        }),
+    ];
+    for (what, change) in running {
+        assert_eq!(after(change), Copying::Running, "{what}");
+    }
+    let left: [(&str, Change); 2] = [
+        ("archived generation", |l| l.archived_unread = true),
+        ("top-up", |l| l.journal.topup_failed = true),
+    ];
+    for (what, change) in left {
+        assert_eq!(after(change), Copying::Incomplete, "{what}");
+    }
 }
 
-/// Everything that decides whether the copying has ended is asked.
 #[test]
-fn the_end_of_copying_waits_for_every_part() {
-    let source = include_str!("freenet_api/migration_journal.rs");
-    let from = source.find("pub(crate) fn copying_now()").unwrap();
-    let body = &source[from..from + source[from..].find("\n}\n").unwrap()];
-    for part in [
-        "WALK_DECIDED",
-        "search_ended()",
-        "room_set_complete(",
-        "pending_load_workers() == 0",
-        "legacy_sweep_pacing()",
-        "s.walk_in_flight",
-        "s.walk_status_unknown",
-        "s.sweep_flagged_since_status",
-        "search_pending_now()",
-    ] {
-        assert!(body.contains(part), "{part}");
+fn an_open_page_never_closes_again() {
+    for found in [Gate::Checking, Gate::Fetch, Gate::Failed, Gate::Open] {
+        assert_eq!(gate_after(Gate::Open, found), Gate::Open);
+        assert_eq!(gate_after(Gate::Failed, found), found);
     }
-    assert!(source.contains("app_move::on_journal_begun();"));
+}
+
+/// The old page records, and the new one checks, not the other way round.
+#[test]
+fn each_address_does_its_own_part() {
+    let journal = include_str!("freenet_api/migration_journal.rs");
+    assert!(journal.contains("app_move::on_journal_begun();"));
+    let source = include_str!("app_move.rs");
+    assert!(source.contains("Address::Next => check_gate(),"));
+    assert!(source.contains("Address::First => settle(),"));
 }
 
 /// Nothing that could join, create or import a room is on a closed page.
