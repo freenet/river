@@ -2886,7 +2886,7 @@ pub(crate) fn nickname_edit_refusal(state: &ChatRoomStateV1, nickname: &str) -> 
 /// The room prunes a member nothing anchors on every update, this one
 /// included, which would hide the change and remove us again. When it would,
 /// the update carries a join event too, as accepting an invitation does.
-fn own_record_update(
+pub(crate) fn own_record_update(
     room_state: &ChatRoomStateV1,
     room_owner_key: &VerifyingKey,
     signing_key: &SigningKey,
@@ -3855,12 +3855,12 @@ impl ApiClient {
         .await
     }
 
-    /// Detect and remediate the "Unknown member" condition for the current
-    /// member (issue freenet/river#304): self present in `state.members` but
-    /// absent from `state.member_info`. When detected, publish a standalone
-    /// `member_info`-only UPDATE so other peers stop rendering this member as
-    /// "Unknown", fold the same entry into the locally-stored state, AND return
-    /// the healed state so the caller operates on the repaired copy.
+    /// Repair the current member's own `member_info` record when the room's
+    /// copy is missing or incomplete (issue freenet/river#304; the repairs are
+    /// listed at [`crate::private_room::build_member_info_heal`]): publish a
+    /// standalone `member_info`-only UPDATE, fold the same entry into the
+    /// locally-stored state, AND return the healed state so the caller operates
+    /// on the repaired copy.
     ///
     /// The CLI counterpart of the UI's `RoomData::build_member_info_heal`
     /// (`ui/src/room_data.rs`), driven from the same place: every GET of an
@@ -3870,13 +3870,13 @@ impl ApiClient {
     /// the network publish.
     ///
     /// Takes `state` by value and returns it (possibly healed). Returns the
-    /// state UNCHANGED when there is nothing to heal — the member is the owner,
-    /// is not in `members`, already has a `member_info` entry, is a private-room
-    /// member with no secret yet available to seal their nickname (in which case
-    /// the heal defers rather than leak a plaintext nickname; a later GET retries
-    /// once the secret has arrived), the room has no local credentials, or an
-    /// active signing-key override selects a different identity than the stored
-    /// one. On the success path the returned state already carries the healed
+    /// state UNCHANGED when there is nothing to heal — the record needs no
+    /// repair, a non-owner is not in the room or the update would prune them, is
+    /// a private-room member with no secret yet available to seal their nickname
+    /// (in which case the heal defers rather than leak a plaintext nickname; a
+    /// later GET retries once the secret has arrived), the room has no local
+    /// credentials, or an active signing-key override selects a different
+    /// identity than the stored one. On the success path the returned state already carries the healed
     /// `member_info` entry.
     ///
     /// On error returns `Err(Box::new((state, error)))` — handing the original state back
@@ -3931,7 +3931,7 @@ impl ApiClient {
 
         info!(
             "member_info self-heal (issue #304): republishing member_info for self in room {key_str} \
-             (was in members but absent from member_info — rendered as \"Unknown\" to peers)"
+             (the room's copy was missing or incomplete)"
         );
 
         // `build_member_info_heal` only returns `Some` for a member who SURVIVES
@@ -7302,9 +7302,24 @@ impl ApiClient {
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
 
-        let delta = ChatRoomStateV1Delta {
-            member_info: Some(vec![authorized_member_info]),
-            ..Default::default()
+        // A member this update would prune stays in the room. Someone already
+        // pruned can still change the record the room kept for them (its
+        // deputies' bans count), without coming back.
+        let self_vk = signing_key.verifying_key();
+        let delta = if room_has_member_key(&room_state, room_owner_key, &self_vk) {
+            own_record_update(
+                &room_state,
+                room_owner_key,
+                &signing_key,
+                authorized_member_info,
+                None,
+            )?
+            .0
+        } else {
+            ChatRoomStateV1Delta {
+                member_info: Some(vec![authorized_member_info]),
+                ..Default::default()
+            }
         };
         self.send_delta(room_owner_key, delta).await
     }
@@ -12007,6 +12022,12 @@ mod rejoin_member_info_tests {
     /// prune the member in the same apply and drop the name.
     #[test]
     fn a_nickname_change_stays_in_the_room() {
+        for privacy_mode in [PrivacyMode::Public, PrivacyMode::Private] {
+            check_a_nickname_change_stays(privacy_mode);
+        }
+    }
+
+    fn check_a_nickname_change_stays(privacy_mode: PrivacyMode) {
         let sk = key(2);
         let owner_vk = owner().verifying_key();
         let membership = member(&sk, &owner());
@@ -12014,11 +12035,17 @@ mod rejoin_member_info_tests {
         let update = |state: &ChatRoomStateV1, rejoin: Option<MembersDelta>| {
             own_record_update(state, &owner_vk, &sk, new_record.clone(), rejoin)
         };
-        let quiet = empty_room(PrivacyMode::Public);
+        let quiet = empty_room(privacy_mode);
         let mut idle = quiet.clone();
         idle.members.members.push(membership.clone());
         let mut active = idle.clone();
-        active.recent_messages.messages.push(message(&sk, "hi"));
+        // An event, which a private room admits unsealed.
+        let mut joined = message(&sk, "").message;
+        joined.content = RoomMessageBody::join_event();
+        active
+            .recent_messages
+            .messages
+            .push(AuthorizedMessageV1::new(joined, &sk));
         let rejoin = MembersDelta::new(vec![membership]);
 
         for (who, state, rejoin, joins) in [
@@ -14859,6 +14886,11 @@ mod authorize_send_tests {
             )
             .expect("set_nickname must refuse a signer the room would skip");
         assert!(refusal < squashed.find(".send(client_request)").unwrap());
+        assert!(
+            squashed.contains("&signing_key,authorized_member_info,members_delta,)?;"),
+            "set_nickname must hand the rejoin to own_record_update, or a pruned member \
+             cannot change their nickname"
+        );
         for write in [".update_room_state(", ".update_self_nickname("] {
             assert!(
                 confirmed < at(write),

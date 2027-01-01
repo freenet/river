@@ -207,31 +207,20 @@ pub fn seal_invitee_nickname(
 /// elsewhere: one string shared by every River client.
 pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 
-/// Self-heal for the "Unknown member" condition (issue freenet/river#304),
-/// the CLI counterpart of the UI's `RoomData::build_member_info_heal` in
-/// `ui/src/room_data.rs`.
+/// The `member_info` record to re-publish for the current member, when the
+/// room's copy needs repair (issue freenet/river#304). The CLI counterpart of
+/// the UI's `RoomData::build_member_info_heal`. The repairs:
 ///
-/// When the network's canonical `state` shows this member in `members` but
-/// with no matching `member_info` entry, they render as **"Unknown"** to
-/// every other peer. This builds a self-signed `AuthorizedMemberInfo` to
-/// re-publish so the entry is restored; the caller emits it as a standalone
-/// `member_info`-only UPDATE delta.
+/// - a record without the member's post-quantum key gets it, the owner's and an
+///   open (proof-of-work) member's too;
+/// - an owner or member with no record at all gets a first one (without it
+///   other peers show a member as "Unknown");
+/// - a placeholder nickname sealed at join becomes the chosen one once the
+///   current secret is held.
 ///
-/// Returns `None` when there is nothing to heal (or healing would do harm):
-/// - the member is the room **owner** (their `member_info` is managed
-///   separately, exactly as the UI skips the owner);
-/// - the member is **not in `state.members`** (not stranded — nothing to
-///   re-publish; `ApiClient::build_rejoin_delta` handles the pruned-member
-///   case where they need re-adding to `members`);
-/// - the member **already has a `member_info` entry** (not stranded);
-/// - the member would **not survive `post_apply_cleanup`** (not anchored by a
-///   recent message / active DM / current-version secret). Publishing a
-///   `member_info`-only UPDATE for such a member makes the contract run its
-///   cleanup and PRUNE them from `members` — removing rather than healing. The
-///   check simulates the contract's own `post_apply_cleanup` so it can't drift.
-///   Such a member becomes anchored once they author a message (a normal
-///   `riverctl message send` re-adds + anchors them via `build_rejoin_delta`),
-///   and a later GET then heals.
+/// Returns `None` when none applies, and for a non-owner who is not in the room
+/// (`ApiClient::build_rejoin_delta` repairs the record when they come back) or
+/// would not survive the `post_apply_cleanup` the update triggers.
 ///
 /// A non-owner's `member_info` is only valid on the contract when self-signed
 /// by that member's own key, so this heal can ONLY be produced client-side by
@@ -242,8 +231,7 @@ pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 /// at join time, kept for exactly this case) when present, else the generic
 /// `"Member"` placeholder — the same fallback `ApiClient::build_rejoin_delta`
 /// uses, so the CLI stays self-consistent. (`self_nickname` is `None` only for
-/// a room joined before that field existed, or the room owner, who is skipped
-/// above.) The CLI deliberately does NOT mirror the UI's deterministic
+/// a room joined before that field existed, or the room owner.) The CLI deliberately does NOT mirror the UI's deterministic
 /// "hacker-handle" default: that 30x30 word table lives in `ui/src/nickname.rs`
 /// and is not shared via `river-core`, and duplicating it here would be a
 /// drift hazard for no functional benefit.

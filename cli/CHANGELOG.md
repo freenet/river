@@ -18,7 +18,8 @@ All notable changes to riverctl will be documented in this file.
   and refuses a key that is not in the room instead of reporting success.
 - `member set-nickname` by someone removed for inactivity now takes effect at
   once and puts them back in the room, which shows them joining. It used to
-  report success while the room dropped the change.
+  report success while the room dropped the change. Likewise, a change to your
+  deputies no longer removes you from a room you have been quiet in.
 - Reading a room no longer sends an update that removes you from it, or one
   that only touches the record of a member who is no longer there.
 - `room join --pow` checks the nickname and message against the room's limits

@@ -958,6 +958,22 @@ mod tests {
             None,
         )
         .is_some());
+        // They can change their nickname without a join event.
+        let mut renamed = state.member_info.member_info[0].member_info.clone();
+        renamed.version += 1;
+        renamed.preferred_nickname =
+            river_core::room_state::privacy::SealedBytes::public(b"Bea".to_vec());
+        let renamed = AuthorizedMemberInfo::new_with_member_key(renamed, &k);
+        let (delta, after) =
+            crate::api::own_record_update(&state, &params.owner, &k, renamed.clone(), None)
+                .unwrap();
+        assert!(delta.recent_messages.is_none());
+        assert_eq!(
+            after
+                .member_info
+                .canonical(MemberId::from(&k.verifying_key())),
+            Some(&renamed)
+        );
         // The room holds the entry: a send attaches nothing.
         let now = SystemTime::now();
         assert!(
