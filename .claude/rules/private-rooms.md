@@ -378,12 +378,7 @@ used. Never sign a different record at the kept version: the signature digest
 would pick the winner, and bans by the member's deputies would be dropped half
 the time.
 
-The web UI (`RoomData::rejoin_member_info`) and the desktop app
-(`outbox::own_record`) follow the same rule, starting from the newer of that
-record and the one they cache. They re-sign only to add the key or to seal a
-public nickname in a room that is now private.
-
-This is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
+The CLI's rejoin is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
 full #304 heal: it only restores the nickname on the rejoin/send path,
 and it diverges from the UI in the private-room-no-secret case — the UI
 *defers* `member_info` (member shows "Unknown"), whereas the CLI
@@ -391,6 +386,13 @@ publishes a public `"Member"` placeholder (pre-existing CLI behavior;
 safe — no plaintext leak). The call site is pinned by
 `rejoin_nickname_wiring_pinned` in `cli/src/storage.rs` and the
 selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
+
+The web UI (`RoomData::rejoin_member_info`) and the desktop app
+(`outbox::own_record`) keep a pruned member's record by the same rule, starting
+from the newer of the one the room kept and the one they cache. They re-sign
+only to add the key or to seal a public nickname in a room that is now private;
+riverctl also replaces a placeholder, an over-long nickname and a sealed one in
+a public room.
 
 ## What the post-quantum layer protects (freenet/river#43)
 

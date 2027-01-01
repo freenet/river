@@ -860,6 +860,38 @@ fn a_usable_record_the_room_kept_is_sent_back_unchanged() {
     }
 }
 
+/// A kept record without the post-quantum key goes back one version up with the key and its
+/// deputies. An older stored copy does not stand in for it: re-signing that one would reuse the
+/// kept record's version.
+#[test]
+fn a_rejoin_adds_the_key_to_the_kept_record_not_to_an_older_stored_one() {
+    let f = Fixture::new();
+    let deputy = SigningKey::from_bytes(&[3; 32]);
+    let public = SealedBytes::public(b"Mia".to_vec());
+    let mut kept = record_with_deputy(&f, 4, public, &deputy).member_info;
+    kept.kem_public_key = None;
+    let older = MemberInfo {
+        version: 3,
+        deputies: Vec::new(),
+        ..kept.clone()
+    };
+    let sign = |info: &MemberInfo| AuthorizedMemberInfo::new_with_member_key(info.clone(), &f.me);
+    for cached in [None, Some(sign(&older))] {
+        let mut stored = f.stored(holding(&f, pruned(&f, public_state(&f)), &sign(&kept)));
+        stored.self_authorized_member = Some(admitted(&f));
+        stored.self_member_info = cached;
+        let delta = rejoin_delta(&LiveRoom::new(stored));
+        assert_eq!(
+            delta.member_info.unwrap()[0].member_info,
+            MemberInfo {
+                version: 5,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&f.me),
+                ..kept.clone()
+            }
+        );
+    }
+}
+
 /// The record to start from is the newer of the cached one and the one the room kept, so an
 /// older copy does not bring back a revoked deputy. With no nickname stored, the record's own is
 /// sealed.

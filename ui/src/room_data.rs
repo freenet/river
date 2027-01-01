@@ -1473,8 +1473,9 @@ impl RoomData {
         // is deliberately NOT refreshed here: it is the lower-priority
         // fallback (the member-info rebuild paths prefer `self_member_info`),
         // and it is kept current at its own write sites — invitation accept
-        // and nickname edit. A stale `self_nickname` can never override a
-        // newer `self_member_info`.
+        // and nickname edit. A stale `self_nickname` can override a newer
+        // `self_member_info` only where that record's nickname is public in a
+        // room that is now private, and so has to be sealed again.
         // Route through `canonical` (highest member_info_rank: version, then
         // signature digest) rather than a version-only `max_by_key` — `verify`
         // accepts duplicate member_info records per member_id (migration
@@ -1749,8 +1750,9 @@ impl RoomData {
     /// signature digest would decide which of the two the room keeps.
     ///
     /// `None` in a private room without the secret to seal the nickname
-    /// (never leak it in plaintext; the GET-path self-heal restores the record
-    /// later), or when no version is left to sign at.
+    /// (never leak it in plaintext; if the room holds no record for us, the
+    /// GET-path self-heal restores it later), or when no version is left to
+    /// sign at.
     fn rejoin_member_info(&self, self_sk: &SigningKey) -> Option<AuthorizedMemberInfo> {
         let self_vk = self_sk.verifying_key();
         let member_id = MemberId::from(&self_vk);
@@ -6576,6 +6578,40 @@ mod tests {
         room.room_state.member_info.member_info.push(kept.clone());
         room.self_nickname = Some("Older".to_string());
         assert_eq!(room.build_rejoin_delta().1, Some(vec![kept]));
+    }
+
+    /// A kept record without our post-quantum key goes back one version up with
+    /// the key and its deputies. An older cached copy does not stand in for it:
+    /// re-signing that one would reuse the kept record's version.
+    #[test]
+    fn build_rejoin_delta_adds_the_key_to_the_kept_record_not_an_older_cached_one() {
+        let (owner, me) = (
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        );
+        let deputy = MemberId::from(&SigningKey::from_bytes(&[3; 32]).verifying_key());
+        let mut kept =
+            record_with_deputy(&me, 4, SealedBytes::public(b"Alice".to_vec()), deputy).member_info;
+        kept.kem_public_key = None;
+        let older = MemberInfo {
+            version: 3,
+            deputies: Vec::new(),
+            ..kept.clone()
+        };
+        let sign = |info: &MemberInfo| AuthorizedMemberInfo::new_with_member_key(info.clone(), &me);
+        for cached in [None, Some(sign(&older))] {
+            let mut room = make_rejoin_test_room(&owner, &me, false);
+            room.self_member_info = cached;
+            room.room_state.member_info.member_info.push(sign(&kept));
+            assert_eq!(
+                room.build_rejoin_delta().1.unwrap()[0].member_info,
+                MemberInfo {
+                    version: 5,
+                    kem_public_key: river_core::pq_kem::published_kem_public_key(&me),
+                    ..kept.clone()
+                }
+            );
+        }
     }
 
     /// The record to start from is the newer of the cached one and the one the
