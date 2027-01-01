@@ -4,6 +4,23 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- Sending again after being removed for inactivity no longer risks losing your
+  deputies, and with them the bans they made, or your nickname. This could
+  happen when the room still held your record because of a ban in your part of
+  the invite tree.
+- Signing with a key other than the room's stored one (`--signing-key`,
+  `--signing-key-file`) no longer mixes up the two identities: the stored
+  membership and nickname are not used for the other key, including by
+  `identity export`, and `member set-nickname` does not replace the stored
+  nickname.
+- `member set-nickname` saves the new nickname only after the node accepts it,
+  and refuses a key that is not in the room instead of reporting success.
+- `member ban --require-no-descendants` also counts people the member invited
+  who were removed for inactivity but whose record the room keeps because of a
+  ban: the ban would keep them out too. People who are already banned do not
+  count. The refusal says how many of those it counts are not in the room now.
+
 ## [0.2.39] - 2026-12-31
 
 ### Fixed

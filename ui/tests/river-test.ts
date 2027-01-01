@@ -67,6 +67,8 @@ type RiverTestHooks = {
   expireInvitePreview(): boolean;
   // The lookup has waited long enough that the dialog says it is still fetching (the timer's slow step).
   slowInvitePreview(): boolean;
+  // The fixture room refuses the nickname of the join pending for it, with this reason; false if no join is pending.
+  refuseInviteNickname(reason: string): boolean;
   // Resolver GETs this page has actually sent (retries included); a full link sends none.
   resolverLookups(): number;
   // Which solver the last join used: "workers" (Web Workers) or "main" (the fallback); "" before any join.

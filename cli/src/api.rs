@@ -21,7 +21,7 @@ use freenet_stdlib::prelude::{
 use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::{AuthorizedMember, Member, MemberId, MembersDelta};
-use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, PLACEHOLDER_NICKNAME};
 use river_core::room_state::privacy::{PrivacyMode, RoomDisplayMetadata, SealedBytes};
 use river_core::room_state::upgrade::OptionalUpgradeV1;
 use river_core::room_state::ChatRoomStateV1Delta;
@@ -2641,6 +2641,73 @@ fn rejoin_preferred_nickname(
         .unwrap_or_else(|| SealedBytes::public("Member".to_string().into_bytes()))
 }
 
+/// The `member_info` record to publish when re-adding a member who was pruned
+/// for inactivity (see [`ApiClient::build_rejoin_delta`]).
+///
+/// Usually the prune dropped their record too, and this signs a first one with
+/// the stored nickname. But the room keeps the record of a pruned member while
+/// a stored ban not signed by the owner was issued by, or targets, them or
+/// someone below them in the invite tree, and bans by that member's deputies
+/// count only through its `deputies`. That record is the member's last signed
+/// word, perhaps from another device, so it goes back as it is. It is
+/// re-signed, one version up with its deputies, only to add our post-quantum
+/// key or to replace a nickname that is the public placeholder, is over the
+/// room's limit, or is not sealed as the room's privacy mode asks (a sealed
+/// placeholder is left to `placeholder_nickname_reseal`). Never sign a
+/// different record at the kept version: the greater signature digest would
+/// decide which of the two the room keeps.
+fn rejoin_member_info(
+    room_state: &ChatRoomStateV1,
+    owner_vk: &VerifyingKey,
+    signing_key: &SigningKey,
+    invitation_secrets: &HashMap<u32, [u8; 32]>,
+    self_nickname: Option<&str>,
+) -> AuthorizedMemberInfo {
+    let member_id = MemberId::from(&signing_key.verifying_key());
+    let stored_nickname = || {
+        rejoin_preferred_nickname(
+            room_state,
+            owner_vk,
+            signing_key,
+            invitation_secrets,
+            self_nickname,
+        )
+    };
+    let kem_public_key = river_core::pq_kem::published_kem_public_key(signing_key);
+
+    // `canonical`, not a bare `.find()` (#411 round 8 item A): re-signing a
+    // losing duplicate would bring back deputies the member has revoked.
+    let Some(kept) = room_state.member_info.canonical(member_id) else {
+        let first = MemberInfo {
+            member_id,
+            version: 0,
+            preferred_nickname: stored_nickname(),
+            deputies: Vec::new(),
+            kem_public_key,
+        };
+        return AuthorizedMemberInfo::new_with_member_key(first, signing_key);
+    };
+
+    let config = &room_state.configuration.configuration;
+    let nickname = &kept.member_info.preferred_nickname;
+    let usable = nickname.is_private() == (config.privacy_mode == PrivacyMode::Private)
+        && nickname.declared_len() <= config.max_nickname_size
+        && *nickname != SealedBytes::public(PLACEHOLDER_NICKNAME.as_bytes().to_vec());
+    let mut info = kept.member_info.clone();
+    if !usable {
+        info.preferred_nickname = stored_nickname();
+    }
+    info.kem_public_key = kem_public_key;
+    if info == kept.member_info {
+        return kept.clone();
+    }
+    match info.version.checked_add(1) {
+        Some(version) => info.version = version,
+        None => return kept.clone(), // nothing can outrank it
+    }
+    AuthorizedMemberInfo::new_with_member_key(info, signing_key)
+}
+
 /// How the room's whole-state merge words its refusal of an incoming state
 /// whose configuration does not outrank the receiver's and that holds more
 /// than one delta may carry in the receiver's room (river-core's
@@ -4613,8 +4680,11 @@ impl ApiClient {
 
         // Persist our chosen nickname so a later rejoin (after
         // an inactivity prune) restores it instead of "Member".
-        self.storage
-            .update_self_nickname(&room_owner_vk, nickname)?;
+        self.storage.update_self_nickname(
+            &room_owner_vk,
+            &invitation.invitee_signing_key,
+            nickname,
+        )?;
 
         // Update stored state
         self.storage
@@ -5278,7 +5348,10 @@ impl ApiClient {
             return (None, None);
         }
 
-        // Try to get stored authorized member
+        // The stored member record, invite chain and nickname belong to the
+        // room's stored identity. Under a signing-key override for another
+        // identity they are not this signer's: using them would add that
+        // member and sign their nickname with our key.
         let storage = match self.storage.load_rooms() {
             Ok(s) => s,
             Err(_) => return (None, None),
@@ -5287,13 +5360,13 @@ impl ApiClient {
         let (authorized_member, invite_chain, self_nickname, invitation_secrets) =
             match storage.rooms.get(&key_str) {
                 Some(info) => match &info.self_authorized_member {
-                    Some(am) => (
+                    Some(am) if am.member.member_vk == self_vk => (
                         am.clone(),
                         info.invite_chain.clone(),
                         info.self_nickname.clone(),
                         info.invitation_secrets.clone(),
                     ),
-                    None => return (None, None),
+                    _ => return (None, None),
                 },
                 None => return (None, None),
             };
@@ -5312,42 +5385,15 @@ impl ApiClient {
             }
         }
 
-        // Build member_info delta
-        let self_id = MemberId::from(&self_vk);
-        // Route through `canonical` (#411 round 8 item A): a bare `.find()`
-        // could read a losing (revoked) duplicate record and rebuild the
-        // rejoin member_info from its version, understating the true version
-        // and letting a stale record win the next apply_delta rank comparison.
-        let existing_version = room_state
-            .member_info
-            .canonical(self_id)
-            .map(|i| i.member_info.version)
-            .unwrap_or(0);
-
-        // Restore the member's real nickname (persisted on join / set-nickname /
-        // import) rather than the generic "Member" placeholder. The selection —
-        // public vs sealed, the no-secret fallback, and the max_nickname_size
-        // clamp — lives in `rejoin_preferred_nickname` so it is unit-testable
-        // without a node connection.
-        let preferred_nickname = rejoin_preferred_nickname(
+        // The record the room should hold once we are back: the one it kept for
+        // us, when it did (see `rejoin_member_info`).
+        let authorized_info = rejoin_member_info(
             room_state,
             room_owner_key,
             signing_key,
             &invitation_secrets,
             self_nickname.as_deref(),
         );
-
-        let member_info = MemberInfo {
-            member_id: self_id,
-            version: existing_version,
-            preferred_nickname,
-            // A rejoining member was pruned for inactivity, so their previous
-            // member_info (and any deputy grants) was already cleaned up; they
-            // re-appoint deputies after rejoining if desired. (#410)
-            deputies: Vec::new(),
-            kem_public_key: river_core::pq_kem::published_kem_public_key(signing_key),
-        };
-        let authorized_info = AuthorizedMemberInfo::new_with_member_key(member_info, signing_key);
 
         (
             Some(MembersDelta::new(members_to_add)),
@@ -6859,7 +6905,7 @@ impl ApiClient {
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
 
-        // Update local state first. Drop ALL existing records for our own
+        // Update our copy of the state. Drop ALL existing records for our own
         // member_id (not just the first match) before pushing the new one — the
         // new record's version (`current_version + 1`) strictly outranks any
         // existing duplicate, so this collapses to the same single canonical
@@ -6874,17 +6920,18 @@ impl ApiClient {
             .member_info
             .push(authorized_member_info.clone());
 
-        // Save the updated state locally
-        self.storage
-            .update_room_state(room_owner_key, room_state.clone())?;
-
-        // Persist our chosen nickname so a later rejoin (after an inactivity
-        // prune) restores it instead of "Member".
-        self.storage
-            .update_self_nickname(room_owner_key, &new_nickname)?;
-
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, _) = self.build_rejoin_delta(&room_state, room_owner_key, &signing_key);
+        // The contract silently skips the record of a key that is not in the
+        // room, so refuse one that cannot rejoin either. A pruned member who
+        // can rejoin is let through: the room may prune them again at once,
+        // but the stored nickname goes out with their next message.
+        authorize_send(
+            &room_state,
+            room_owner_key,
+            &signing_key.verifying_key(),
+            members_delta.as_ref(),
+        )?;
 
         // Create delta with member info update (and members delta if needed)
         let delta = ChatRoomStateV1Delta {
@@ -6925,6 +6972,19 @@ impl ApiClient {
             "Nickname updated successfully for contract: {}",
             contract_key.id()
         );
+
+        // Stored only once the node has accepted the change, so a failed
+        // command leaves the old nickname in place (also when only the answer
+        // was lost; running it again repairs that). The nickname is kept so a
+        // later rejoin (after an inactivity prune) restores it instead of
+        // "Member".
+        self.storage
+            .update_room_state(room_owner_key, room_state)
+            .and_then(|()| {
+                self.storage
+                    .update_self_nickname(room_owner_key, &signing_key, &new_nickname)
+            })
+            .context("The nickname was changed in the room, but could not be saved locally")?;
         Ok(())
     }
 
@@ -6965,12 +7025,11 @@ impl ApiClient {
         let room_state = self.get_room(room_owner_key, false).await?;
 
         let my_member_id: MemberId = signing_key.verifying_key().into();
-        let owner_member_id: MemberId = room_owner_key.into();
 
         let banned_member_id = ban_preflight(
             &room_state,
             my_member_id,
-            owner_member_id,
+            room_owner_key,
             member_id_short,
             safety,
         )?;
@@ -7536,7 +7595,17 @@ impl ApiClient {
                 ));
             }
 
-            // Wait for next message with a short timeout to allow checking shutdown
+            // Wait for next message with a short timeout to allow checking shutdown.
+            //
+            // `WebApi::recv()` is documented as not cancellation-safe, but the
+            // only thing a cancelled read can lose is a response the node
+            // announced with a `StreamHeader`, and it sends that header for
+            // `GetResponse` alone (freenet-core's `extract_stream_content`),
+            // which this loop does not wait for. A notification over 512 KiB
+            // comes as chunks without a header, and those are joined in
+            // `WebApi`'s own task, which the timeout does not touch
+            // (`a_chunked_notification_survives_cancelled_reads`).
+            //
             // The guard is taken in both branches so the notification handler
             // below can still `drop(web_api)` before it calls `get_room`.
             let mut web_api = self.web_api.lock().await;
@@ -7679,10 +7748,11 @@ fn member_infos_of_present_members(room_state: &ChatRoomStateV1) -> Vec<Authoriz
 fn ban_preflight(
     room_state: &ChatRoomStateV1,
     me: MemberId,
-    owner_id: MemberId,
+    owner_vk: &VerifyingKey,
     member_id_short: &str,
     safety: BanSafety,
 ) -> Result<MemberId> {
+    let owner_id = MemberId::from(owner_vk);
     // Resolve the member to ban via the same shared resolver the deputy
     // commands use: a full base58 verifying key (from `member list`) matches
     // its exact derived id, anything else the 8-char short ID (prefix /
@@ -7727,12 +7797,18 @@ fn ban_preflight(
     // A provisional member has no inviter and no descendants and cannot be
     // a deputy, so these two preflights hold vacuously for them.
     if safety.require_no_descendants && !provisional_only {
-        let removal = crate::deputies::ban_removal_set(room_state, banned_member_id);
-        if removal.len() != 1 {
+        let removal =
+            crate::deputies::descendants_newly_removed(room_state, owner_vk, banned_member_id);
+        if !removal.is_empty() {
+            // `member list` does not show the absent ones, so say they exist.
+            let present = room_state.members.members_by_member_id();
+            let absent = removal.iter().filter(|m| !present.contains_key(m)).count();
             return Err(anyhow!(
-                "Safety preflight refused: banning '{}' would remove {} descendants.",
+                "Safety preflight refused: banning '{}' would remove {} descendants \
+                 (not in the room now: {}).",
                 banned_member_id,
-                removal.len().saturating_sub(1)
+                removal.len(),
+                absent
             ));
         }
     }
@@ -11806,6 +11882,291 @@ mod rejoin_nickname_tests {
     }
 }
 
+/// A pruned member's record can outlive their membership: the room keeps it
+/// while a stored ban names them. What a rejoin publishes then must keep their
+/// deputies and nickname.
+#[cfg(test)]
+mod rejoin_member_info_tests {
+    use super::*;
+    use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
+    use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
+    use river_core::room_state::member::Member;
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+    use river_core::room_state::privacy::PrivacyMode;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn id(sk: &SigningKey) -> MemberId {
+        MemberId::from(&sk.verifying_key())
+    }
+
+    fn owner() -> SigningKey {
+        key(1)
+    }
+
+    fn empty_room(privacy_mode: PrivacyMode) -> ChatRoomStateV1 {
+        ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: id(&owner()),
+                    privacy_mode,
+                    max_nickname_size: 20,
+                    ..Default::default()
+                },
+                &owner(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn member(sk: &SigningKey, inviter: &SigningKey) -> AuthorizedMember {
+        AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&owner()),
+                invited_by: id(inviter),
+                member_vk: sk.verifying_key(),
+            },
+            inviter,
+        )
+    }
+
+    fn message(sk: &SigningKey, text: &str) -> AuthorizedMessageV1 {
+        AuthorizedMessageV1::new(
+            MessageV1 {
+                room_owner: id(&owner()),
+                author: id(sk),
+                content: RoomMessageBody::public(text.to_string()),
+                time: std::time::SystemTime::now().into(),
+            },
+            sk,
+        )
+    }
+
+    /// `sk`'s record at version 3 with one deputy and its current KEM key.
+    fn record(sk: &SigningKey, nickname: SealedBytes, deputy: &SigningKey) -> AuthorizedMemberInfo {
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: id(sk),
+                version: 3,
+                preferred_nickname: nickname,
+                deputies: vec![id(deputy)],
+                kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
+            },
+            sk,
+        )
+    }
+
+    fn public(name: &str) -> SealedBytes {
+        SealedBytes::public(name.as_bytes().to_vec())
+    }
+
+    fn room_with(privacy_mode: PrivacyMode, info: AuthorizedMemberInfo) -> ChatRoomStateV1 {
+        let mut state = empty_room(privacy_mode);
+        state.member_info.member_info.push(info);
+        state
+    }
+
+    fn rejoin_info(
+        state: &ChatRoomStateV1,
+        sk: &SigningKey,
+        secrets: &HashMap<u32, [u8; 32]>,
+        nickname: Option<&str>,
+    ) -> AuthorizedMemberInfo {
+        rejoin_member_info(state, &owner().verifying_key(), sk, secrets, nickname)
+    }
+
+    /// The reported bug, through the contract's own apply: a member whose
+    /// deputy banned someone they invited goes quiet, is pruned, and sends
+    /// again. Their nickname, their deputy and the deputy's ban all survive,
+    /// whichever of the two records a peer sees first. Several keys, because
+    /// the old outcome hung on which signature digest was greater.
+    #[test]
+    fn rejoining_keeps_the_nickname_the_deputies_and_their_bans() {
+        let params = ChatRoomParametersV1 {
+            owner: owner().verifying_key(),
+        };
+        let (deputy, target) = (key(2), key(3));
+        for seed in 10..18 {
+            let me = key(seed);
+            let mut pruned = empty_room(PrivacyMode::Public);
+            pruned.members.members = vec![
+                member(&me, &owner()),
+                member(&deputy, &owner()),
+                member(&target, &me),
+            ];
+            pruned.member_info.member_info = vec![record(&me, public("Alice"), &deputy)];
+            pruned.bans.0 = vec![AuthorizedUserBan::new(
+                UserBan {
+                    owner_member_id: id(&owner()),
+                    banned_at: std::time::SystemTime::now().into(),
+                    banned_user: id(&target),
+                },
+                id(&deputy),
+                &deputy,
+            )];
+            pruned.recent_messages.messages = vec![message(&deputy, "banned them")];
+            pruned.post_apply_cleanup(&params).unwrap();
+
+            // Preconditions: pruned, yet the record and the ban are kept.
+            assert!(!room_has_member_key(
+                &pruned,
+                &params.owner,
+                &me.verifying_key()
+            ));
+            assert!(pruned.member_info.canonical(id(&me)).is_some());
+            assert_eq!(pruned.bans.0.len(), 1);
+
+            let info = rejoin_info(&pruned, &me, &HashMap::new(), Some("Alice"));
+            let delta = ChatRoomStateV1Delta {
+                members: Some(MembersDelta::new(vec![member(&me, &owner())])),
+                member_info: Some(vec![info.clone()]),
+                recent_messages: Some(vec![message(&me, "back")]),
+                ..Default::default()
+            };
+            let mut rejoined = pruned.clone();
+            rejoined
+                .apply_delta(&pruned, &params, &Some(delta))
+                .unwrap();
+
+            // A peer that meets the rejoin record first and the old one after.
+            let mut reversed = rejoined.clone();
+            reversed
+                .member_info
+                .member_info
+                .retain(|i| i.member_info.member_id != id(&me));
+            reversed.member_info.member_info.push(info);
+            reversed.merge(&reversed.clone(), &params, &pruned).unwrap();
+
+            for (order, state) in [("rejoin last", &rejoined), ("rejoin first", &reversed)] {
+                assert!(
+                    room_has_member_key(state, &params.owner, &me.verifying_key()),
+                    "rejoined ({order}, key {seed})"
+                );
+                let held = &state.member_info.canonical(id(&me)).unwrap().member_info;
+                assert_eq!(
+                    (held.preferred_nickname.to_string_lossy(), &held.deputies),
+                    ("Alice".to_string(), &vec![id(&deputy)]),
+                    "nickname and deputies ({order}, key {seed})"
+                );
+                assert_eq!(state.bans.0.len(), 1, "deputy's ban ({order}, key {seed})");
+                assert!(
+                    state
+                        .members
+                        .banned_member_ids(
+                            &state.ban_evidence,
+                            &state.bans,
+                            &state.member_info,
+                            &params
+                        )
+                        .contains(&id(&target)),
+                    "the ban still takes effect ({order}, key {seed})"
+                );
+            }
+        }
+    }
+
+    /// The room's record is the member's last signed word. A stored nickname
+    /// that differs is older (they renamed themselves in the web UI, say), so
+    /// the record goes back as it is, with no new version.
+    #[test]
+    fn a_usable_kept_record_is_republished_unchanged() {
+        let (me, deputy) = (key(10), key(2));
+        let kept = record(&me, public("Renamed"), &deputy);
+        let state = room_with(PrivacyMode::Public, kept.clone());
+        for stored in [Some("Alice"), None] {
+            assert_eq!(rejoin_info(&state, &me, &HashMap::new(), stored), kept);
+        }
+
+        let secret = [7u8; 32];
+        let sealed = river_core::ecies::seal_bytes(b"Renamed", &secret, 0);
+        let kept = record(&me, sealed, &deputy);
+        let state = room_with(PrivacyMode::Private, kept.clone());
+        for secrets in [HashMap::from([(0, secret)]), HashMap::new()] {
+            assert_eq!(rejoin_info(&state, &me, &secrets, Some("Alice")), kept);
+        }
+    }
+
+    /// A kept nickname that must not be signed again gives way to the stored
+    /// one, in a record that outranks the kept one and keeps its deputies.
+    #[test]
+    fn an_unusable_kept_nickname_is_replaced_one_version_up() {
+        let (me, deputy) = (key(10), key(2));
+        let secrets = HashMap::from([(0, [7u8; 32])]);
+        for (case, mode, kept) in [
+            ("placeholder", PrivacyMode::Public, "Member"),
+            (
+                "over the limit",
+                PrivacyMode::Public,
+                "a name over twenty bytes",
+            ),
+            ("plaintext, private room", PrivacyMode::Private, "Alice"),
+        ] {
+            let private = mode == PrivacyMode::Private;
+            let state = room_with(mode, record(&me, public(kept), &deputy));
+            let info = rejoin_info(&state, &me, &secrets, Some("Alice")).member_info;
+            assert_eq!(info.version, 4, "{case}");
+            assert_eq!(info.deputies, vec![id(&deputy)], "{case}");
+            assert_eq!(info.preferred_nickname.is_private(), private, "{case}");
+            assert_eq!(info.preferred_nickname.declared_len(), 5, "{case}");
+        }
+    }
+
+    /// A record from before the post-quantum key gets the key, one version up.
+    #[test]
+    fn a_kept_record_without_our_kem_key_gets_it() {
+        let (me, deputy) = (key(10), key(2));
+        let mut old = record(&me, public("Renamed"), &deputy).member_info;
+        old.kem_public_key = None;
+        let state = room_with(
+            PrivacyMode::Public,
+            AuthorizedMemberInfo::new_with_member_key(old.clone(), &me),
+        );
+        let info = rejoin_info(&state, &me, &HashMap::new(), Some("Alice")).member_info;
+        assert_eq!(
+            info,
+            MemberInfo {
+                version: 4,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(&me),
+                ..old
+            }
+        );
+    }
+
+    /// A fetched state may hold two records for us. Re-signing starts from the
+    /// one that wins, so a deputy the member revoked does not come back.
+    #[test]
+    fn resigning_does_not_bring_back_a_revoked_deputy() {
+        let (me, deputy) = (key(10), key(2));
+        let grant = record(&me, public("Member"), &deputy);
+        let mut revoke = grant.member_info.clone();
+        revoke.version = 4;
+        revoke.deputies.clear();
+        let revoke = AuthorizedMemberInfo::new_with_member_key(revoke, &me);
+        for records in [
+            vec![grant.clone(), revoke.clone()],
+            vec![revoke.clone(), grant.clone()],
+        ] {
+            let mut state = empty_room(PrivacyMode::Public);
+            state.member_info.member_info = records;
+            let info = rejoin_info(&state, &me, &HashMap::new(), Some("Alice")).member_info;
+            assert_eq!((info.version, info.deputies), (5, vec![]));
+        }
+    }
+
+    /// The usual prune leaves no record: start again with the stored nickname.
+    #[test]
+    fn without_a_kept_record_the_first_version_is_signed() {
+        let me = key(10);
+        let state = empty_room(PrivacyMode::Public);
+        let info = rejoin_info(&state, &me, &HashMap::new(), Some("Alice")).member_info;
+        assert_eq!(info.version, 0);
+        assert!(info.deputies.is_empty());
+        assert_eq!(info.preferred_nickname.to_string_lossy(), "Alice");
+    }
+}
+
 /// Regression tests for the re-accept guard (issue freenet/river#308).
 ///
 /// `accept_invitation` must refuse to re-accept an invitation for a room the
@@ -14407,6 +14768,37 @@ mod authorize_send_tests {
         }
     }
 
+    /// A nickname change that is refused, fails to send or is rejected by the
+    /// node stores nothing. Pinned by source order, since the method needs a
+    /// node.
+    #[test]
+    fn a_failed_nickname_change_stores_nothing() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        let body = method_body(&code, "pub async fn set_nickname(")
+            .expect("set_nickname is missing from the scanned source");
+        let at = |what: &str| {
+            body.find(what)
+                .unwrap_or_else(|| panic!("set_nickname no longer calls {what}"))
+        };
+        let confirmed = at("await_update_response(&mut web_api, &contract_key).await?;");
+        // The whole call, so that neither its result nor the rejoin is dropped.
+        let squashed: String = body.split_whitespace().collect();
+        let refusal = squashed
+            .find(
+                "authorize_send(&room_state,room_owner_key,&signing_key.verifying_key(),\
+                 members_delta.as_ref(),)?;",
+            )
+            .expect("set_nickname must refuse a signer the room would skip");
+        assert!(refusal < squashed.find(".send(client_request)").unwrap());
+        for write in [".update_room_state(", ".update_self_nickname("] {
+            assert!(
+                confirmed < at(write),
+                "set_nickname must not call {write} before the node accepts the change"
+            );
+        }
+    }
+
     /// An invitee the room already bans is refused at accept, with the
     /// reason, before anything is stored or sent.
     #[test]
@@ -16067,6 +16459,58 @@ mod await_response_tests {
         );
     }
 
+    /// The monitor loop in `subscribe_and_stream` cancels `WebApi::recv()` every
+    /// 500 ms, and the node splits a notification over 512 KiB into chunks that
+    /// can take longer than that to arrive. It must still be delivered, over a
+    /// real `WebApi`: see the comment at that loop for why it is.
+    #[tokio::test]
+    async fn a_chunked_notification_survives_cancelled_reads() {
+        use freenet_stdlib::client_api::streaming::{chunk_response, CHUNK_THRESHOLD};
+        use freenet_stdlib::prelude::{bincode, StateDelta};
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        type HostResult = std::result::Result<HostResponse, ClientError>;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let large: HostResult = Ok(HostResponse::ContractResponse(
+                ContractResponse::UpdateNotification {
+                    key: key(),
+                    update: UpdateData::Delta(StateDelta::from(vec![7u8; CHUNK_THRESHOLD + 1])),
+                },
+            ));
+            for chunk in chunk_response(bincode::serialize(&large).unwrap(), 1) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let chunk: HostResult = Ok(chunk);
+                let bytes = bincode::serialize(&chunk).unwrap();
+                ws.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let (ws, _) = connect_async(url).await.unwrap();
+        let mut api = WebApi::start(ws);
+        let mut cancelled = 0;
+        let response = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match tokio::time::timeout(Duration::from_millis(50), api.recv()).await {
+                    Ok(response) => break response.unwrap(),
+                    Err(_) => cancelled += 1,
+                }
+            }
+        })
+        .await
+        .expect("the notification was lost to a cancelled read");
+        assert_eq!(response_kind(&response), "UpdateNotification");
+        assert!(
+            cancelled > 0,
+            "no read was cancelled, so nothing was tested"
+        );
+    }
+
     /// Callers tell a deadline from a node refusal by TYPE, not by message text
     /// (the short-handle lookup does): pin both shapes.
     #[tokio::test(start_paused = true)]
@@ -17021,9 +17465,15 @@ mod provisional_ban_tests {
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
         );
-        let err = ban_preflight(&f.state, owner_id, owner_id, &input, BanSafety::default())
-            .unwrap_err()
-            .to_string();
+        let err = ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &input,
+            BanSafety::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains(&short(&f.a)) && err.contains(&short(&b)),
             "{err}"
@@ -17031,7 +17481,14 @@ mod provisional_ban_tests {
         // The full key still names one.
         let full = bs58::encode(f.a.verifying_key().as_bytes()).into_string();
         assert!(sponsor_preflight(&f.state, owner_id, owner_id, &full).is_ok());
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &full, BanSafety::default()).is_ok());
+        assert!(ban_preflight(
+            &f.state,
+            owner_id,
+            &f.params.owner,
+            &full,
+            BanSafety::default()
+        )
+        .is_ok());
         // Padded full-key input is trimmed before the key check, as the id
         // resolver trims it.
         let padded = format!("  {full}\n");
@@ -17091,14 +17548,14 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let none = BanSafety::default();
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), none).unwrap(),
             id(&f.a)
         );
         assert_eq!(
-            ban_preflight(&f.state, owner_id, owner_id, &short(&f.m), none).unwrap(),
+            ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.m), none).unwrap(),
             id(&f.m)
         );
-        assert!(ban_preflight(&f.state, owner_id, owner_id, "ZZZZZZZZ", none).is_err());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, "ZZZZZZZZ", none).is_err());
     }
 
     #[test]
@@ -17107,12 +17564,12 @@ mod provisional_ban_tests {
         let owner_id = id(&f.owner);
         let all = safety(true, true, true);
         // Provisional: all three hold (exact id given, no descendants, no deputy).
-        assert!(ban_preflight(&f.state, owner_id, owner_id, &short(&f.a), all).is_ok());
+        assert!(ban_preflight(&f.state, owner_id, &f.params.owner, &short(&f.a), all).is_ok());
         // A prefix is not an exact id, for either kind.
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.a)[..5],
             safety(true, false, false)
         )
@@ -17121,7 +17578,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&f.d),
             safety(false, false, true)
         )
@@ -17131,7 +17588,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[0]),
             safety(false, true, false),
         )
@@ -17142,11 +17599,83 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             owner_id,
-            owner_id,
+            &f.params.owner,
             &short(&chain[1]),
             safety(true, true, true)
         )
         .is_ok());
+    }
+
+    /// `m`'s ban under `--require-no-descendants`, by the owner.
+    fn ban_m_without_descendants(f: &Fixture) -> Result<MemberId> {
+        ban_preflight(
+            &f.state,
+            id(&f.owner),
+            &f.params.owner,
+            &short(&f.m),
+            safety(true, true, false),
+        )
+    }
+
+    /// A member pruned for inactivity whose record the room keeps for a ban
+    /// they issued is still in the ban's reach: it voids that ban and keeps
+    /// them out. `members` alone does not show them.
+    #[test]
+    fn require_no_descendants_counts_a_pruned_descendant_kept_as_ban_evidence() {
+        let mut f = fixture();
+        assert!(ban_m_without_descendants(&f).is_ok());
+        f.state.ban_evidence.members.push(AuthorizedMember::new(
+            Member {
+                owner_member_id: id(&f.owner),
+                invited_by: id(&f.m),
+                member_vk: sk(40).verifying_key(),
+            },
+            &f.m,
+        ));
+        let err = ban_m_without_descendants(&f).unwrap_err().to_string();
+        assert!(err.contains("would remove 1 descendants"), "{err}");
+        assert!(err.contains("not in the room now: 1"), "{err}");
+    }
+
+    /// A descendant another ban already removed loses nothing more, so they do
+    /// not stop a moderator from banning whoever invited them. Goes through
+    /// `apply_delta`, so the evidence is what a real room would hold.
+    #[test]
+    fn require_no_descendants_ignores_a_descendant_already_banned() {
+        let mut f = fixture();
+        let x = sk(40);
+        let join = ChatRoomStateV1Delta {
+            members: Some(MembersDelta::new(vec![AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&f.owner),
+                    invited_by: id(&f.m),
+                    member_vk: x.verifying_key(),
+                },
+                &f.m,
+            )])),
+            recent_messages: Some(vec![msg(&f.owner, &x, 6)]),
+            ..Default::default()
+        };
+        apply(&mut f, join);
+        assert!(ban_m_without_descendants(&f).is_err(), "x is present");
+
+        let ban = user_ban_delta(
+            id(&f.owner),
+            id(&f.d),
+            &f.d,
+            id(&x),
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_010),
+        );
+        apply(&mut f, ban);
+        let held: Vec<MemberId> = f
+            .state
+            .ban_evidence
+            .members
+            .iter()
+            .map(|r| r.member.id())
+            .collect();
+        assert_eq!(held, vec![id(&x)], "the room keeps x's record for the ban");
+        ban_m_without_descendants(&f).expect("x is already banned");
     }
 
     #[test]
@@ -17155,7 +17684,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&f.m),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17166,7 +17695,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            id(&f.owner),
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )
@@ -17186,7 +17715,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default(),
         )
@@ -17197,7 +17726,7 @@ mod provisional_ban_tests {
         let err = ban_preflight(
             &f.state,
             id(&deep),
-            owner_id,
+            &f.params.owner,
             &short(&f.m),
             BanSafety::default(),
         );
@@ -17206,7 +17735,7 @@ mod provisional_ban_tests {
         assert!(ban_preflight(
             &f.state,
             id(&f.d),
-            owner_id,
+            &f.params.owner,
             &short(&f.a),
             BanSafety::default()
         )
@@ -17463,5 +17992,95 @@ mod send_time_tests {
         );
         let t: SystemTime = m.time.into();
         assert!(t + Duration::from_millis(1) >= before && t <= SystemTime::now());
+    }
+}
+
+/// Signing with a key other than the room's stored identity (`--signing-key`,
+/// `--signing-key-file`) must not use that identity's membership or nickname.
+#[cfg(test)]
+mod rejoin_identity_tests {
+    use super::*;
+    use river_core::room_state::member::Member;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// A client whose config directory is `dir`, connected to a listener that
+    /// accepts the connection and then says nothing.
+    async fn client(
+        dir: &tempfile::TempDir,
+        signing_key_override: Option<SigningKey>,
+    ) -> ApiClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        ApiClient::new_with_signing_key_override(
+            &url,
+            Config::default(),
+            Some(dir.path().to_str().unwrap()),
+            signing_key_override,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_stored_identity_rejoins_with_its_credentials() {
+        let (owner, stored, other) = (key(1), key(2), key(3));
+        let owner_vk = owner.verifying_key();
+        let dir = tempfile::TempDir::new().unwrap();
+        let membership = AuthorizedMember::new(
+            Member {
+                owner_member_id: MemberId::from(&owner_vk),
+                invited_by: MemberId::from(&owner_vk),
+                member_vk: stored.verifying_key(),
+            },
+            &owner,
+        );
+        // Everyone but the owner has been pruned.
+        let state = ChatRoomStateV1::default();
+
+        let api = client(&dir, None).await;
+        api.storage
+            .add_room(
+                &owner_vk,
+                &stored,
+                state.clone(),
+                &compute_contract_key(&owner_vk), // bundled-wasm-ok: offline test fixture
+            )
+            .unwrap();
+        api.storage
+            .store_authorized_member(&owner_vk, &membership, &[])
+            .unwrap();
+        api.storage
+            .update_self_nickname(&owner_vk, &stored, "Alice")
+            .unwrap();
+
+        // The stored identity rejoins as itself.
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &stored);
+        assert!(members.is_some());
+        assert_eq!(
+            info.unwrap()[0].member_info.member_id,
+            MemberId::from(&stored.verifying_key())
+        );
+
+        // Another key, given inline (`--signing-key`), gets nothing.
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &other);
+        assert!(members.is_none(), "added the stored member for another key");
+        assert!(
+            info.is_none(),
+            "signed the stored nickname with another key"
+        );
+
+        // Nor does one that replaces the stored key (`--signing-key-file`).
+        let api = client(&dir, Some(other)).await;
+        let (signing_key, _, _) = api.storage.get_room(&owner_vk).unwrap().unwrap();
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &signing_key);
+        assert!(members.is_none() && info.is_none());
     }
 }

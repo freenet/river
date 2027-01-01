@@ -308,7 +308,10 @@ plaintext in the chat delegate.
   `AuthorizedRecipientPurges` envelope — NEVER on the negative "no
   longer in `direct_messages.messages`" signal. The negative signal
   destroys the cache on cold-start when `outbound_dms` hydrates before
-  `direct_messages` state has caught up.
+  `direct_messages` state has caught up. The texts set aside by an identity
+  switch (`river_kept_dms:`) follow the same rule: `forget_purged` in
+  `archived_recovery.rs` takes purged ones out on load, before anything is
+  restored from there.
 - **Legacy migration**: see `.claude/rules/river-publish.md` "How
   Delegate Migration Works". `outbound_dms` is a FIXED single key, so it
   must stay in the `storage_keys` probe array in

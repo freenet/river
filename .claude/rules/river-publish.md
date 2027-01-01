@@ -164,7 +164,8 @@ cargo make publish-river  # bumps published-contract/contract-version.txt
 `cargo make legacy-delegate-gate` (river#630): every old chat-delegate WASM still
 in git history must run on the freenet-core runtime of the locally installed
 `freenet` (or `LEGACY_GATE_CORE_REV=<tag|sha>`). It needs `b3sum`, full git history
-and GitHub access. A cold run compiles freenet (20-45 min); keep the cache
+and GitHub access. It builds core with the toolchain core pins, not River's. A
+cold run compiles freenet (20-45 min); keep the cache
 (`CARGO_TARGET_DIR`, default `~/code/scratch/legacy-delegate-gate/target`, swept
 after 7 idle days). Exit 1 means a delegate broke: stop. Exit 2 means the harness
 does not build against that core or a guard tripped: fix
@@ -197,6 +198,11 @@ git commit -m "chore(publish): bump webapp contract version to $(cat published-c
 git push -u origin HEAD
 gh pr create --fill   # merge once the four required checks are green
 ```
+
+**If main's `ui/public/contracts/` changed after the commit you published**, do not use
+that subject. `verify-release.sh` takes the latest commit with it as the tree whose WASM
+is live, so a desktop release would pass with WASM the web UI does not have. Title the
+commit and the PR `chore(publish): record web version <version>, built from <commit>`.
 
 Open that PR promptly. Until it merges, `main` holds a counter at or below the
 version now live, and the next publish from `main` would sign a version the

@@ -73,10 +73,14 @@ instead:
   of a room an older one still has (river#770). It is given up on after
   `MAX_OPEN_LOADS` loads.
 - A user who has rooms is asked for only when they press "Look for rooms from
-  older versions". An identity they replaced is offered, never swapped in;
+  older versions". A `rooms_data` blob still stored beside the per-room keys
+  never stands in for that sweep (`plan_reread`). An identity they replaced is offered, never swapped in;
   switching keeps the other one, and its sent direct messages, under
   `river_kept_identity:` and `river_kept_dms:`. Those are user data: a re-key
-  must carry them. The record of the question itself
+  must carry them. Only messages their recipient purged leave
+  `river_kept_dms:` (`forget_purged`), by rewriting the value: delete the key and
+  a re-key or sweep fills it again from an older generation. The record of the
+  question itself
   (`__river_archived_generations__`) is merged into the new store's before the
   walk imports anything (`carry_record`, freenet/river#1276), so an unfinished
   recovery is finished and a declined offer stays declined.

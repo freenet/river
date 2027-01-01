@@ -103,6 +103,10 @@ cmp -s "$GATE/legacy_gate.rs" "$T/legacy_gate.rs" || cp "$GATE/legacy_gate.rs" "
 grep -q '^mod legacy_gate;' "$T/test.rs" || printf '\n#[path = "legacy_gate.rs"]\nmod legacy_gate;\n' >> "$T/test.rs"
 
 cd "$CORE"
+# `cargo make` runs under rustup, which exports RUSTUP_TOOLCHAIN (River's toolchain).
+# It would override the toolchain core pins in rust-toolchain.toml, so drop it here.
+unset RUSTUP_TOOLCHAIN
+echo "core toolchain: $(rustc --version || true)"
 export LEGACY_GATE_CORPUS="$CORPUS" LEGACY_GATE_MANIFEST="$RESOLVED" LEGACY_GATE_MIN_WORKING="$min"
 LOG="$WORK/run.log"
 set +e

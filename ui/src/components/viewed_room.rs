@@ -400,9 +400,7 @@ fn lines(
             let text = state.recent_messages.effective_text(m)?;
             let author = state
                 .member_info
-                .member_info
-                .iter()
-                .find(|i| i.member_info.member_id == m.message.author)
+                .canonical(m.message.author)
                 .map(|i| display_nickname(&i.member_info.preferred_nickname, &no_secrets))
                 .unwrap_or_else(|| short_id(m.message.author));
             let ms = m
@@ -1824,5 +1822,61 @@ mod description_tests {
             !view.contains("\"{description}\" }"),
             "description shown as text"
         );
+    }
+}
+
+#[cfg(test)]
+mod author_name_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use river_core::room_state::member::{AuthorizedMember, Member};
+    use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo};
+    use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+
+    /// A fetched state is shown as it arrived, and may hold two records for one
+    /// member. The name on a message must come from the same record as the name
+    /// in the member list, whichever record is first.
+    #[test]
+    fn a_message_shows_the_name_the_member_list_shows() {
+        let owner_sk = SigningKey::from_bytes(&[1u8; 32]);
+        let owner = MemberId::from(owner_sk.verifying_key());
+        let member_sk = SigningKey::from_bytes(&[2u8; 32]);
+        let member = Member {
+            owner_member_id: owner,
+            invited_by: owner,
+            member_vk: member_sk.verifying_key(),
+        };
+        let author = member.id();
+        let record = |version, name: &str| {
+            AuthorizedMemberInfo::new_with_member_key(
+                MemberInfo::new_public(author, version, name.to_string()),
+                &member_sk,
+            )
+        };
+        let (old, new) = (record(1, "Old Name"), record(2, "New Name"));
+
+        for records in [vec![old.clone(), new.clone()], vec![new, old]] {
+            let mut state = ChatRoomStateV1::default();
+            state.members.members = vec![AuthorizedMember::new(member.clone(), &owner_sk)];
+            state.member_info.member_info = records;
+            state
+                .recent_messages
+                .messages
+                .push(AuthorizedMessageV1::new(
+                    MessageV1 {
+                        room_owner: owner,
+                        author,
+                        time: UNIX_EPOCH.into(),
+                        content: RoomMessageBody::public("hello".to_string()),
+                    },
+                    &member_sk,
+                ));
+
+            let shown = lines(&state, &Default::default(), &|_| None);
+            let authors: Vec<&str> = shown.iter().map(|l| l.author.as_str()).collect();
+            assert_eq!(authors, ["New Name"]);
+            // No owner key: the avatar colours it brings need a running app.
+            assert_eq!(member_names(&state, None)[0].0, "New Name");
+        }
     }
 }
