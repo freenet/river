@@ -1006,7 +1006,7 @@ pub use runtime::{
     is_reloading, mark_ready, note_sync_queued, on_connected, on_disconnected, on_page_visible,
     reload_now, snooze, UPDATE_NOTICE,
 };
-pub(crate) use runtime::{open_path, user_is_busy_now};
+pub(crate) use runtime::{open_path, path_for_this_page, user_is_busy_now};
 
 #[cfg(target_arch = "wasm32")]
 mod runtime {
@@ -1281,15 +1281,18 @@ mod runtime {
     /// Open the path `path_for` makes of this page's query and fragment.
     /// Returns whether it was issued.
     pub(crate) fn open_path(path_for: impl FnOnce(&str, &str) -> String) -> bool {
-        let Some(location) = location() else {
-            return false;
-        };
-        let hash = reload_fragment(
-            &location.hash().unwrap_or_default(),
-            &crate::components::room_list::receive_invitation_modal::processed_hash_for_reload(),
-        );
-        let href = path_for(&location.search().unwrap_or_default(), &hash);
-        open_href(&location, &href)
+        let href = path_for_this_page(path_for);
+        location().is_some_and(|location| open_href(&location, &href))
+    }
+
+    /// What `path_for` makes of this page's query and fragment.
+    pub(crate) fn path_for_this_page(path_for: impl FnOnce(&str, &str) -> String) -> String {
+        let (search, hash) = location()
+            .map(|l| (l.search().unwrap_or_default(), l.hash().unwrap_or_default()))
+            .unwrap_or_default();
+        let processed =
+            crate::components::room_list::receive_invitation_modal::processed_hash_for_reload();
+        path_for(&search, &reload_fragment(&hash, &processed))
     }
 
     /// Hand `href` to the shell (framed) or open it (top level).
@@ -1648,6 +1651,9 @@ mod runtime {
     }
     pub(crate) fn open_path(_path_for: impl FnOnce(&str, &str) -> String) -> bool {
         false
+    }
+    pub(crate) fn path_for_this_page(path_for: impl FnOnce(&str, &str) -> String) -> String {
+        path_for("", "")
     }
 }
 

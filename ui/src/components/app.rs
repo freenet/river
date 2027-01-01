@@ -407,7 +407,8 @@ pub fn App() -> Element {
     if let Some(window) = window() {
         if let Ok(search) = window.location().search() {
             if let Ok(params) = web_sys::UrlSearchParams::new_with_str(&search) {
-                if let Some(invitation_code) = params.get("invitation") {
+                let here = !app_move::leaves_invitations_to_next();
+                if let Some(invitation_code) = params.get("invitation").filter(|_| here) {
                     match classify_invitation_code(&invitation_code) {
                         InvitationCode::Valid(invitation) => {
                             if is_invitation_processed(&invitation.to_encoded_string()) {
@@ -743,6 +744,8 @@ pub fn App() -> Element {
         Stylesheet { href: asset!("/assets/main.css") }
         crate::fonts::LatoFontFaces {}
 
+        // At River's new address nothing shows before the older rooms are there.
+        if app_move::gate_open() {
         // Main chat layout - grid with fixed sidebars and flexible center
         div { class: "flex bg-bg overflow-hidden app-root",
             // On desktop (md+): all three panels always visible
@@ -814,6 +817,9 @@ pub fn App() -> Element {
         DocumentTitleUpdater {}
         crate::components::user_wait_dots::UserWaitStatus {}
         MentionsRecorder {}
+        } else {
+            app_move::MoveGate {}
+        }
         update_banner::UpdateBanner {}
         app_move::MoveBanner {}
         // Last, so it paints above the ordinary modals and the banner.

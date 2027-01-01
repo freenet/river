@@ -84,7 +84,7 @@ const OLDEST_STARTUP_GENERATION: [u8; 32] =
 /// can be read from them: V3, V9, V14 and V16. The release gate checks that they
 /// still fail (`scripts/legacy-delegate-gate/manifest.txt`, "dead"). Asking one
 /// would only cost its owner a timeout per round.
-const KNOWN_DEAD: [[u8; 32]; 4] = [
+pub(crate) const KNOWN_DEAD: [[u8; 32]; 4] = [
     hex32(b"1da41b5e49067bce3804a52ea7b1b7bbdffd326a4c734e00a946ed23ec41dab6"),
     hex32(b"0ed1d5ba6d50bfe5d3f4b4698fc07eba6f2d5a91d06b45a84a7501b13c32f697"),
     hex32(b"3a4de0aca4a094e1df9a6e0ab623724e836d4e77b53d083654741b88a44bbe19"),
@@ -207,30 +207,22 @@ pub(crate) fn asked_pairs() -> Vec<([u8; 32], [u8; 32])> {
 /// The lineage every journal operation is given: the asked generations, each at
 /// its REGISTRY index, which is the rank scale of every merge.
 pub(crate) fn asked_lineage() -> Vec<DelegateLineageEntry> {
-    lineage_of(asked_generations())
-}
-
-/// [`asked_lineage`] as it is at River's first address.
-pub(crate) fn every_asked_lineage() -> Vec<DelegateLineageEntry> {
-    lineage_of(every_asked_generation())
-}
-
-fn lineage_of(asked: Vec<usize>) -> Vec<DelegateLineageEntry> {
+    let asked = asked_generations();
     river_delegate_lineage(legacy_delegate_pairs())
         .into_iter()
         .filter(|e| asked.contains(&(e.generation as usize)))
         .collect()
 }
 
-/// Whether `key` is an archived generation that is not active. Its only
+/// Whether `key` is a registered generation that is not asked: an archived one
+/// that is not active or, at River's new address, one that cannot answer. Its only
 /// legitimate reply completes a probe's waiter; a late one must not start the
 /// sweep's fan-out, which the journal knows nothing about.
 pub(crate) fn is_unasked_archived(key: &[u8]) -> bool {
-    let table = legacy_delegate_pairs();
-    table[..archive_boundary()]
+    let index = legacy_delegate_pairs()
         .iter()
-        .any(|(k, _)| k.as_slice() == key)
-        && !active_generations().iter().any(|k| k.as_slice() == key)
+        .position(|(k, _)| k.as_slice() == key);
+    index.is_some_and(|i| !asked_generations().contains(&i))
 }
 
 /// The archived generations a probe asks, NEWEST first.
@@ -673,6 +665,21 @@ pub(crate) enum Outcome {
     Asked { activated: usize, finished: bool },
 }
 
+/// Whether the node says of every one of `targets` that it is not installed.
+/// Any other answer, and silence, is a no.
+pub(crate) async fn none_installed<IO: ArchiveIo>(
+    io: &IO,
+    targets: &[DelegateKey],
+) -> Result<bool, String> {
+    for wave in targets.chunks(PROBE_WAVE) {
+        let answers = io.probe(wave).await?;
+        if answers.len() != wave.len() || answers.iter().any(|a| *a != Answer::Missing) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// One run: decide, ask, record. The caller sweeps again when it should.
 pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
     let Some(wanted) = io.settled(forced).await else {
@@ -749,7 +756,7 @@ pub(crate) async fn drive<IO: ArchiveIo>(io: &IO, forced: bool) -> Outcome {
     }
 }
 
-struct LiveIo;
+pub(crate) struct LiveIo;
 
 impl ArchiveIo for LiveIo {
     async fn settled(&self, forced: bool) -> Option<bool> {
@@ -929,6 +936,9 @@ pub(crate) fn on_load_begun() {
 /// The user asked to look for older rooms: ask every archived generation again,
 /// then read every asked generation again.
 pub(crate) fn look_again() {
+    if app_move::look_at_first_address() {
+        return;
+    }
     with_state(|s| s.forced = true);
     set_look_status(LookStatus::Looking);
     on_load_begun();

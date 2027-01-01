@@ -7,7 +7,6 @@ pub(crate) mod notification_modal;
 pub(crate) mod receive_invitation_modal;
 pub(crate) mod room_name_field;
 
-use crate::components::app::app_move::{self, FirstAddressLink};
 use crate::components::app::chat_delegate::{
     retry_rooms_load, save_rooms_to_delegate, RoomsLoadState, ROOMS_LOAD_STATE,
 };
@@ -50,8 +49,6 @@ const ROOM_LIST_STATE_KEY: &str = "room-list-state";
 
 // Stable Dioxus key for the "Restoring more rooms" note (freenet/river#802).
 const RESTORING_MORE_KEY: &str = "room-list-restoring-more";
-// Stable Dioxus key for the link to River's old address.
-const FIRST_ADDRESS_KEY: &str = "room-list-first-address";
 
 /// What the rooms rail shows in place of the room list (freenet/river#397).
 /// When the `ROOMS` map is empty during startup / migration, a bare `<ul>`
@@ -434,7 +431,6 @@ pub fn RoomList() -> Element {
     // `display:none`, so mobile users saw none of them.
     let display = current_room_list_display();
     let restoring_more = current_restoring_more_rooms();
-    let first_address_link = app_move::show_first_address_link();
 
     rsx! {
         aside {
@@ -591,17 +587,12 @@ pub fn RoomList() -> Element {
                         li {
                             key: "{ROOM_LIST_STATE_KEY}",
                             class: "flex flex-col items-center justify-center py-2 px-4 text-center",
-                            if first_address_link {
-                                FirstAddressLink {}
-                            }
-                            if app_move::here() == app_move::Address::First {
-                                button {
-                                    r#type: "button",
-                                    "data-testid": "room-list-empty-older-rooms",
-                                    class: "px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
-                                    onclick: move |_| look_again(),
-                                    span { "Look for rooms from older versions" }
-                                }
+                            button {
+                                r#type: "button",
+                                "data-testid": "room-list-empty-older-rooms",
+                                class: "px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
+                                onclick: move |_| look_again(),
+                                span { "Look for rooms from older versions" }
                             }
                         }
                     },
@@ -610,13 +601,7 @@ pub fn RoomList() -> Element {
                             key: "{ROOM_LIST_STATE_KEY}",
                             "data-testid": "room-list-empty",
                             class: "flex flex-col items-center justify-center gap-1 py-10 px-4 text-center",
-                            if first_address_link {
-                                span { class: "text-sm text-text-muted", "Used River before?" }
-                                span { class: "text-xs text-text-muted opacity-70", "River has a new address. If you had rooms at the old one, open it once to bring them here." }
-                                FirstAddressLink {}
-                            } else {
-                                span { class: "text-sm text-text-muted", "No rooms yet" }
-                            }
+                            span { class: "text-sm text-text-muted", "No rooms yet" }
                             span { class: "text-xs text-text-muted opacity-70", "Create a room, find a public one with Discover rooms, or join with an invite code." }
                             button {
                                 r#type: "button",
@@ -626,8 +611,7 @@ pub fn RoomList() -> Element {
                                 {line_icon(SEARCH_ICON_PATH, 14)}
                                 span { "Discover rooms" }
                             }
-                            // At the new address only the old one can look.
-                            if app_move::here() == app_move::Address::First { button {
+                            button {
                                 r#type: "button",
                                 "data-testid": "room-list-empty-older-rooms",
                                 class: "mt-1 px-3 py-1 rounded-lg text-xs text-text-muted hover:text-text transition-colors",
@@ -635,7 +619,7 @@ pub fn RoomList() -> Element {
                                 // node, whatever an earlier look concluded.
                                 onclick: move |_| look_again(),
                                 span { "Look for rooms from older versions" }
-                            } }
+                            }
                         }
                     },
                     RoomListDisplay::LoadFailed => rsx! {
@@ -956,15 +940,6 @@ pub fn RoomList() -> Element {
                         class: "flex items-center gap-2 px-3 py-2 text-xs text-text-muted",
                         SmallDots { test_id: "room-list-restoring-dots" }
                         span { "Restoring more rooms" }
-                    }
-                }
-
-                // Rooms beside these may still be at River's old address.
-                if first_address_link && display == RoomListDisplay::List {
-                    li {
-                        key: "{FIRST_ADDRESS_KEY}",
-                        class: "flex px-1 py-1",
-                        FirstAddressLink {}
                     }
                 }
 

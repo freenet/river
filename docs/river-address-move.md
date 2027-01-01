@@ -16,9 +16,17 @@ address as if they held nothing, and always will.
   older, so only it can copy the rooms of someone who skipped a release. Never run
   `fdev website forward` on it: that replaces the page with one that only forwards,
   and with `--final` it can never be changed back.
-- **The new address never asks V44 or older.** It reads the migration journal to
-  see whether their data was copied. If not, it links to the old address
-  (`ui/src/components/app/app_move.rs`).
+- **The new address stays closed until the old rooms are there.** A room joined there
+  first would win over the older copy, and its signing key with it. So the page looks
+  for one record in the shared storage, `__river_address_move__`, which the old page
+  writes when its copying has ended with nothing left behind. Without it, the page
+  offers only the way to the old address, or to start without the older rooms.
+- **Newcomers skip the detour.** If the node says that none of V44 and older is
+  installed, the new page writes the record itself and opens.
+- **The old page writes the record already today**, so most people will not notice
+  the move. A later re-key copies the record from the generation before it.
+- **The way back stays.** At the new address, "Look for rooms from older versions"
+  opens the old page, which searches and does not forward by itself.
 - **The desktop app keeps the old address's identity.** It can therefore read every
   generation, and shares storage with the web app at either address. It opens links
   to both. riverctl does not use the delegate; it only writes the address into links.
@@ -27,6 +35,9 @@ address as if they held nothing, and always will.
 
 1. Publish the delegate that knows both addresses, at the old address, and release
    a desktop app with the same delegate. Give people time to open it.
+   An older desktop app keeps writing to V44, where only the old address looks: rooms
+   joined in it after the copy show up at the new one only after "Look for rooms from
+   older versions".
 2. Check that the released `fdev` still has the container the address was made
    from: `fdev website address --key ~/.config/river/web-container-keys-pq.toml`
    must print the new address. The container was merged after Freenet 1.0.3, so this
@@ -36,14 +47,15 @@ address as if they held nothing, and always will.
    `LAST_GENERATION_BEFORE_MOVE` to it.
 4. Set `MOVED` in `app_move.rs` and point new links at the new address
    (`published-contract/contract-id.txt`, `WEB_APP_ID` in `cli/src/shortkey.rs`).
+   Other files name the address too: search for it in `Makefile.toml` and `scripts/`.
    Publish that build at the new address first, then at the old one. The old page
-   then copies, saves, reads back, and goes to the new address by itself. If some
-   generation has not answered, it offers the new address instead.
+   then copies, records it, and goes to the new address by itself. If something may
+   be left behind, it says so and lets the user choose.
 5. Publish later releases that change the delegate at both addresses.
 
 Anything else that is copied between generations outside the migration journal (the
-local message history, backlog #1550) must also be finished before the old page
-leaves: add it to `app_move::Settled`.
+local message history, backlog #1550) must also be finished before the record is
+written: add it to `migration_journal::copying_now`.
 
 ## Proposal: stop the old address reading keys (not built)
 
@@ -53,7 +65,8 @@ order, on each of the user's nodes:
 
 1. The River page at the old address overwrites the rooms and signing keys in V44
    and older. Only that address can reach them. It does so only after the new
-   address has read the data back and recorded that it did.
+   address has read the data back and recorded that it did, which today's record
+   does not say.
 2. The delegate refuses the old address from then on. The page at the new address
    asks for this once, and the delegate remembers it.
 

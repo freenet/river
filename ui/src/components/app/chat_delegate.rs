@@ -8252,41 +8252,6 @@ pub async fn flush_rooms_to_delegate() -> Result<(), String> {
     .await
 }
 
-/// Save every room, then check that the current delegate returns a readable
-/// record for each. River's new address reads the same store, so this is what
-/// it will find.
-pub(crate) async fn save_rooms_and_read_back() -> Result<(), String> {
-    use super::freenet_api::delegate_migration::NodeDelegateChannel;
-    flush_rooms_to_delegate().await?;
-    let rooms: Vec<ed25519_dalek::VerifyingKey> = ROOMS
-        .try_read()
-        .map_err(|_| "the room list is in use".to_string())?
-        .map
-        .keys()
-        .copied()
-        .collect();
-    read_back(&NodeDelegateChannel, &current_delegate_key(), &rooms).await
-}
-
-pub(crate) async fn read_back<C: super::freenet_api::delegate_migration::RiverDelegateChannel>(
-    channel: &C,
-    delegate: &DelegateKey,
-    rooms: &[ed25519_dalek::VerifyingKey],
-) -> Result<(), String> {
-    for owner in rooms {
-        let key = room_storage_key(owner);
-        let stored =
-            super::freenet_api::delegate_migration::get_current(channel, delegate, key).await?;
-        let slot = stored.and_then(|bytes| {
-            ciborium::from_reader::<crate::room_data::RoomSlot, _>(bytes.as_slice()).ok()
-        });
-        if slot.is_none() {
-            return Err("a saved room did not read back".to_string());
-        }
-    }
-    Ok(())
-}
-
 /// Minimum interval between writes that carry ONLY room-state cache changes
 /// (freenet/river#533). A new chat message mutates `room_state`, which changes
 /// the whole serialized `RoomData` and used to force a full re-encrypt +

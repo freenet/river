@@ -334,11 +334,21 @@ async fn legacy_gate_goes_red_on_mangled_wasm() {
 const RIVER_APP: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
 const RIVER_APP_NEXT: &str = "GG5tGcBPGmRpGhNsyyo961pwxzjch4TmFBFkPtpvQacF";
 
-/// Who can read what River stored from its first address (freenet-core#6568).
-/// The current build: both of River's addresses, and no other app. Every older
-/// one: the first address only, so what a page at the next address gets from it
-/// must never be taken for "no rooms".
-async fn exercise_addresses(bytes: &[u8], enc: Enc, current: bool) -> Result<(), String> {
+/// The last generation that does not know the next address:
+/// `LAST_GENERATION_BEFORE_MOVE` in `ui/src/components/app/app_move.rs`. If this test
+/// fails for a newer one, a re-key without the mapping was published: fix both.
+const LAST_BEFORE_MOVE: u32 = 44;
+
+fn knows_next_address(version: &str) -> bool {
+    let number = version.strip_prefix('V').and_then(|n| n.parse::<u32>().ok());
+    number.map_or(version == "CURRENT", |n| n > LAST_BEFORE_MOVE)
+}
+
+/// Who can read what River stored from its first address (freenet-core#6568). A
+/// generation that `knows` the next address: both of River's, and no other app.
+/// Any older one: the first address only, so what a page at the next address
+/// gets from it must never be taken for "no rooms".
+async fn exercise_addresses(bytes: &[u8], enc: Enc, knows: bool) -> Result<(), String> {
     let id = |b58: &str| ContractInstanceId::try_from(b58.to_string()).expect("an address");
     let (first, next) = (id(RIVER_APP), id(RIVER_APP_NEXT));
     let other = ContractInstanceId::new([7u8; 32]);
@@ -366,11 +376,11 @@ async fn exercise_addresses(bytes: &[u8], enc: Enc, current: bool) -> Result<(),
     let rooms: &[u8] = b"rooms_data";
     ask(first, "StoreRequest", enc, &[("key", rooms), ("value", b"my-rooms")])?;
     let get = [("key", rooms)];
-    let seen_next: Option<&[u8]> = if current { Some(b"my-rooms") } else { None };
+    let seen_next: Option<&[u8]> = if knows { Some(b"my-rooms") } else { None };
     expect("rooms, next address", ask(next, "GetRequest", enc, &get)?, seen_next)?;
     expect("rooms, other app", ask(other, "GetRequest", enc, &get)?, None)?;
     expect("rooms, first address", ask(first, "GetRequest", enc, &get)?, Some(b"my-rooms"))?;
-    if !current {
+    if !knows {
         return Ok(());
     }
 
@@ -393,14 +403,14 @@ async fn exercise_addresses(bytes: &[u8], enc: Enc, current: bool) -> Result<(),
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn river_addresses_share_storage_only_in_the_current_build() {
+async fn river_addresses_share_storage_in_every_generation_since_the_move() {
     let corpus = env("LEGACY_GATE_CORPUS");
     let mut failures = Vec::new();
     let mut ran = 0usize;
     for e in manifest().into_iter().filter(|e| e.works) {
         let bytes = std::fs::read(std::path::Path::new(&corpus).join(format!("{}.wasm", e.hash))).unwrap();
         verify_hash(&bytes, &e.hash).unwrap();
-        let res = exercise_addresses(&bytes, e.enc, e.version == "CURRENT").await;
+        let res = exercise_addresses(&bytes, e.enc, knows_next_address(&e.version)).await;
         eprintln!("LEGACY-GATE addresses {} -> {res:?}", e.version);
         match res {
             Ok(()) => ran += 1,

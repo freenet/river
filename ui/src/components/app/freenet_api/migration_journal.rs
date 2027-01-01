@@ -313,63 +313,20 @@ pub(crate) fn current_journal_work_in_flight() -> bool {
 
 /// The gate as it stands now.
 pub(crate) fn current_import_gate() -> ImportGate {
-    let override_on = GATE_OVERRIDE.load(Ordering::Relaxed);
-    let gate = import_gate(&session(), override_on);
-    // At River's new address the session knows only the generations that answer
-    // there. Rooms still to be fetched from the old address gate like any
-    // other generation that has not answered.
-    if gate == ImportGate::Open && !override_on && app_move::show_first_address_link() {
-        return ImportGate::Unresolved;
-    }
-    gate
+    import_gate(&session(), GATE_OVERRIDE.load(Ordering::Relaxed))
 }
 
-/// What the stored records say was copied from every generation that River's
-/// first address asks, including those this page cannot ask. Reads only.
-pub(crate) async fn copied_from_every_generation() -> Result<app_move::Copied, String> {
-    super::archived_recovery::ensure_loaded().await?;
-    let status = stored_status(
-        &NodeDelegateChannel,
-        &chat_delegate::current_delegate_key(),
-        &super::archived_recovery::every_asked_lineage(),
-    )
-    .await?;
-    let pending = super::archived_recovery::search_pending_now();
-    Ok(app_move::copied(&status, pending))
-}
-
-pub(crate) async fn stored_status<C: RiverDelegateChannel>(
-    channel: &C,
-    successor: &DelegateKey,
-    lineage: &[DelegateLineageEntry],
-) -> Result<JournalStatus, String> {
-    let key = freenet_migrate::MIGRATION_JOURNAL_KEY.to_vec();
-    let stored = super::delegate_migration::get_current(channel, successor, key).await?;
-    Ok(freenet_migrate::journal_status(
-        stored.as_deref(),
-        lineage,
-        &freenet_migrate::JournalBinding::new(
-            &super::delegate_migration::river_secret_policy(),
-            super::delegate_migration::RIVER_IMPORT_REVISION,
-        ),
-    ))
-}
-
-/// Whether this page load has finished loading and copying, and what the
-/// journal then says ([`app_move::leave`]).
-pub(crate) fn settled_now() -> app_move::Settled {
+/// Where this page load's loading and copying stands ([`app_move`]).
+pub(crate) fn copying_now() -> app_move::Copying {
     let s = session();
-    app_move::Settled {
-        loaded: super::archived_recovery::search_ended()
-            && chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
-            && chat_delegate::pending_load_workers() == 0
-            && !chat_delegate::legacy_sweep_pacing(),
-        copying: s.walk_in_flight || s.walk_status_unknown || s.sweep_flagged_since_status,
-        copied: s
-            .status
-            .as_ref()
-            .map(|status| app_move::copied(status, super::archived_recovery::search_pending_now())),
-    }
+    let ended = WALK_DECIDED.load(Ordering::Relaxed)
+        && super::archived_recovery::search_ended()
+        && chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
+        && chat_delegate::pending_load_workers() == 0
+        && !chat_delegate::legacy_sweep_pacing()
+        && !(s.walk_in_flight || s.walk_status_unknown || s.sweep_flagged_since_status);
+    let archived_pending = super::archived_recovery::search_pending_now();
+    app_move::copying(ended, s.status.as_ref(), archived_pending)
 }
 
 /// Test hook (`__riverTest.completeMigrationJournal`): this page load's journal
@@ -626,6 +583,10 @@ static RESET_CADENCE_ON_WALK: AtomicBool = AtomicBool::new(false);
 /// retries).
 static LOAD_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// The last `begin` was followed by a decision, and the walk it called for is
+/// marked in flight. Until then an idle session only looks finished.
+static WALK_DECIDED: AtomicBool = AtomicBool::new(false);
+
 /// Start this page load's journal work: `begin`, then the walk if the status
 /// calls for it. Called once the current delegate has answered its room
 /// listing, so it exists on the node. Idempotent within a page load.
@@ -635,6 +596,7 @@ pub(crate) fn start_journal_load() {
     if LOAD_ARMED.swap(true, Ordering::Relaxed) {
         return;
     }
+    WALK_DECIDED.store(false, Ordering::Relaxed);
     // `begin` is now in flight (`current_journal_work_in_flight`).
     bump_gate_version();
     crate::util::safe_spawn_local(async {
@@ -695,6 +657,7 @@ pub(crate) fn start_journal_load() {
         } else if plan.topup {
             poke_topup();
         }
+        WALK_DECIDED.store(true, Ordering::Relaxed);
     });
 }
 
@@ -708,6 +671,7 @@ pub(crate) fn walk_may_restore_rooms_now() -> bool {
 /// fresh walk budget.
 pub(crate) fn rearm_for_new_lineage() {
     WALKS_THIS_LOAD.store(0, Ordering::Relaxed);
+    WALK_DECIDED.store(false, Ordering::Relaxed);
     LOAD_ARMED.store(false, Ordering::Relaxed);
 }
 
