@@ -12,7 +12,9 @@ use river_core::chat_delegate::RoomKey;
 use river_core::room_state::configuration::{AuthorizedConfigurationV1, Configuration};
 use river_core::room_state::member::AuthorizedMember;
 use river_core::room_state::member::MemberId;
-use river_core::room_state::member_info::{AuthorizedMemberInfo, MemberInfo, PLACEHOLDER_NICKNAME};
+use river_core::room_state::member_info::{
+    AuthorizedMemberInfo, MemberInfo, MemberInfoV1, PLACEHOLDER_NICKNAME,
+};
 use river_core::room_state::message::MessageId;
 use river_core::room_state::privacy::{
     PrivacyMode, RoomCipherSpec, RoomDisplayMetadata, SealedBytes,
@@ -1721,67 +1723,7 @@ impl RoomData {
             }
         }
 
-        // Reuse the already-published `self_member_info` when we have one —
-        // it carries the user's chosen nickname, correctly versioned and
-        // sealed. For a private room only reuse a `Private`-sealed entry: a
-        // stale `Public`-sealed entry (e.g. one left behind by a
-        // public→private reconfiguration) must not be republished as
-        // plaintext — the same guard `build_member_info_heal` applies.
-        // Otherwise rebuild the entry from `self_nickname` (the nickname
-        // the user chose), falling back to a generated default handle only
-        // when nothing is on record — the same nickname resolution
-        // priority `build_member_info_heal` uses.
-        let reusable_stored = self.self_member_info.as_ref().filter(|stored| {
-            !self.is_private()
-                || matches!(
-                    stored.member_info.preferred_nickname,
-                    SealedBytes::Private { .. }
-                )
-        });
-        let authorized_info: Option<AuthorizedMemberInfo> =
-            if let Some(stored_info) = reusable_stored {
-                // A record cached before freenet/river#43 carries no post-quantum key:
-                // republished as it is, the member would get no room secrets and no DMs until
-                // a later heal adds the key (on the next load; on every update only on the
-                // owner's device). Re-sign it one version up with the key, as the desktop
-                // app's rejoin does.
-                Some(with_published_kem_key(stored_info, self_sk))
-            } else {
-                let member_id = MemberId::from(&self_vk);
-                let existing_version = self
-                    .room_state
-                    .member_info
-                    .canonical(member_id)
-                    .map(|i| i.member_info.version)
-                    .unwrap_or(0);
-                let nickname = self
-                    .self_nickname
-                    .clone()
-                    .unwrap_or_else(|| crate::nickname::generate_default_nickname(&self_vk));
-                // A private room's nickname must be encrypted. Seal it with
-                // the current room secret; if no secret is available publish
-                // NO member_info (the members delta still re-adds us) rather
-                // than leak a plaintext nickname — the GET-path self-heal
-                // restores it later.
-                let sealed = if self.is_private() {
-                    self.get_secret()
-                        .map(|(secret, version)| seal_bytes(nickname.as_bytes(), secret, version))
-                } else {
-                    Some(SealedBytes::public(nickname.into_bytes()))
-                };
-                sealed.map(|preferred_nickname| {
-                    AuthorizedMemberInfo::new_with_member_key(
-                        MemberInfo {
-                            member_id,
-                            version: existing_version,
-                            preferred_nickname,
-                            deputies: Vec::new(),
-                            kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
-                        },
-                        self_sk,
-                    )
-                })
-            };
+        let authorized_info = self.rejoin_member_info(self_sk);
 
         (
             Some(river_core::room_state::member::MembersDelta::new(
@@ -1789,6 +1731,82 @@ impl RoomData {
             )),
             authorized_info.map(|info| vec![info]),
         )
+    }
+
+    /// The `member_info` record a rejoin publishes ([`Self::build_rejoin_delta`]).
+    ///
+    /// It starts from our newest record: the cached `self_member_info`, or the
+    /// one the room kept (it keeps a pruned member's while a stored ban needs
+    /// it, because bans by their deputies count only through its `deputies`).
+    /// That record goes back as it is, or one version up when it lacks our
+    /// post-quantum key: without the key we would get no room secrets and no
+    /// DMs until a later heal adds it.
+    ///
+    /// A public nickname must not be republished in a private room (the record
+    /// may predate a public to private change), so such a record is re-signed
+    /// with the nickname sealed, one version up and with its deputies. Never
+    /// sign a different record at a version we already used: the greater
+    /// signature digest would decide which of the two the room keeps.
+    ///
+    /// `None` in a private room without the secret to seal the nickname
+    /// (never leak it in plaintext; the GET-path self-heal restores the record
+    /// later), or when no version is left to sign at.
+    fn rejoin_member_info(&self, self_sk: &SigningKey) -> Option<AuthorizedMemberInfo> {
+        let self_vk = self_sk.verifying_key();
+        let member_id = MemberId::from(&self_vk);
+        // `canonical` ranks the two as the room would (version, then digest).
+        let own = MemberInfoV1 {
+            member_info: self
+                .self_member_info
+                .iter()
+                .chain(self.room_state.member_info.canonical(member_id))
+                .cloned()
+                .collect(),
+        };
+        let newest = own.canonical(member_id);
+        if let Some(info) = newest {
+            if !self.is_private() || info.member_info.preferred_nickname.is_private() {
+                return Some(with_published_kem_key(info, self_sk));
+            }
+        }
+
+        let (version, deputies) = match newest {
+            Some(info) => (
+                info.member_info.version.checked_add(1)?,
+                info.member_info.deputies.clone(),
+            ),
+            None => (0, Vec::new()),
+        };
+        // The nickname the user chose, else the one their record shows, else a
+        // generated default handle.
+        let nickname = self
+            .self_nickname
+            .clone()
+            .or_else(|| {
+                newest.map(|i| {
+                    crate::util::display_name::display_nickname(
+                        &i.member_info.preferred_nickname,
+                        &self.secrets,
+                    )
+                })
+            })
+            .unwrap_or_else(|| crate::nickname::generate_default_nickname(&self_vk));
+        let sealed = if self.is_private() {
+            let (secret, secret_version) = self.get_secret()?;
+            seal_bytes(nickname.as_bytes(), secret, secret_version)
+        } else {
+            SealedBytes::public(nickname.into_bytes())
+        };
+        Some(AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id,
+                version,
+                preferred_nickname: sealed,
+                deputies,
+                kem_public_key: river_core::pq_kem::published_kem_public_key(self_sk),
+            },
+            self_sk,
+        ))
     }
 
     /// Self-heal for the PR #272 "Unknown member" regression.
@@ -6388,6 +6406,234 @@ mod tests {
             member_info[0].member_info.version, 6,
             "a Private-sealed stored entry is reused verbatim"
         );
+    }
+
+    /// `sk`'s record with its post-quantum key and one deputy.
+    fn record_with_deputy(
+        sk: &SigningKey,
+        version: u32,
+        nickname: SealedBytes,
+        deputy: MemberId,
+    ) -> AuthorizedMemberInfo {
+        AuthorizedMemberInfo::new_with_member_key(
+            MemberInfo {
+                member_id: MemberId::from(&sk.verifying_key()),
+                version,
+                preferred_nickname: nickname,
+                deputies: vec![deputy],
+                kem_public_key: river_core::pq_kem::published_kem_public_key(sk),
+            },
+            sk,
+        )
+    }
+
+    /// Through the contract's own apply: a member whose deputy banned someone
+    /// they invited is pruned, and the record the room kept for them is public
+    /// in a room that is now private, so it cannot be republished. After the
+    /// rejoin the deputy and the ban are still there, whichever record a peer
+    /// sees first. Several keys, because signing at the kept version left the
+    /// outcome to which signature digest was greater.
+    #[test]
+    fn rejoining_past_an_unusable_record_keeps_the_deputies_and_their_bans() {
+        use river_core::room_state::ban::{AuthorizedUserBan, UserBan};
+        use river_core::room_state::member::MembersDelta;
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1, RoomMessageBody};
+        use river_core::room_state::ChatRoomStateV1Delta;
+
+        let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+        let id = |sk: &SigningKey| MemberId::from(&sk.verifying_key());
+        let (owner, deputy, target) = (key(1), key(2), key(3));
+        let params = ChatRoomParametersV1 {
+            owner: owner.verifying_key(),
+        };
+        let admit = |sk: &SigningKey, inviter: &SigningKey| {
+            AuthorizedMember::new(
+                Member {
+                    owner_member_id: id(&owner),
+                    invited_by: id(inviter),
+                    member_vk: sk.verifying_key(),
+                },
+                inviter,
+            )
+        };
+
+        for (seed, cached) in (10..18).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let case = format!("key {seed}, cached {cached}");
+            let me = key(seed);
+            let mut room = make_private_owner_room(&owner, &me);
+            let secret = *room.secrets.get(&0).expect("v0 secret seeded");
+            let message = |sk: &SigningKey, text: &[u8]| {
+                let (ciphertext, nonce) =
+                    river_core::ecies::encrypt_with_symmetric_key(&secret, text);
+                AuthorizedMessageV1::new(
+                    MessageV1 {
+                        room_owner: id(&owner),
+                        author: id(sk),
+                        time: get_current_system_time().into(),
+                        content: RoomMessageBody::private(1, 1, ciphertext, nonce, 0),
+                    },
+                    sk,
+                )
+            };
+            let kept =
+                record_with_deputy(&me, 3, SealedBytes::public(b"Alice".to_vec()), id(&deputy));
+            let state = &mut room.room_state;
+            state.members.members = vec![
+                admit(&me, &owner),
+                admit(&deputy, &owner),
+                admit(&target, &me),
+            ];
+            state.member_info.member_info.push(kept.clone());
+            state.bans.0 = vec![AuthorizedUserBan::new(
+                UserBan {
+                    owner_member_id: id(&owner),
+                    banned_at: get_current_system_time().into(),
+                    banned_user: id(&target),
+                },
+                id(&deputy),
+                &deputy,
+            )];
+            state.recent_messages.messages = vec![message(&deputy, b"banned them")];
+            state.post_apply_cleanup(&params).unwrap();
+
+            // Preconditions: pruned, yet the record and the ban are kept.
+            let listed = |state: &ChatRoomStateV1| {
+                state
+                    .members
+                    .members
+                    .iter()
+                    .any(|m| m.member.id() == id(&me))
+            };
+            assert!(!listed(state), "{case}");
+            assert_eq!(state.member_info.canonical(id(&me)), Some(&kept), "{case}");
+            assert_eq!(state.bans.0.len(), 1, "{case}");
+            let pruned = state.clone();
+
+            room.self_sk = Some(me.clone());
+            room.self_authorized_member = Some(admit(&me, &owner));
+            room.self_nickname = Some("Alice".to_string());
+            room.self_member_info = cached.then(|| kept.clone());
+            let (members, info) = room.build_rejoin_delta();
+            let info = info.expect("the secret is held").remove(0);
+            assert_eq!(
+                crate::util::ecies::unseal_bytes(
+                    &info.member_info.preferred_nickname,
+                    Some(&secret)
+                )
+                .unwrap(),
+                b"Alice"
+            );
+            assert!(info.member_info.preferred_nickname.is_private(), "{case}");
+
+            let members: Option<MembersDelta> = members;
+            let mut rejoined = pruned.clone();
+            rejoined
+                .apply_delta(
+                    &pruned,
+                    &params,
+                    &Some(ChatRoomStateV1Delta {
+                        members,
+                        member_info: Some(vec![info.clone()]),
+                        recent_messages: Some(vec![message(&me, b"back")]),
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            // A peer that meets the rejoin record first and the old one after.
+            let mut reversed = rejoined.clone();
+            reversed
+                .member_info
+                .member_info
+                .retain(|i| i.member_info.member_id != id(&me));
+            reversed.member_info.member_info.push(info.clone());
+            reversed.merge(&reversed.clone(), &params, &pruned).unwrap();
+
+            for (order, state) in [("rejoin last", &rejoined), ("rejoin first", &reversed)] {
+                assert!(listed(state), "{order}, {case}");
+                let held = state.member_info.canonical(id(&me)).unwrap();
+                assert_eq!(held.member_info.deputies, [id(&deputy)], "{order}, {case}");
+                assert_eq!(held, &info, "the sealed nickname wins ({order}, {case})");
+                assert_eq!(state.bans.0.len(), 1, "{order}, {case}");
+            }
+        }
+    }
+
+    /// With nothing cached, a usable record the room kept is the member's last
+    /// signed word: it goes back as it is.
+    #[test]
+    fn build_rejoin_delta_republishes_a_usable_record_the_room_kept() {
+        let (owner, me) = (
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        );
+        let mut room = make_rejoin_test_room(&owner, &me, false);
+        let kept = record_with_deputy(
+            &me,
+            3,
+            SealedBytes::public(b"Renamed".to_vec()),
+            MemberId::from(&SigningKey::from_bytes(&[3; 32]).verifying_key()),
+        );
+        room.room_state.member_info.member_info.push(kept.clone());
+        room.self_nickname = Some("Older".to_string());
+        assert_eq!(room.build_rejoin_delta().1, Some(vec![kept]));
+    }
+
+    /// The record to start from is the newer of the cached one and the one the
+    /// room kept, so an older copy does not bring back a revoked deputy.
+    #[test]
+    fn build_rejoin_delta_starts_from_the_newer_of_the_cached_and_kept_records() {
+        let (owner, me) = (
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        );
+        let deputy = MemberId::from(&SigningKey::from_bytes(&[3; 32]).verifying_key());
+        let public = || SealedBytes::public(b"Alice".to_vec());
+        let older = record_with_deputy(&me, 3, public(), deputy);
+        let mut revoked = older.member_info.clone();
+        revoked.version = 4;
+        revoked.deputies.clear();
+        let newer = AuthorizedMemberInfo::new_with_member_key(revoked, &me);
+        for (cached, kept) in [(&older, &newer), (&newer, &older)] {
+            let mut room = make_private_owner_room(&owner, &me);
+            let member = room.room_state.members.members.remove(0);
+            room.self_sk = Some(me.clone());
+            room.self_authorized_member = Some(member);
+            room.self_member_info = Some(cached.clone());
+            room.room_state.member_info.member_info.push(kept.clone());
+            let info = room.build_rejoin_delta().1.unwrap().remove(0).member_info;
+            assert_eq!((info.version, info.deputies), (5, vec![]));
+            // No chosen nickname stored: the record's own name is sealed, not a
+            // generated one.
+            let secret = room.secrets.get(&0).unwrap();
+            assert_eq!(
+                crate::util::ecies::unseal_bytes(&info.preferred_nickname, Some(secret)).unwrap(),
+                b"Alice"
+            );
+        }
+    }
+
+    /// Nothing can outrank an unusable record at the last version, so the
+    /// rejoin sends none and the member is still re-added.
+    #[test]
+    fn build_rejoin_delta_sends_no_record_when_no_version_is_left() {
+        let (owner, me) = (
+            SigningKey::from_bytes(&[1; 32]),
+            SigningKey::from_bytes(&[2; 32]),
+        );
+        let mut room = make_private_owner_room(&owner, &me);
+        let member = room.room_state.members.members.remove(0);
+        room.self_sk = Some(me.clone());
+        room.self_authorized_member = Some(member);
+        let last = record_with_deputy(
+            &me,
+            u32::MAX,
+            SealedBytes::public(b"Alice".to_vec()),
+            MemberId::from(&SigningKey::from_bytes(&[3; 32]).verifying_key()),
+        );
+        room.room_state.member_info.member_info.push(last);
+        let (members, info) = room.build_rejoin_delta();
+        assert!(members.is_some());
+        assert_eq!(info, None);
     }
 
     #[test]

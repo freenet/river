@@ -378,6 +378,11 @@ used. Never sign a different record at the kept version: the signature digest
 would pick the winner, and bans by the member's deputies would be dropped half
 the time.
 
+The web UI (`RoomData::rejoin_member_info`) and the desktop app
+(`outbox::own_record`) follow the same rule, starting from the newer of that
+record and the one they cache. They re-sign only to add the key or to seal a
+public nickname in a room that is now private.
+
 This is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
 full #304 heal: it only restores the nickname on the rejoin/send path,
 and it diverges from the UI in the private-room-no-secret case — the UI
