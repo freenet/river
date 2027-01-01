@@ -393,6 +393,27 @@ impl Outbox {
         }
     }
 
+    /// What `take_committable` would find ready in `room` once this signature is
+    /// recorded, without recording it (no signal write, so no render).
+    pub fn ready_once_signed(
+        &self,
+        room: &VerifyingKey,
+        id: u64,
+        index: usize,
+        sig: Signature,
+    ) -> Vec<PendingEntry> {
+        let Some(queue) = self.rooms.get(room) else {
+            return Vec::new();
+        };
+        let mut copy = Outbox {
+            rooms: HashMap::from([(*room, queue.clone())]),
+            next_id: self.next_id,
+            sealed_high: HashMap::new(),
+        };
+        copy.record_signature(room, id, index, sig);
+        copy.take_ready_sealed_under(room, None).0
+    }
+
     /// Mark an entry failed. Its signatures are dropped.
     pub fn record_failure(&mut self, room: &VerifyingKey, id: u64, reason: String) {
         if let Some(entry) = self.entry_mut(room, id) {

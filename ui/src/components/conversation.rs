@@ -80,6 +80,7 @@ mod reply_highlight;
 pub(crate) use self::reaction_picker::is_open as reaction_picker_is_open;
 pub(crate) use self::reply_highlight::{jump_to_newcomer_message, PENDING_MESSAGE_JUMP};
 mod seal;
+mod send_ahead;
 use self::failed_send_notice::FailedSendNotice;
 #[cfg(target_arch = "wasm32")]
 use self::history_scroll::{
