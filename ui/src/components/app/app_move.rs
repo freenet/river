@@ -330,12 +330,13 @@ pub(crate) fn path_at(id: &str, search: &str, hash: &str) -> String {
     format!("/v1/contract/web/{id}/{mark}{}{hash}", query.join("&"))
 }
 
+/// The query of this page's URL.
 fn page_search() -> String {
     #[cfg(target_arch = "wasm32")]
-    let search = web_sys::window().and_then(|w| w.location().search().ok());
-    #[cfg(not(target_arch = "wasm32"))]
-    let search: Option<String> = None;
-    search.unwrap_or_default()
+    if let Some(search) = web_sys::window().and_then(|w| w.location().search().ok()) {
+        return search;
+    }
+    String::new()
 }
 
 fn asked_to_look(search: &str) -> bool {
