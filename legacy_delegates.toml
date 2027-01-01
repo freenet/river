@@ -331,3 +331,10 @@ description = "Chat delegate before join events got their own window in the room
 date = "2026-12-27"
 delegate_key = "444be65e715a3e1b334e98b6d6491292dc01f85a2c3f435456f2ecf1dd626898"
 code_hash = "d9f64f34abfa7de96aa0270e6e08c42db1618f65e61fbb09635fd92026913d0b"
+
+[[entry]]
+version = "V44"
+description = "Chat delegate before river-core 0.8.1 (room merge fixes)"
+date = "2026-12-31"
+delegate_key = "586a64181e334b723553fc025298215d91a3446c8da44eed291ec0ff7a80b610"
+code_hash = "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3"

@@ -180,7 +180,7 @@ issuer's depth), newest first within a level. Each ban is judged over the
 bans kept before it, so the kept set does not depend on a ban the cap
 drops. A ban that takes no effect given the kept bans, or repeats a kept
 (issuer, target) pair, only fills the slots left at the end. Under the cap
-the function changes nothing. The cap, cleanup step 0-sig and step 4 read
+it keeps every ban, sorted and once each. The cap, cleanup step 0-sig and step 4 read
 the records known at the start of the pass within the ban evidence depth
 cap (`BansV1::stable_known`). A ban whose issuer sits deeper, present or
 not, takes no effect: step 0-sig drops it on every pass, before the cap or
@@ -194,6 +194,16 @@ them). The UI's Ban gate and `riverctl ban` refuse to sign such a ban
 Within one merge or cleanup each ban signature is verified at most once
 (`ban::signature_memo`): the cap re-judges bans many times, and an
 unmemoized cap at 200 bans costs tens of thousands of checks.
+
+## Ban evidence is judged again after a replacement
+
+Of two evidence records for one member the lower digest wins, so an arriving
+record can replace a held one and change the invite depth of everyone below
+it. `BanEvidenceV1::apply_delta` therefore judges the delta again over the
+result, until no record is replaced or the depth cap's number of passes has
+run. Judging it once, against the records held before, let one direction of an
+exchange drop a member's evidence, and with it the bans they issued, that the
+other direction kept.
 
 ## Summaries carry a rank, with a digest tie-break
 
@@ -225,8 +235,8 @@ an error.
 `verify` accepts states no apply produces (a full-state PUT runs only
 `verify`): duplicate records, records over a cap, blobs for members who left.
 Every apply (an empty delta included) normalizes what is held by the same
-rules arrivals meet, and `post_apply_cleanup` leaves nothing a later apply
-would drop, so every state an apply or merge produces is a fixpoint of
+rules arrivals meet, and `post_apply_cleanup` (which first reduces two records
+for one member to one) leaves nothing a later apply would drop, so every state an apply or merge produces is a fixpoint of
 `merge(S, S)`. Cleanup checks that itself: it runs its pass again on the
 result, up to two extra passes, and stops at the first pass that changes
 nothing (a pass can change what the next decides, for example when the

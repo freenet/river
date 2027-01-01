@@ -4,6 +4,19 @@ All notable changes to riverctl will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.39] - 2026-12-31
+
+### Fixed
+- Two people syncing the same bans in a different order could end with different
+  ban lists until the next sync. Both now keep the same bans at once.
+- Smaller fixes to how a room merges: a room state that lists a member twice no
+  longer costs that member their place, a private room's key version always
+  matches its key records, and an up-to-date peer is no longer sent empty
+  updates after a key change. This changes the room contract, so every room
+  moves to a new contract key: riverctl carries a room over the first time it
+  uses it. Older riverctl versions keep using the old key and do not see what
+  is written after the move, so update.
+
 ## [0.2.38] - 2026-12-27
 
 ### Changed

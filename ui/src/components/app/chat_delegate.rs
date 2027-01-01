@@ -6851,12 +6851,15 @@ mod tests {
     /// Updated for V43 (join events get their own window, river-core 0.7.0 ->
     /// 0.8.0): the delegate links the room-state code that change edits. V43
     /// (`d9f64f34…`) is the outgoing generation.
+    ///
+    /// Updated for V44 (room merge fixes, river-core 0.8.0 -> 0.8.1). V44
+    /// (`c104ed88…`) is the outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "c104ed8884de360f6bd7b511b5d79cb1fb213b473ae7522d181b608fd565c2e3",
+            "230788192e782d29a3e0e48879c7d0d5319f3866da7814d0f1bfe14a5d6da9eb",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"

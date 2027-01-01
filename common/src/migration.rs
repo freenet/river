@@ -156,8 +156,11 @@ mod tests {
         //
         // V43 registers the last generation in which join events shared the
         // message window, before they got one of their own.
-        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 43);
-        assert_eq!(&hasher.finalize().to_hex()[..16], "b555a02bef9de019");
+        //
+        // V44 registers the last generation that judged arriving ban evidence
+        // by the records already held, before a replaced record counted.
+        assert_eq!(LEGACY_ROOM_CONTRACT_CODE_HASHES.len(), 44);
+        assert_eq!(&hasher.finalize().to_hex()[..16], "4eb2a71d465c0b47");
     }
 
     #[test]
