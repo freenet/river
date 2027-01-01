@@ -1291,10 +1291,8 @@ fn single_member_missing_blob_does_not_freeze_room() {
     let (ct_a, n_a, ek_a) = encrypt_secret_for_member(&secret, &alice_vk);
 
     // Owner and Alice have v1 blobs; Bob does NOT (simulates the
-    // partial-distribution case Ivvor hit). current_version=1 is critical
-    // here — `has_complete_distribution` short-circuits to `true` when
-    // current_version == 0, so we need to test at v1+ to exercise the
-    // distribution gate that was previously freezing the room.
+    // partial-distribution case Ivvor hit). The room is at version 1,
+    // as it was when the distribution gate froze it.
     state.secrets = RoomSecretsV1 {
         current_version: 1,
         versions: vec![AuthorizedSecretVersionRecord::new(

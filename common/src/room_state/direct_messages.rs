@@ -1298,6 +1298,10 @@ impl ComposableState for DirectMessagesV1 {
         // makes the choice depend on which envelope a peer saw first, and
         // peers that saw them in different orders would never converge
         // (freenet/river#703).
+        //
+        // Every envelope is checked before any is stored, so a delta refused
+        // for one of them leaves this field as it was.
+        let mut accepted: Vec<&AuthorizedRecipientPurges> = Vec::new();
         for advance in &delta.advanced_purges {
             if advance.state.version == 0 {
                 return Err(format!(
@@ -1340,7 +1344,9 @@ impl ComposableState for DirectMessagesV1 {
                 }
                 continue;
             }
-
+            accepted.push(advance);
+        }
+        for advance in accepted {
             let pos = self
                 .purges
                 .iter()
