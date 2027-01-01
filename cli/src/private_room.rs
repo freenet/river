@@ -231,7 +231,8 @@ pub(crate) use river_core::room_state::member_info::PLACEHOLDER_NICKNAME;
 /// at join time, kept for exactly this case) when present, else the generic
 /// `"Member"` placeholder — the same fallback `ApiClient::build_rejoin_delta`
 /// uses, so the CLI stays self-consistent. (`self_nickname` is `None` only for
-/// a room joined before that field existed, or the room owner.) The CLI deliberately does NOT mirror the UI's deterministic
+/// a room joined before that field existed, or the room owner.) The CLI
+/// deliberately does NOT mirror the UI's deterministic
 /// "hacker-handle" default: that 30x30 word table lives in `ui/src/nickname.rs`
 /// and is not shared via `river-core`, and duplicating it here would be a
 /// drift hazard for no functional benefit.

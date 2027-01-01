@@ -3876,8 +3876,8 @@ impl ApiClient {
     /// (in which case the heal defers rather than leak a plaintext nickname; a
     /// later GET retries once the secret has arrived), the room has no local
     /// credentials, or an active signing-key override selects a different
-    /// identity than the stored one. On the success path the returned state already carries the healed
-    /// `member_info` entry.
+    /// identity than the stored one. On the success path the returned state
+    /// already carries the healed `member_info` entry.
     ///
     /// On error returns `Err(Box::new((state, error)))` — handing the original state back
     /// so the caller can still use it (the heal is best-effort). A network-send
@@ -7206,8 +7206,9 @@ impl ApiClient {
     /// Shared implementation for [`Self::deputize`] / [`Self::revoke_deputy`].
     /// Republishes the caller's own signed `MemberInfo` at `version + 1` with
     /// `target` added (`add = true`) or removed (`add = false`) from the
-    /// `deputies` list, preserving the existing sealed nickname, and sends it as
-    /// a `member_info`-only delta.
+    /// `deputies` list, preserving the existing sealed nickname. The update also
+    /// carries a join event when it would otherwise prune the caller
+    /// ([`own_record_update`]).
     async fn update_own_deputies(
         &self,
         room_owner_key: &VerifyingKey,
@@ -14897,6 +14898,24 @@ mod authorize_send_tests {
                 "set_nickname must not call {write} before the node accepts the change"
             );
         }
+    }
+
+    /// A deputy change keeps a present member in the room, and still reaches
+    /// the record the room kept for a pruned one, who has no rejoin here and
+    /// would be refused by `own_record_update`. Pinned by source, since the
+    /// method needs a node.
+    #[test]
+    fn a_deputy_change_keeps_a_present_member_in_the_room() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        let body: String = method_body(&code, "async fn update_own_deputies(")
+            .expect("update_own_deputies is missing from the scanned source")
+            .split_whitespace()
+            .collect();
+        assert!(body.contains(
+            "ifroom_has_member_key(&room_state,room_owner_key,&self_vk){own_record_update("
+        ));
+        assert!(body.contains("}else{ChatRoomStateV1Delta{member_info:"));
     }
 
     /// An invitee the room already bans is refused at accept, with the
