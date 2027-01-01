@@ -9,6 +9,13 @@ All notable changes to riverctl will be documented in this file.
   deputies, and with them the bans they made, or your nickname. This could
   happen when the room still held your record because of a ban in your part of
   the invite tree.
+- Signing with a key other than the room's stored one (`--signing-key`,
+  `--signing-key-file`) no longer mixes up the two identities: the stored
+  membership and nickname are not used for the other key, including by
+  `identity export`, and `member set-nickname` does not replace the stored
+  nickname.
+- `member set-nickname` saves the new nickname only after the node accepts it,
+  and refuses a key that is not in the room instead of reporting success.
 
 ## [0.2.39] - 2026-12-31
 
