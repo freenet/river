@@ -3056,11 +3056,10 @@ fn a_revoked_grant_of_an_evidence_member_cannot_be_replayed() {
 
 /// Two peers holding different valid evidence records for one id (T invited
 /// by the owner, and a second record for T's key signed by member Y) end with
-/// the same record, the one with the lower digest, whichever merges first,
-/// and the result is a cleanup fixpoint.
+/// the same record, the one nearer the owner, whichever merges first, and the
+/// result is a cleanup fixpoint.
 #[test]
 fn competing_evidence_records_for_one_id_converge() {
-    use river_core::room_state::ban_evidence::evidence_digest;
     let room = Room::new();
     let (d, y, t) = (room.person(), room.person(), room.person());
     let ban = room.ban(&d, &t, 10);
@@ -3073,7 +3072,6 @@ fn competing_evidence_records_for_one_id_converge() {
         },
         &y.sk,
     );
-    let lower = std::cmp::min_by_key(by_owner.clone(), by_y.clone(), evidence_digest);
     // P1 saw T as a member and removed them: it holds the owner's record.
     let p1 = apply_checked(
         &room.modded_state(&[&d, &y, &t], &[&d], vec![]),
@@ -3102,16 +3100,15 @@ fn competing_evidence_records_for_one_id_converge() {
     let a = merge(&p1, &p2, &room.params).unwrap();
     let b = merge(&p2, &p1, &room.params).unwrap();
     let (agreed, _) = gossip_until_equal(&a, &b, &room.params, 3);
-    assert_eq!(record_of(&agreed), Some(lower));
+    assert_eq!(record_of(&agreed), Some(by_owner));
     assert!(!member_ids(&agreed).contains(&t.id));
 }
 
 /// Split delivery with competing evidence records: one peer gets the owner's
 /// record for T, one gets Y's, two get both in either order. After gossip
-/// every peer holds the same state, with the lower-digest record.
+/// every peer holds the same state, with the owner's record.
 #[test]
 fn split_delivery_of_competing_evidence_records_converges() {
-    use river_core::room_state::ban_evidence::evidence_digest;
     let room = Room::new();
     let (d, y, t) = (room.person(), room.person(), room.person());
     let ban = room.ban(&d, &t, 10);
@@ -3124,7 +3121,6 @@ fn split_delivery_of_competing_evidence_records_converges() {
         },
         &y.sk,
     );
-    let lower = std::cmp::min_by_key(by_owner.clone(), by_y.clone(), evidence_digest);
     let base = apply_checked(
         &room.modded_state(&[&d, &y], &[&d], vec![]),
         bans_delta(vec![ban]),
@@ -3159,7 +3155,7 @@ fn split_delivery_of_competing_evidence_records_converges() {
     for p in &peers {
         assert_eq!(ser(p), ser(&peers[0]));
     }
-    assert!(peers[0].ban_evidence.members.contains(&lower));
+    assert!(peers[0].ban_evidence.members.contains(&by_owner));
 }
 
 /// Cleanup keeps `member_info` for every record held as ban evidence (and

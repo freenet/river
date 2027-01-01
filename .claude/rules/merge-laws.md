@@ -180,7 +180,7 @@ issuer's depth), newest first within a level. Each ban is judged over the
 bans kept before it, so the kept set does not depend on a ban the cap
 drops. A ban that takes no effect given the kept bans, or repeats a kept
 (issuer, target) pair, only fills the slots left at the end. Under the cap
-the function changes nothing. The cap, cleanup step 0-sig and step 4 read
+it keeps every ban, sorted and once each. The cap, cleanup step 0-sig and step 4 read
 the records known at the start of the pass within the ban evidence depth
 cap (`BansV1::stable_known`). A ban whose issuer sits deeper, present or
 not, takes no effect: step 0-sig drops it on every pass, before the cap or
@@ -194,6 +194,23 @@ them). The UI's Ban gate and `riverctl ban` refuse to sign such a ban
 Within one merge or cleanup each ban signature is verified at most once
 (`ban::signature_memo`): the cap re-judges bans many times, and an
 unmemoized cap at 200 bans costs tens of thousands of checks.
+
+## Ban evidence keeps the record nearest the owner
+
+A member who left can have two valid invite records. `BanEvidenceV1` keeps the
+one at the least invite depth, then the lower digest, chosen by one walk from
+the owner over the members, the held records and the arriving ones
+(`choose_records`). Depth comes first because the depth cap judges it: a record
+taken only brings members nearer the owner, so choosing among evidence records
+never costs a member their last record within the cap, or the bans they issued. The earlier rule (lowest digest) could
+push others past the cap, and which bans were lost depended on who merged
+first. Peers with the same members and the same `max_members` choose the same
+records. A PRESENT member's own record always wins over evidence for them, even
+when it is deeper: members below them can then pass the cap, and their bans go,
+on every peer alike. Peers that each keep a different record for a present
+member can still choose differently below that member. Taking a shallower record also changes
+the target's ancestors: a ban whose only authority was an inviter on the
+deeper path stops taking effect.
 
 ## Summaries carry a rank, with a digest tie-break
 
@@ -225,8 +242,8 @@ an error.
 `verify` accepts states no apply produces (a full-state PUT runs only
 `verify`): duplicate records, records over a cap, blobs for members who left.
 Every apply (an empty delta included) normalizes what is held by the same
-rules arrivals meet, and `post_apply_cleanup` leaves nothing a later apply
-would drop, so every state an apply or merge produces is a fixpoint of
+rules arrivals meet, and `post_apply_cleanup` (which first reduces two records
+for one member to one) leaves nothing a later apply would drop, so every state an apply or merge produces is a fixpoint of
 `merge(S, S)`. Cleanup checks that itself: it runs its pass again on the
 result, up to two extra passes, and stops at the first pass that changes
 nothing (a pass can change what the next decides, for example when the
