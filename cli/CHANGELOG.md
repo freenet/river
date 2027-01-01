@@ -7,8 +7,9 @@ All notable changes to riverctl will be documented in this file.
 ## [0.2.39] - 2026-12-31
 
 ### Fixed
-- Two people syncing the same bans in a different order could end with different
-  ban lists until the next sync. Both now keep the same bans at once.
+- Where someone had been invited twice, two people syncing the same bans in a
+  different order could end with different ban lists, and a ban could be lost.
+  Both now keep the same bans.
 - Smaller fixes to how a room merges: a room state that lists a member twice no
   longer costs that member their place, a private room's key version always
   matches its key records, and an up-to-date peer is no longer sent empty

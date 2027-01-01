@@ -45,9 +45,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// A 128-bit digest of one ban-evidence record: the first 16 bytes of the
 /// BLAKE3 hash of the record's CBOR encoding (`crate::util::record_digest`).
 /// It is the value of the evidence summary, so anti-entropy sends a record
-/// whenever two peers hold different records for one id, and it orders the
-/// canonical choice between two valid records for one id (the lower digest
-/// wins). 128 bits because a party can choose both records it compares.
+/// whenever two peers hold different records for one id, and it breaks the tie
+/// between two valid records for one id at the same invite depth (the lower
+/// digest wins; see [`BanEvidenceV1::choose_records`]). 128 bits because a party can choose both records it compares.
 /// It serializes as a CBOR byte string (17 bytes), not a 16-element array.
 /// The hash, width, kept bytes and encoding are wire format: pinned by
 /// `evidence_digest_golden_vector`; changing any of them re-keys the contract.
@@ -212,20 +212,15 @@ impl BanEvidenceV1 {
         members: &'a MembersV1,
         owner_id: MemberId,
     ) -> HashMap<MemberId, &'a AuthorizedMember> {
-        Self::lookup_in(self.members.iter(), members, owner_id)
-    }
-
-    /// [`Self::lookup`] with `evidence` as the evidence records.
-    fn lookup_in<'a>(
-        evidence: impl Iterator<Item = &'a AuthorizedMember>,
-        members: &'a MembersV1,
-        owner_id: MemberId,
-    ) -> HashMap<MemberId, &'a AuthorizedMember> {
         #[cfg(test)]
         tests::LOOKUP_CALLS.with(|c| c.set(c.get() + 1));
         let mut map = members.members_by_member_id();
         let mut invited: HashMap<MemberId, Vec<&'a AuthorizedMember>> = HashMap::new();
-        for m in evidence.filter(|m| !map.contains_key(&m.member.id())) {
+        for m in self
+            .members
+            .iter()
+            .filter(|m| !map.contains_key(&m.member.id()))
+        {
             invited.entry(m.member.invited_by).or_default().push(m);
         }
         // Seeded in stored order, not map order, so the walk (and with it the
@@ -245,6 +240,100 @@ impl BanEvidenceV1 {
             }
         }
         map
+    }
+
+    /// The evidence record to keep for each id, out of those held and those
+    /// `arriving`: the one at the least invite depth, then the one with the
+    /// lower digest, as for member records (`MembersV1::resolve_records`).
+    ///
+    /// One breadth-first walk from the owner, through the present members and
+    /// both sets of records, at most `depth_cap` invites deep. Depth comes
+    /// first because that is what the cap judges: a record taken here only
+    /// ever brings a member, and everyone below them, nearer the owner, so a
+    /// member with any record within the cap keeps one and the bans they
+    /// issued stay. Choosing by digest alone could push others past the cap,
+    /// and then which bans were lost depended on which peer merged first.
+    ///
+    /// Two peers with the same members and the same cap therefore choose the
+    /// same records from the same union, and a member's (depth, digest) only
+    /// falls from merge to merge. Peers that hold different records for a
+    /// PRESENT member (each keeps its own) can still choose differently below
+    /// that member.
+    ///
+    /// An arriving record's signature is checked against the key the walk
+    /// settled for its inviter, once. One that fails is skipped and the next
+    /// one competes. Held records were checked when they arrived.
+    fn choose_records(
+        &self,
+        arriving: &[&AuthorizedMember],
+        present: &HashMap<MemberId, &AuthorizedMember>,
+        parameters: &ChatRoomParametersV1,
+        depth_cap: usize,
+    ) -> BTreeMap<MemberId, AuthorizedMember> {
+        struct Candidate<'a> {
+            digest: EvidenceDigest,
+            held: bool,
+            record: &'a AuthorizedMember,
+        }
+        let owner_id = parameters.owner_id();
+        let mut members_by_inviter: HashMap<MemberId, Vec<&AuthorizedMember>> = HashMap::new();
+        for m in present.values() {
+            members_by_inviter
+                .entry(m.member.invited_by)
+                .or_default()
+                .push(m);
+        }
+        let mut by_inviter: HashMap<MemberId, Vec<Candidate>> = HashMap::new();
+        let held = self
+            .members
+            .iter()
+            .filter(|m| !present.contains_key(&m.member.id()))
+            .map(|m| (m, true));
+        for (record, held) in held.chain(arriving.iter().map(|m| (*m, false))) {
+            by_inviter
+                .entry(record.member.invited_by)
+                .or_default()
+                .push(Candidate {
+                    digest: evidence_digest(record),
+                    held,
+                    record,
+                });
+        }
+        let mut chosen = BTreeMap::new();
+        let mut settled = HashSet::from([owner_id]);
+        let mut frontier = vec![(owner_id, parameters.owner)];
+        for _ in 0..depth_cap {
+            let mut next = Vec::new();
+            let mut level: Vec<(Candidate, VerifyingKey)> = Vec::new();
+            for (inviter, key) in frontier {
+                for m in members_by_inviter.remove(&inviter).unwrap_or_default() {
+                    if settled.insert(m.member.id()) {
+                        next.push((m.member.id(), m.member.member_vk));
+                    }
+                }
+                let invited = by_inviter.remove(&inviter).unwrap_or_default();
+                level.extend(invited.into_iter().map(|c| (c, key)));
+            }
+            level.sort_by_key(|(c, _)| c.digest);
+            for (c, inviter_key) in level {
+                let id = c.record.member.id();
+                if settled.contains(&id) {
+                    continue;
+                }
+                if !c.held {
+                    #[cfg(test)]
+                    crate::room_state::member::tests::count_invite_signature_check();
+                    if c.record.verify_signature(&inviter_key).is_err() {
+                        continue;
+                    }
+                }
+                settled.insert(id);
+                next.push((id, c.record.member.member_vk));
+                chosen.insert(id, c.record.clone());
+            }
+            frontier = next;
+        }
+        chosen
     }
 
     /// The per-record checks of [`ComposableState::verify`]: no duplicate
@@ -382,7 +471,8 @@ impl ComposableState for BanEvidenceV1 {
     }
 
     /// Adds every incoming record whose invite chain verifies through
-    /// `members`, this field and the delta itself. A record that does not
+    /// `members`, this field and the delta itself, keeping one record per id
+    /// ([`BanEvidenceV1::choose_records`]). A record that does not
     /// verify is skipped, not an error: nothing unverified enters state, and a
     /// sender's evidence can never make the receiver reject the rest of the
     /// merge. Records whose member is (again) in `members` are dropped: a
@@ -462,119 +552,38 @@ impl ComposableState for BanEvidenceV1 {
             });
             let depth_cap =
                 evidence_depth_cap(parent_state.configuration.configuration.max_members);
-            // Lowest digest first, so nothing below depends on the order the
-            // delta lists its records in.
-            let mut delta: Vec<(EvidenceDigest, &AuthorizedMember)> =
-                delta.iter().map(|m| (evidence_digest(m), m)).collect();
-            delta.sort_by_key(|(digest, _)| *digest);
-            // One key per id among the delta's records: a `MemberId` is a
-            // non-cryptographic hash, so a delta can name two keys for one
-            // id. The key of the lowest-digest record is the one `best` below
-            // can store, so records under any other key for that id are left
-            // out before anything reads them: otherwise a child was checked
-            // against one key's record while the other was stored, and the
-            // apply returned a state that failed `verify`. An id this peer
-            // already holds as evidence keeps its held key instead: a record
-            // under another key never replaces a held one, since the held
-            // member's `member_info` and bans were checked against the held
-            // key. The id stays with the record this peer took first, as for
-            // a member record (`MembersV1::resolve_records`). A held record
-            // about to be dropped (its chain no longer within the cap) still
-            // blocks another key for this apply: `member_info` is kept by id,
-            // so replacing it here would recreate the mismatch; the other
-            // key's record is taken on a later round.
-            let mut keys: HashMap<MemberId, VerifyingKey> = self
+            // An id this peer holds as evidence keeps its held key: a
+            // `MemberId` is a non-cryptographic hash, so another key can share
+            // it, and the held member's `member_info` and bans were checked
+            // against the held key. The id stays with the record this peer
+            // took first, as for a member record
+            // (`MembersV1::resolve_records`). A held record about to be
+            // dropped (its chain no longer within the cap) still blocks
+            // another key for this apply, since `member_info` is kept by id;
+            // the other key's record is taken on a later round.
+            let held_keys: HashMap<MemberId, VerifyingKey> = self
                 .members
                 .iter()
                 .map(|m| (m.member.id(), m.member.member_vk))
                 .collect();
-            for (_, m) in &delta {
-                keys.entry(m.member.id()).or_insert(m.member.member_vk);
-            }
-            delta.retain(|(_, m)| keys.get(&m.member.id()) == Some(&m.member.member_vk));
-
-            // A record this delta adds can change the chains the others were
-            // judged by, when it is not the one `combined` holds for its id:
-            // a member replaced by a shallower record brings the members it
-            // invited within the cap. The delta is then judged again over the
-            // result; otherwise a peer holding the deep record skipped what a
-            // peer holding the shallow one kept, and the bans those members
-            // issued were missing for a round of syncing. Each pass settles
-            // the chains one invite deeper, so `depth_cap` passes settle all
-            // of them. Only a replacement starts another pass; a record whose
-            // chain verified is not checked again, and one that fails is
-            // checked again in each pass.
-            let mut held: Vec<&AuthorizedMember> = self.members.iter().collect();
-            let mut changed = false;
-            // Kept across passes: the key of every id is fixed above, so a
-            // link that verified still does, and a record replacing another
-            // on a verified chain has had its own chain verified.
-            let mut verified = HashSet::new();
-            for _ in 0..depth_cap {
-                let mut combined =
-                    Self::lookup_in(held.iter().copied(), &parent_state.members, owner_id);
-                for (_, m) in &delta {
-                    combined.entry(m.member.id()).or_insert(*m);
-                }
-                // A held record competes only while its own chain still
-                // reaches the owner within the cap through the records known
-                // here; one that no longer does (its inviter was removed by
-                // this merge) is replaced by any incoming record that does,
-                // as cleanup would drop it anyway. Otherwise a peer holding
-                // the stale record and a peer holding the resolvable one
-                // ended a merge differently (freenet/river#703).
-                let held_digests: HashMap<MemberId, EvidenceDigest> = held
-                    .iter()
-                    .filter(|m| within_depth(m, &combined, owner_id, depth_cap))
-                    .map(|m| (m.member.id(), evidence_digest(m)))
-                    .collect();
-                // Two valid records for one id resolve the same way on every
-                // peer, whatever order they arrive in: of those whose chains
-                // resolve, the lower digest wins. Per id only the
-                // lowest-digest record that passes the cheap checks is
-                // considered, and only if it would replace what is held, so an
-                // id costs at most one chain check a pass. If it fails, a peer
-                // holding a valid record offers it on the next sync.
-                let mut best: BTreeMap<MemberId, &AuthorizedMember> = BTreeMap::new();
-                for (digest, m) in &delta {
+            let arriving: Vec<&AuthorizedMember> = delta
+                .iter()
+                .filter(|m| {
                     let id = m.member.id();
-                    if id == owner_id
-                        || best.contains_key(&id)
-                        || !referenced.contains(&id)
-                        || present.contains_key(&id)
-                        || held_digests.get(&id).is_some_and(|h| h <= digest)
-                        || !within_depth(m, &combined, owner_id, depth_cap)
-                    {
-                        continue;
-                    }
-                    best.insert(id, m);
-                }
-                let mut failed = HashSet::new();
-                best.retain(|_, m| {
-                    MembersV1::verify_invite_chain_memo(
-                        m,
-                        parameters,
-                        &combined,
-                        &mut verified,
-                        Some(&mut failed),
-                    )
-                    .is_ok()
-                });
-                if best.is_empty() {
-                    break;
-                }
-                changed = true;
-                let replaced = best.iter().any(|(id, m)| combined.get(id) != Some(m));
-                held.retain(|m| !best.contains_key(&m.member.id()));
-                held.extend(best.values());
-                verified.extend(best.into_values());
-                if !replaced {
-                    break;
-                }
-            }
-            if changed {
-                let members = held.into_iter().cloned().collect();
-                self.members = members;
+                    id != owner_id
+                        && referenced.contains(&id)
+                        && !present.contains_key(&id)
+                        && held_keys.get(&id).is_none_or(|k| *k == m.member.member_vk)
+                        && !held_records.contains(&(id, evidence_digest(m)))
+                })
+                .collect();
+            if !arriving.is_empty() {
+                let chosen = self.choose_records(&arriving, &present, parameters, depth_cap);
+                // A held record the walk does not reach is left for cleanup to
+                // drop, so it still blocks another key (above).
+                self.members
+                    .retain(|m| !chosen.contains_key(&m.member.id()));
+                self.members.extend(chosen.into_values());
             }
         }
         self.members
@@ -633,69 +642,65 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// `apply_delta` with every record's full chain walked (no memo): the
-    /// same filters, the same canonical choice per id and the same passes.
-    fn apply_walking_every_chain(
-        evidence: &mut BanEvidenceV1,
+    /// What `apply_delta` should keep, worked out without its walk: relax
+    /// each id's (invite depth, digest) over every record until none changes.
+    fn apply_by_relaxing(
+        held: &[AuthorizedMember],
         parent_state: &ChatRoomStateV1,
         parameters: &ChatRoomParametersV1,
-        delta: &[AuthorizedMember],
-        eligible: impl Fn(&AuthorizedMember, &HashMap<MemberId, &AuthorizedMember>) -> bool,
-    ) {
+        arriving: &[AuthorizedMember],
+    ) -> BanEvidenceV1 {
         let owner_id = parameters.owner_id();
         let present = parent_state.members.members_by_member_id();
         let cap = evidence_depth_cap(parent_state.configuration.configuration.max_members);
-        let mut delta = delta.to_vec();
-        delta.sort_by_key(evidence_digest);
-        for _ in 0..cap {
-            let held_before = evidence.clone();
-            let mut combined = held_before.lookup(&parent_state.members, owner_id);
-            for m in &delta {
-                combined.entry(m.member.id()).or_insert(m);
+        let mut keys = HashMap::from([(owner_id, parameters.owner)]);
+        let mut records: Vec<&AuthorizedMember> = present.values().copied().collect();
+        records.extend(held.iter().chain(arriving));
+        keys.extend(records.iter().map(|m| (m.member.id(), m.member.member_vk)));
+        records.retain(|m| {
+            let id = m.member.id();
+            if let Some(p) = present.get(&id) {
+                return p == m;
             }
-            // Per id, the lowest-digest eligible record, if it is lower than
-            // the held one (a held record whose chain no longer resolves
-            // within the cap does not count); then a full walk of its chain.
-            let held: HashMap<MemberId, EvidenceDigest> = held_before
-                .members
-                .iter()
-                .filter(|m| within_depth(m, &combined, owner_id, cap))
-                .map(|m| (m.member.id(), evidence_digest(m)))
-                .collect();
-            let mut best: BTreeMap<MemberId, (EvidenceDigest, &AuthorizedMember)> = BTreeMap::new();
-            for m in &delta {
-                let id = m.member.id();
-                if id == owner_id || !eligible(m, &combined) || present.contains_key(&id) {
-                    continue;
-                }
-                let digest = evidence_digest(m);
-                if held.get(&id).is_some_and(|h| *h <= digest) {
-                    continue;
-                }
-                if best.get(&id).is_none_or(|(d, _)| digest < *d) {
-                    best.insert(id, (digest, m));
-                }
-            }
-            let mut again = false;
-            for (id, (_, m)) in best {
-                if parent_state
-                    .members
-                    .get_invite_chain_with_lookup(m, parameters, &combined)
-                    .is_ok()
+            let signed = || {
+                keys.get(&m.member.invited_by)
+                    .is_some_and(|k| m.verify_signature(k).is_ok())
+            };
+            held.contains(m) || signed()
+        });
+        let mut best: BTreeMap<MemberId, (usize, EvidenceDigest, &AuthorizedMember)> =
+            BTreeMap::new();
+        loop {
+            let mut changed = false;
+            for m in &records {
+                let inviter = m.member.invited_by;
+                let depth = match best.get(&inviter) {
+                    _ if inviter == owner_id => 1,
+                    Some((d, _, _)) => d + 1,
+                    None => continue,
+                };
+                let rank = (depth, evidence_digest(m));
+                if depth <= cap
+                    && best
+                        .get(&m.member.id())
+                        .is_none_or(|(d, digest, _)| rank < (*d, *digest))
                 {
-                    again |= combined.get(&id) != Some(&m);
-                    evidence.members.retain(|e| e.member.id() != id);
-                    evidence.members.push(m.clone());
+                    best.insert(m.member.id(), (rank.0, rank.1, m));
+                    changed = true;
                 }
             }
-            if !again {
+            if !changed {
                 break;
             }
         }
-        evidence
-            .members
-            .retain(|m| !present.contains_key(&m.member.id()));
-        evidence.members.sort_by_key(|m| m.member.id());
+        // A held record no chain reaches stays until cleanup.
+        let mut kept: BTreeMap<MemberId, AuthorizedMember> =
+            held.iter().map(|m| (m.member.id(), m.clone())).collect();
+        kept.extend(best.into_iter().map(|(id, (_, _, m))| (id, m.clone())));
+        kept.retain(|id, _| !present.contains_key(id));
+        BanEvidenceV1 {
+            members: kept.into_values().collect(),
+        }
     }
 
     fn state_with(
@@ -835,12 +840,13 @@ pub(crate) mod tests {
         assert!(rejected > 100, "only {rejected} rejected");
     }
 
-    /// The memoized `apply_delta` keeps exactly the records the full walk
-    /// kept that a stored ban references, with records split at random
-    /// between `members`, held evidence and the delta, the delta in shuffled
-    /// and reversed order.
+    /// `apply_delta` keeps for each id the record at the least invite depth,
+    /// then the lower digest, among those whose chain verifies, whatever order
+    /// the delta lists them in: on random trees with one defect, split at
+    /// random between `members`, held evidence and the delta, some ids with a
+    /// second record.
     #[test]
-    fn apply_delta_matches_walking_every_chain() {
+    fn apply_delta_keeps_the_least_deep_record() {
         use rand::{Rng, SeedableRng};
         let mut kept_some = 0;
         let mut dropped_some = 0;
@@ -866,6 +872,9 @@ pub(crate) mod tests {
                     _ => delta.push(r),
                 }
             }
+            // Evidence holds one record per id (`verify`).
+            let mut ids = HashSet::new();
+            held.retain(|m| ids.insert(m.member.id()));
             let mut parent_state = state_with(&owner_sk, 10, present);
             // Bans name a random subset of the delta (and so their ancestors).
             let owner_id = parameters.owner_id();
@@ -895,22 +904,12 @@ pub(crate) mod tests {
             let mut reversed = delta.clone();
             reversed.reverse();
             for delta in [delta, reversed] {
-                let mut expected = BanEvidenceV1 {
-                    members: held.clone(),
-                };
-                // The full walk, filtered as the apply filters: records a ban
-                // references, within the depth cap.
-                let cap = evidence_depth_cap(parent_state.configuration.configuration.max_members);
-                apply_walking_every_chain(
-                    &mut expected,
-                    &parent_state,
-                    &parameters,
-                    &delta,
-                    |m, combined| {
-                        referenced.contains(&m.member.id())
-                            && within_depth(m, combined, owner_id, cap)
-                    },
-                );
+                let arriving: Vec<AuthorizedMember> = delta
+                    .iter()
+                    .filter(|m| referenced.contains(&m.member.id()))
+                    .cloned()
+                    .collect();
+                let expected = apply_by_relaxing(&held, &parent_state, &parameters, &arriving);
                 let mut actual = BanEvidenceV1 {
                     members: held.clone(),
                 };
@@ -1148,168 +1147,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two rooms whose ban evidence holds different records for `a` and `b`.
-    /// Both hold a ban naming each, by a member with no authority over them.
-    struct Rivals {
-        parameters: ChatRoomParametersV1,
-        /// owner -> d1 -> d2 -> d3 -> a, and d3 -> b, all at the depth cap.
-        deep: ChatRoomStateV1,
-        /// owner -> a -> b -> c, and a ban by c.
-        shallow: ChatRoomStateV1,
-        c: MemberId,
-    }
-
-    /// The shallow record of `a` and of `b` has the lower digest, so it is the
-    /// one both rooms end with. Behind the deep record of `b`, c is too deep.
-    fn rivals() -> Rivals {
-        let owner_sk = SigningKey::generate(&mut OsRng);
-        let owner_id: MemberId = owner_sk.verifying_key().into();
-        let parameters = ChatRoomParametersV1 {
-            owner: owner_sk.verifying_key(),
-        };
-        let record = |inviter: MemberId, sk: &SigningKey, by: &SigningKey| {
-            AuthorizedMember::new(
-                Member {
-                    owner_member_id: owner_id,
-                    invited_by: inviter,
-                    member_vk: sk.verifying_key(),
-                },
-                by,
-            )
-        };
-        let invite = |inviter: MemberId, by: &SigningKey| {
-            let sk = SigningKey::generate(&mut OsRng);
-            (record(inviter, &sk, by), sk)
-        };
-        // A new member with a record under each inviter, the second of them
-        // with the lower digest.
-        let invite_twice = |deep: (MemberId, &SigningKey), shallow: (MemberId, &SigningKey)| loop {
-            let (d, sk) = invite(deep.0, deep.1);
-            let s = record(shallow.0, &sk, shallow.1);
-            if evidence_digest(&s) < evidence_digest(&d) {
-                break (d, s, sk);
-            }
-        };
-        let (d1, d1_sk) = invite(owner_id, &owner_sk);
-        let (d2, d2_sk) = invite(d1.member.id(), &d1_sk);
-        let (d3, d3_sk) = invite(d2.member.id(), &d2_sk);
-        let d3_id = d3.member.id();
-        let (a_deep, a_shallow, a_sk) = invite_twice((d3_id, &d3_sk), (owner_id, &owner_sk));
-        let a = a_deep.member.id();
-        let (b_deep, b_shallow, b_sk) = invite_twice((d3_id, &d3_sk), (a, &a_sk));
-        let b = b_deep.member.id();
-        let (c_record, c_sk) = invite(b, &b_sk);
-        let c = c_record.member.id();
-
-        let (x, x_sk) = invite(owner_id, &owner_sk);
-        let ban = |by: &SigningKey, target: MemberId| {
-            AuthorizedUserBan::new(
-                UserBan {
-                    owner_member_id: owner_id,
-                    banned_at: std::time::SystemTime::UNIX_EPOCH.into(),
-                    banned_user: target,
-                },
-                by.verifying_key().into(),
-                by,
-            )
-        };
-        let mut base = state_with(&owner_sk, 10, vec![x]);
-        base.bans = BansV1(vec![ban(&x_sk, a), ban(&x_sk, b)]);
-        base.recent_messages.messages = vec![crate::room_state::message::AuthorizedMessageV1::new(
-            crate::room_state::message::MessageV1 {
-                room_owner: owner_id,
-                author: x_sk.verifying_key().into(),
-                time: std::time::SystemTime::UNIX_EPOCH.into(),
-                content: crate::room_state::message::RoomMessageBody::public("hi".to_string()),
-            },
-            &x_sk,
-        )];
-        let mut deep = base.clone();
-        deep.ban_evidence.members = vec![d1, d2, d3, a_deep, b_deep];
-        let mut shallow = base;
-        shallow.ban_evidence.members = vec![a_shallow, b_shallow, c_record];
-        let absent: MemberId = SigningKey::generate(&mut OsRng).verifying_key().into();
-        shallow.bans.0.push(ban(&c_sk, absent));
-        let normal = |s: &ChatRoomStateV1| {
-            let n = s.normalized(&parameters).unwrap();
-            n.verify(&n, &parameters).unwrap();
-            assert_eq!(n.ban_evidence.members.len(), s.ban_evidence.members.len());
-            assert_eq!(n.bans.0.len(), s.bans.0.len());
-            n
-        };
-        let (deep, shallow) = (normal(&deep), normal(&shallow));
-        Rivals {
-            parameters,
-            deep,
-            shallow,
-            c,
-        }
-    }
-
-    /// A record that replaces a held one decides the depth of the records
-    /// below it in the same delta, and so on down the chain (here a, then b,
-    /// then c): both directions of one exchange keep c's record and its ban.
-    #[test]
-    fn records_below_a_replaced_record_are_judged_by_the_new_one() {
-        for _ in 0..10 {
-            let r = rivals();
-            let merge = |a: &ChatRoomStateV1, b: &ChatRoomStateV1| {
-                let mut m = a.clone();
-                m.merge_from(&r.parameters, b).unwrap();
-                m
-            };
-            let (one, two) = (merge(&r.deep, &r.shallow), merge(&r.shallow, &r.deep));
-            for m in [&one, &two] {
-                assert!(m.bans.0.iter().any(|b| b.banned_by == r.c), "c's ban");
-            }
-            assert_eq!(one, two);
-            assert_eq!(one.ban_evidence, r.shallow.ban_evidence);
-        }
-    }
-
-    /// What one delta adds does not depend on the order of its records, also
-    /// when it holds two for one id.
-    #[test]
-    fn the_order_of_records_in_a_delta_does_not_matter() {
-        let r = rivals();
-        let mut parent = r.shallow.clone();
-        parent.ban_evidence = BanEvidenceV1::default();
-        let mut delta = r.deep.ban_evidence.members.clone();
-        delta.extend(r.shallow.ban_evidence.members.iter().cloned());
-        let mut results = Vec::new();
-        for _ in 0..2 {
-            for _ in 0..delta.len() {
-                delta.rotate_left(1);
-                let mut e = BanEvidenceV1::default();
-                e.apply_delta(&parent, &r.parameters, &Some(delta.clone()))
-                    .unwrap();
-                assert!(e.members.iter().any(|m| m.member.id() == r.c));
-                results.push(e);
-            }
-            delta.reverse();
-        }
-        assert!(results.windows(2).all(|w| w[0] == w[1]));
-    }
-
-    /// Judging a delta again after a replacement walks no verified chain
-    /// again. A record replacing a held one has its own chain walked in full,
-    /// so a costs one check, b two (itself and a) and c one.
-    #[test]
-    fn judging_a_delta_again_repeats_no_verified_chain() {
-        let r = rivals();
-        let mut evidence = r.deep.ban_evidence.clone();
-        let before = invite_signature_checks();
-        evidence
-            .apply_delta(
-                &r.shallow,
-                &r.parameters,
-                &Some(r.shallow.ban_evidence.members.clone()),
-            )
-            .unwrap();
-        assert_eq!(invite_signature_checks() - before, 4);
-        assert!(evidence.members.iter().any(|m| m.member.id() == r.c));
-    }
-
     /// Records no stored ban references are dropped before any chain is
     /// checked: a delta of 500 of them costs no signature checks, and the one
     /// referenced chain in it (at the depth cap) costs one check per link.
@@ -1410,10 +1247,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Many distinct records for one referenced id cost one chain check,
-    /// whether or not it verifies.
+    /// Many records for one referenced id cost one signature check each (the
+    /// delta bound limits how many there are), and forged ones do not hide a
+    /// valid one.
     #[test]
-    fn repeated_records_for_one_id_cost_one_check() {
+    fn repeated_records_for_one_id_cost_one_check_each() {
         let owner_sk = SigningKey::generate(&mut OsRng);
         let owner_id: MemberId = owner_sk.verifying_key().into();
         let parameters = ChatRoomParametersV1 {
@@ -1441,10 +1279,18 @@ pub(crate) mod tests {
         let mut evidence = BanEvidenceV1::default();
         let before = invite_signature_checks();
         evidence
-            .apply_delta(&parent_state, &parameters, &Some(bad))
+            .apply_delta(&parent_state, &parameters, &Some(bad.clone()))
             .unwrap();
-        assert_eq!(invite_signature_checks() - before, 1);
+        assert_eq!(invite_signature_checks() - before, 100);
         assert!(evidence.members.is_empty());
+
+        let good = AuthorizedMember::new(member, &owner_sk);
+        let mut delta = bad;
+        delta.push(good.clone());
+        evidence
+            .apply_delta(&parent_state, &parameters, &Some(delta))
+            .unwrap();
+        assert_eq!(evidence.members, vec![good]);
     }
 
     /// The bound saturates rather than wrapping at a huge `max_user_bans`, so
@@ -1508,11 +1354,10 @@ pub(crate) mod tests {
             .expect("re-delivered records must not count toward the bound");
     }
 
-    /// Records whose chains all run through one record that fails are
-    /// checked once each, and the failing record once: a failed walk is
-    /// remembered.
+    /// Records whose chains all run through one record that fails are never
+    /// reached, so only the failing record costs a check.
     #[test]
-    fn a_failing_shared_ancestor_is_checked_once() {
+    fn records_below_a_failing_one_cost_no_checks() {
         let owner_sk = SigningKey::generate(&mut OsRng);
         let owner_id: MemberId = owner_sk.verifying_key().into();
         let parameters = ChatRoomParametersV1 {
@@ -1535,7 +1380,7 @@ pub(crate) mod tests {
         evidence
             .apply_delta(&parent_state, &parameters, &Some(delta))
             .unwrap();
-        assert_eq!(invite_signature_checks() - before, n + 1);
+        assert_eq!(invite_signature_checks() - before, 1);
         assert!(evidence.members.is_empty());
     }
 

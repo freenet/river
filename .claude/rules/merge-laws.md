@@ -195,15 +195,20 @@ Within one merge or cleanup each ban signature is verified at most once
 (`ban::signature_memo`): the cap re-judges bans many times, and an
 unmemoized cap at 200 bans costs tens of thousands of checks.
 
-## Ban evidence is judged again after a replacement
+## Ban evidence keeps the record nearest the owner
 
-Of two evidence records for one member the lower digest wins, so an arriving
-record can replace a held one and change the invite depth of everyone below
-it. `BanEvidenceV1::apply_delta` therefore judges the delta again over the
-result, until no record is replaced or the depth cap's number of passes has
-run. Judging it once, against the records held before, let one direction of an
-exchange drop a member's evidence, and with it the bans they issued, that the
-other direction kept.
+A member who left can have two valid invite records. `BanEvidenceV1` keeps the
+one at the least invite depth, then the lower digest, chosen by one walk from
+the owner over the members, the held records and the arriving ones
+(`choose_records`). Depth comes first because the depth cap judges it: a record
+taken only brings members nearer the owner, so nobody who has a record within
+the cap loses it, and their bans stay. The earlier rule (lowest digest) could
+push others past the cap, and which bans were lost depended on who merged
+first. Peers with the same members and the same `max_members` choose the same
+records. Peers that each keep a different record for a PRESENT member can still
+choose differently below that member. Taking a shallower record also changes
+the target's ancestors: a ban whose only authority was an inviter on the
+deeper path stops taking effect.
 
 ## Summaries carry a rank, with a digest tie-break
 
