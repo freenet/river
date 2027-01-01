@@ -343,22 +343,6 @@ fn status_rearms_auto_prompt(status: NotificationStatus, rearms_used: usize) -> 
     matches!(status, NotificationStatus::Undecided) && rearms_used < MAX_ENABLE_PROMPT_REARMS
 }
 
-/// Whether River is running framed rather than as a top-level page. This
-/// detects framing in general (`window.parent !== window`); River only ever
-/// runs top-level (dev / `no-sync`) or inside the gateway's sandboxed iframe
-/// (opaque origin, no Notifications API), so "framed" reliably means "in the
-/// gateway shell" in practice. In the gateway `window.parent` is the shell page
-/// — a different window; served directly, `window.parent === window`.
-fn is_in_shell_iframe() -> bool {
-    let Some(window) = web_sys::window() else {
-        return false;
-    };
-    match window.parent() {
-        Ok(Some(parent)) => !js_sys::Object::is(parent.as_ref(), window.as_ref()),
-        _ => false,
-    }
-}
-
 /// Post a `__freenet_shell__` message to the parent shell page. Target origin
 /// `"*"` because the shell's origin can't be named from here; the shell gates
 /// on `event.source` being its own iframe.
@@ -415,7 +399,7 @@ fn request_enable_via_shell() {
 /// (every write goes through `defer`), so calling it directly from an `onclick`
 /// is signal-safe.
 pub fn request_enable_now() {
-    if is_in_shell_iframe() {
+    if crate::util::is_framed() {
         // Leave the automatic latch SET: the shell is being asked right now, and
         // its `notification_status` reply is what re-arms it.
         ENABLE_PROMPT_SENT.store(true, Ordering::SeqCst);
@@ -486,7 +470,7 @@ pub fn current_notification_status() -> Option<NotificationStatus> {
     // re-renders when a permission request completes. `try_read`, not `read`,
     // because a concurrent write would otherwise panic (dioxus-signal-safety).
     let stored = NOTIFICATION_STATUS.try_read().ok().and_then(|s| *s);
-    let framed = is_in_shell_iframe();
+    let framed = crate::util::is_framed();
     resolve_status(framed, stored, (!framed).then(read_browser_permission))
 }
 
@@ -562,7 +546,7 @@ fn post_notification_to_shell(room_key: VerifyingKey, room_name: &str, body: &st
 /// Accepts messages only from the parent shell window and validates the payload
 /// defensively.
 pub fn install_shell_notification_listener() {
-    if !is_in_shell_iframe() {
+    if !crate::util::is_framed() {
         return;
     }
     if CLICK_LISTENER_INSTALLED.swap(true, Ordering::SeqCst) {
@@ -656,7 +640,7 @@ pub fn install_shell_notification_listener() {
 pub fn request_permission_on_first_message() {
     // In the gateway iframe we can't use the Notifications API directly; ask the
     // shell (real origin) to offer notifications via its affordance instead.
-    if is_in_shell_iframe() {
+    if crate::util::is_framed() {
         request_enable_via_shell();
         return;
     }
@@ -743,7 +727,7 @@ pub fn show_notification(
 ) {
     // Gateway iframe: hand the notification to the shell (real origin) over the
     // postMessage bridge — the sandboxed iframe can't use the Notifications API.
-    if is_in_shell_iframe() {
+    if crate::util::is_framed() {
         let body = notification_body(sender_name, message_preview);
         post_notification_to_shell(room_key, room_name, &body);
         return;
