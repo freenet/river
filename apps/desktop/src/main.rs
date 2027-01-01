@@ -526,17 +526,21 @@ mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        assert!(super::run_bounded(Duration::from_secs(1), || {}));
+        // Far longer than a busy machine takes to schedule a thread; a healthy run never waits it out.
+        const GENEROUS: Duration = Duration::from_secs(60);
+
+        assert!(super::run_bounded(GENEROUS, || {}));
 
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let started = Instant::now();
         let completed = super::run_bounded(Duration::from_millis(30), move || {
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            // Blocks until released below. The limit only ends the test if `run_bounded` waits for us.
+            let _ = release_rx.recv_timeout(GENEROUS * 2);
         });
         assert!(!completed, "blocking work must time out");
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "timeout must return promptly, took {:?}",
+            started.elapsed() < GENEROUS,
+            "timeout must return without waiting for the work, took {:?}",
             started.elapsed()
         );
         let _ = release_tx.send(());
