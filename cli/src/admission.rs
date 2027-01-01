@@ -280,6 +280,16 @@ pub fn build_join(
         }
         AdmissionRequirements::Open { pow: Some(p), .. } => p,
     };
+    // The room's limits, before the proof: it can take minutes, and the room
+    // drops an oversized message, and a nickname over its fixed ceiling,
+    // without a word.
+    crate::api::nickname_edit_refusal(room_state, options.nickname)
+        .map_err(|e| anyhow!("{e} Join with a shorter --nickname."))?;
+    let content = crate::private_room::guard_message_size(
+        room_state,
+        RoomMessageBody::public(options.text.to_string()),
+    )
+    .map_err(|e| anyhow!("{e} Join with a shorter --message."))?;
     let held = room_state
         .provisional
         .entries
@@ -337,7 +347,7 @@ pub fn build_join(
         MessageV1 {
             room_owner: MemberId::from(owner_key),
             author: id,
-            content: RoomMessageBody::public(options.text.to_string()),
+            content,
             time: message_time.into(),
         },
         signing_key,
@@ -934,6 +944,20 @@ mod tests {
             river_core::pq_kem::published_kem_public_key(&k).as_deref(),
             "the join publishes the post-quantum key"
         );
+        // An open member is in the room too: a record of theirs without the
+        // key is upgraded when they read it.
+        let mut keyless = state.clone();
+        let held = &mut keyless.member_info.member_info[0];
+        held.member_info.kem_public_key = None;
+        *held = AuthorizedMemberInfo::new_with_member_key(held.member_info.clone(), &k);
+        assert!(crate::private_room::build_member_info_heal(
+            &keyless,
+            &k,
+            &params.owner,
+            &Default::default(),
+            None,
+        )
+        .is_some());
         // The room holds the entry: a send attaches nothing.
         let now = SystemTime::now();
         assert!(
@@ -978,6 +1002,54 @@ mod tests {
         .expect("invite only")
         .to_string();
         assert!(err.contains("invitation"), "{err}");
+    }
+
+    /// A nickname or message over the room's limits is refused before any
+    /// proof of work, with the real reason; at the limit both are accepted.
+    #[test]
+    fn a_join_over_the_rooms_limits_is_refused_before_the_proof() {
+        let (mut state, params, _owner) = open_room(6);
+        let config = &mut state.configuration.configuration;
+        config.max_nickname_size = 12;
+        // The room measures the encoded message: 30 bytes of text and 8 around it.
+        config.max_message_size = 38;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(Some(dir.path().to_str().unwrap())).unwrap();
+        let k = SigningKey::from_bytes(&[8; 32]);
+        // A proof nobody solves in a second, so that a refusal that came after
+        // it would reach the progress report.
+        let mut hard = state.clone();
+        let policy = hard.configuration.configuration.public_admission.as_mut();
+        policy.unwrap().pow.as_mut().unwrap().difficulty_bits = MAX_DIFFICULTY_BITS;
+        let join = |state: &ChatRoomStateV1, nickname: &str, text: &str| {
+            build_join(
+                &storage,
+                state,
+                &params.owner,
+                &k,
+                &JoinOptions {
+                    nickname,
+                    text,
+                    extra_bits: 0,
+                    threads: 1,
+                },
+                |_, _| panic!("solving the proof of work"),
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        let (name, text) = ("n".repeat(12), "m".repeat(30));
+        assert_eq!(join(&state, &name, &text), Ok(()));
+        let err = join(&hard, &"n".repeat(13), &text).unwrap_err();
+        assert!(
+            err.contains("13 bytes") && err.contains("at most 12"),
+            "{err}"
+        );
+        let err = join(&hard, &name, &"m".repeat(31)).unwrap_err();
+        assert!(
+            err.contains("39 encoded bytes") && err.contains("of 38 bytes"),
+            "{err}"
+        );
     }
 
     #[test]
