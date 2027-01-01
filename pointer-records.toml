@@ -74,9 +74,9 @@ wasm_path = "ui/public/contracts/room_contract.wasm"
 # (author_verifying_key ‖ app_id); recorded here so a human can check it and
 # so the gate can catch a derivation that has drifted.
 pointer_key = "Ai4VLoC2jGdhpcB2UU8VPo3efUoxjm1Ju9VKXqRC63Az"
-version = 24
-code_hash = "0b3868a1252af141c39a09928add04923adc00266fce521e5b7e251ed47d1609"
-state = "000000180b3868a1252af141c39a09928add04923adc00266fce521e5b7e251ed47d1609a1127986a63aba96338683800dd7ff7e9a4b8ae1d7f6c9ae0d1a0e907759b6a4e6664c6e2be9310ab35a8cee6e071eaacf8872e063e15da98046404bf0205604"
+version = 25
+code_hash = "8f3e4594c89b2966f0dfb865fedf06b2d9649f379f7691ccde5dbb726e16f88c"
+state = "000000198f3e4594c89b2966f0dfb865fedf06b2d9649f379f7691ccde5dbb726e16f88c76a994cae47feb8245127f0141c21e9f5c43b80568f762851deec6afe8ef0fc23898b0aa0599f510a5506bcf62117b3aac8ab0eb160521264249d42a3107c509"
 
 [[record]]
 app_id = "river.chat-delegate"
