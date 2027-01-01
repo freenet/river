@@ -26,6 +26,7 @@ test.describe("Before the app starts", () => {
       await page.goto("/", { waitUntil: "commit" });
       await expect(boot(page)).toBeVisible();
       await expect(boot(page)).toHaveText("Loading River...");
+      await expect(page).toHaveTitle("River");
       await expect(boot(page)).toHaveCSS("background-color", background);
       await expect(boot(page)).toHaveCSS("color", color);
       const viewport = page.viewportSize()!;
@@ -95,6 +96,8 @@ test.describe("A rejected auth token", () => {
     await waitForApp(page);
 
     const reloaded = page.url();
+    // As if the reload had only just happened, however slow this run is.
+    await page.evaluate(() => localStorage.setItem("river_last_auth_reload", String(Date.now())));
     await callRiverTest(page, "rejectAuthToken");
     await expect(pill(page.mainFrame())).toHaveAccessibleName(status("Disconnected"));
     await page.waitForTimeout(1500);

@@ -153,12 +153,13 @@ pub mod control {
         WaitForShell,
         /// River is the top-level page, so it reloads itself.
         ReloadSelf,
-        /// No reload came, or it did not help.
+        /// No reload has come, or it did not help.
         AskForRefresh,
     }
 
     /// `rejections` is [`ConnectionControl::note_auth_rejected`]'s count. A
-    /// second one in the same page means the reload never came.
+    /// second one in the same page means no reload has come yet: it may be
+    /// slow, or the shell may have reached its limit.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // the WASM socket callbacks only
     pub(super) fn auth_rejection_response(framed: bool, rejections: u32) -> AuthResponse {
         match (framed, rejections) {
@@ -929,6 +930,29 @@ mod tests {
                 "{independent} decided outside the dispatcher: {callback}"
             );
         }
+    }
+
+    /// The 4401 close that follows a rejection must not replace its report with
+    /// a bare "Disconnected". No Playwright build runs the synchronizer.
+    #[test]
+    fn a_loss_keeps_the_report_of_an_auth_rejection() {
+        let code =
+            crate::util::source_scan::production_only(include_str!("freenet_synchronizer.rs"));
+        let loss = section(
+            &code,
+            "SynchronizerMessage::ConnectionLost => {",
+            "SynchronizerMessage::ScheduledReconnect",
+        );
+        let guarded = section(
+            loss,
+            "if !connection_control::get().auth_rejected() {",
+            "on_disconnected()",
+        );
+        assert!(
+            guarded.contains("SynchronizerStatus::Disconnected"),
+            "{loss}"
+        );
+        assert_eq!(loss.matches("set_sync_status(").count(), 1, "{loss}");
     }
 
     #[test]

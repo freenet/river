@@ -194,8 +194,8 @@ impl ErrorReport {
         )
     }
 
-    /// The node no longer accepts this page's auth token; a reload is
-    /// scheduled (P14).
+    /// The node no longer accepts this page's auth token; the shell, or River
+    /// itself when it is the top-level page, reloads (P14).
     pub fn auth_expired(detail: impl Into<String>) -> Self {
         Self::new(
             LABEL_REFRESHING,
@@ -204,7 +204,8 @@ impl ErrorReport {
         )
     }
 
-    /// The auth token failed again right after a reload (P15).
+    /// The auth token failed again: no reload has come, or it did not help
+    /// (P15).
     pub fn auth_reload_loop(detail: impl Into<String>) -> Self {
         Self::new(
             LABEL_DISCONNECTED,
