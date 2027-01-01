@@ -97,7 +97,7 @@ excluded)` is the single source of truth for the wraps and v2 blobs the owner
 emits, at room creation, at every rotation and at every back-fill. The UI
 (`RoomData::rotate_secret`, room creation, `generate_missing_member_secrets`),
 the chat delegate (`handle_contract_notification`: a rotation when the member
-set changed, `backfill` when it did not) and riverctl all call it, and its
+set changed or the last rotation is not in the room yet, `backfill` otherwise) and riverctl all call it, and its
 records are deterministic in their inputs, so the UI and the delegate emit
 **byte-identical** records. Convergence depends on this: if two paths drift,
 concurrent rotation produces different records for one (member, version) and
@@ -355,8 +355,10 @@ the UI does — storage waste only.
 
 The CLI persists the member's own nickname in
 `StoredRoomInfo.self_nickname` (set on `accept_invitation`,
-`set_nickname`, and public-room `import_identity`). When a member is
-pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
+`set_nickname`, and public-room `import_identity`). It belongs to the
+stored identity: under a signing-key override for another key it is neither
+used nor written, and the stored membership credentials are not used. When
+a member is pruned for inactivity and later reposts, `ApiClient::build_rejoin_delta`
 re-adds them AND restores this nickname via the free helper
 `rejoin_preferred_nickname` instead of the generic `"Member"`
 placeholder. The helper routes the nickname through
@@ -366,6 +368,15 @@ stored, a private room has no secret (so the plaintext is never leaked),
 OR the stored nickname exceeds the room's current `max_nickname_size`
 (a client rule: riverctl and the UI do not sign a nickname over it; the
 room itself holds nicknames only to a fixed 1000-byte ceiling).
+
+That applies when the room holds no record for the member. A record it kept
+(a stored ban not signed by the owner was issued by, or targets, the member or
+someone below them in the invite tree) wins over the stored nickname:
+`rejoin_member_info` republishes it unchanged, or re-signs it one version up,
+deputies included, when it lacks the post-quantum key or its nickname cannot be
+used. Never sign a different record at the kept version: the signature digest
+would pick the winner, and bans by the member's deputies would be dropped half
+the time.
 
 This is a PARTIAL analog of the UI's `build_member_info_heal`, NOT the
 full #304 heal: it only restores the nickname on the rejoin/send path,
@@ -393,6 +404,10 @@ selection matrix by `rejoin_nickname_tests` in `cli/src/api.rs`.
   such a notification). Keep it that way: carrying that cache forward would
   remove the rotation. A room whose owner uses only riverctl, or never
   updates, rotates only on a ban or a manual rotation.
+- The cache also holds the version the delegate rotated to. Until the room
+  shows it, each notification sends that rotation again. So after a lost
+  UPDATE a removed member can read on only until the rotation sent at a later
+  change of the room lands; the message that triggers it is still readable.
 - Signatures are still Ed25519 only (hybrid signatures are a separate, later
   piece of work, Ian 2026-12-03). A member's KEM key is authenticated by its
   Ed25519-signed `MemberInfo`, so an attacker who can forge Ed25519 at the

@@ -10,8 +10,8 @@
 //! 2. When the runtime delivers an
 //!    [`InboundDelegateMsg::ContractNotification`] for a room we own, we
 //!    deserialize the new state, compare its member set against the cached
-//!    last-seen set, and — if it changed — rotate the secret to `version + 1`
-//!    using the deterministic
+//!    last-seen set, and — if it changed, or the room does not show the last
+//!    rotation yet — rotate the secret to `version + 1` using the deterministic
 //!    [`river_core::key_derivation::derive_room_secret`] helper.
 //!
 //! 3. Rotation produces a [`SecretsDelta`] containing the new
@@ -67,6 +67,19 @@ mod secret_keys {
     pub fn secret(room_owner_vk_b58: &str, version: u32) -> Vec<u8> {
         format!("{SECRET_PREFIX}{room_owner_vk_b58}:{version}").into_bytes()
     }
+}
+
+/// What the last handled notification of a room left behind, stored under
+/// [`secret_keys::member_set`]. Every delegate re-key starts without one (see
+/// `.claude/rules/private-rooms.md`), so its format may change freely with the
+/// code. One that does not decode only causes one extra rotation.
+#[derive(Serialize, Deserialize)]
+struct MemberSetCache {
+    members: std::collections::BTreeSet<MemberId>,
+    /// The secret version the room must show before the rotation for
+    /// `members` counts as done. The update that carries it can be lost
+    /// after this is stored.
+    rotated_to: u32,
 }
 
 /// Helper to derive the b58 form of a `RoomKey` once.
@@ -288,7 +301,9 @@ pub(crate) fn handle_ensure_room_subscription(
 /// If any prerequisite step fails (signing key missing, encode error,
 /// version overflow), we leave the cache untouched so that the next
 /// identical notification retries the rotation rather than silently
-/// declaring "members unchanged" forever.
+/// declaring "members unchanged" forever. The cache also names the version
+/// rotated to, so an update that was built but never reached the room is
+/// sent again until the room shows that version.
 pub(crate) fn handle_contract_notification(
     ctx: &mut impl SecretStore,
     notification: ContractNotification,
@@ -361,7 +376,12 @@ pub(crate) fn handle_contract_notification(
         logging::info("Notification for non-private room — no rotation needed");
         // A stale cache only causes one extra rotation if the room turns
         // private, so a refused write is logged and not an error.
-        if let Err(e) = update_member_set_cache(ctx, &room_b58, &new_state) {
+        if let Err(e) = update_member_set_cache(
+            ctx,
+            &room_b58,
+            &new_state,
+            new_state.secrets.current_version,
+        ) {
             logging::info(&format!("Public room member-set cache not stored: {e:?}"));
         }
         return Ok(vec![]);
@@ -375,7 +395,7 @@ pub(crate) fn handle_contract_notification(
         .map(|m| MemberId::from(&m.member.member_vk))
         .collect();
 
-    let previous_members: Option<std::collections::BTreeSet<MemberId>> = ctx
+    let previous: Option<MemberSetCache> = ctx
         .get_secret(&secret_keys::member_set(&room_b58))
         .and_then(|b| cbor_decode(&b).ok());
 
@@ -384,7 +404,17 @@ pub(crate) fn handle_contract_notification(
     // member who joined before freenet/river#43 does, on their next load)
     // gets their wrap and a v2 blob for every version, without a new
     // version. Decided below, once the owner's key is loaded.
-    let membership_unchanged = previous_members.as_ref() == Some(&current_members);
+    //
+    // The set alone does not show that the last rotation reached the room:
+    // its update can fail after the cache was stored, and a removed member
+    // would then keep reading. Until the room shows the version rotated to,
+    // the rotation is still owed and is built again. That is harmless if the
+    // first one is merely late: its records are deterministic, so the room
+    // already holds the same bytes. It cannot loop on its own, because an
+    // update that fails raises no notification.
+    let nothing_owed = previous.is_some_and(|p| {
+        p.members == current_members && new_state.secrets.current_version >= p.rotated_to
+    });
 
     // ----- From here on every early-return represents a rotation failure;
     // the member-set cache is NOT updated until we've successfully built
@@ -440,7 +470,7 @@ pub(crate) fn handle_contract_notification(
         return Ok(vec![]);
     }
 
-    if membership_unchanged {
+    if nothing_owed {
         return Ok(backfill(&signing_key, &new_state, &room_b58, &notification)
             .into_iter()
             .collect());
@@ -521,10 +551,6 @@ pub(crate) fn handle_contract_notification(
         &std::collections::BTreeSet::new(),
     );
     log_withheld(&room_b58, &distribution);
-    // Touch `previous_members` so the unused-variable lint stays quiet —
-    // the cache is still useful for the early-return "no change → skip"
-    // check above, just not for the per-member decision below.
-    let _ = previous_members;
 
     // Wrap the SecretsDelta in a ChatRoomStateV1Delta serialised with
     // ciborium — the room contract's `update_state` deserialises bytes via
@@ -628,7 +654,7 @@ fn store_rotation_copies(
              not stored ({e:?}); the rotation is still published"
         ));
     }
-    if let Err(e) = update_member_set_cache(ctx, room_b58, new_state) {
+    if let Err(e) = update_member_set_cache(ctx, room_b58, new_state, new_version) {
         warnings.push(format!(
             "WARNING: rotation of room {room_b58} to v{new_version}: member-set cache \
              not stored ({e:?}); the rotation is still published"
@@ -641,24 +667,21 @@ fn update_member_set_cache(
     ctx: &mut impl SecretStore,
     room_b58: &str,
     new_state: &ChatRoomStateV1,
+    rotated_to: u32,
 ) -> Result<(), DelegateError> {
-    let current_members: std::collections::BTreeSet<MemberId> = new_state
+    let members = new_state
         .members
         .members
         .iter()
         .map(|m| MemberId::from(&m.member.member_vk))
         .collect();
-    // CBOR-encoding a `BTreeSet<MemberId>` produces deterministic bytes for
-    // the same set value: BTreeSet iterates in key order, ciborium preserves
-    // that order, and `MemberId` is a fixed 32-byte struct. Even if it
-    // weren't strictly canonical, this cache is **local-only** — it's never
-    // shipped to other peers, only compared bytewise within a single
-    // delegate instance to detect "did the member set change since last
-    // notification?". So the eq-on-bytes check we perform after decoding
-    // (`previous_members.as_ref() == Some(&current_members)`) is safe even
-    // under non-canonical encodings, because we decode before comparing.
-    let b = cbor_encode(&current_members)
-        .map_err(|e| DelegateError::Other(format!("Failed to encode member set: {e}")))?;
+    // Local-only: never shipped to other peers, and decoded before it is
+    // compared, so the encoding need not be canonical.
+    let b = cbor_encode(&MemberSetCache {
+        members,
+        rotated_to,
+    })
+    .map_err(|e| DelegateError::Other(format!("Failed to encode member set: {e}")))?;
     put_secret(
         ctx,
         &secret_keys::member_set(room_b58),

@@ -50,7 +50,8 @@ live in `common/src/room_state/direct_messages.rs`.
   `advance_recipient_purges`, so the UI and riverctl sign byte-identical
   envelopes. It fires only when a recorded token is missing, only for the
   recipient id the token was recorded as, only while that id is a member, at
-  most once per winning version observed (`healed_at`), and never past the
+  most once per winning version observed (`healed_at`; a state older than that
+  one does not fire it either), and never past the
   tombstone cap. `OwnPurges::prune` first drops the record of any recipient
   that is no longer a member (of a state whose configuration the owner
   signed). The envelope carries no room secret; it needs the room's own

@@ -241,8 +241,8 @@ impl BansV1 {
     /// function is what makes them agree by construction. The network-delta
     /// trim uses it too, at the delta's bound.
     ///
-    /// A no-op when the bans fit the cap, so a room under its cap keeps
-    /// every ban. Over the cap, the kept set is chosen greedily over ONE
+    /// A ban held more than once (a whole state can carry one) counts once.
+    /// A room whose bans fit the cap keeps every ban. Over the cap, the kept set is chosen greedily over ONE
     /// fixed order, so it does not depend on any ban the cap rejects:
     ///
     /// - The order (the "authority order"): owner bans first, newest first;
@@ -288,10 +288,11 @@ impl BansV1 {
         member_info: &MemberInfoV1,
         parameters: &ChatRoomParametersV1,
     ) {
+        bans.sort_by_cached_key(|b| (b.ban.banned_at, b.id(), crate::util::record_digest(b)));
+        bans.dedup();
         if bans.len() <= max_bans {
             return;
         }
-        bans.sort_by_cached_key(|b| (b.ban.banned_at, b.id(), crate::util::record_digest(b)));
         // The DM apply's enforced-ban set and cleanup step 0-cap run this on
         // the same inputs within one apply; the second gets the first's
         // answer (`signature_memo::cap_result`, the last cap computed).

@@ -354,11 +354,13 @@ impl MembersV1 {
     /// the owner counts as deepest), then the lower record digest. Depth
     /// first, because the shallowest record depends on the fewest others to
     /// stay valid; the digest breaks a tie. Records for one id that name one
-    /// key are kept the same way whatever order they are stored in. Applied
+    /// key are kept the same way whatever order they are stored in. Runs at
+    /// the start of every members apply and every cleanup pass, so the
+    /// `max_members` cap never counts a member twice. Applied
     /// only among duplicates one state already holds: an arriving record
     /// never replaces a held one (see `resolve_records`). A no-op, after one
     /// pass over the ids, when no id is held twice.
-    fn normalize_held_records(&mut self, parameters: &ChatRoomParametersV1) {
+    pub(crate) fn normalize_held_records(&mut self, parameters: &ChatRoomParametersV1) {
         let mut seen = HashSet::new();
         if self.members.iter().all(|m| seen.insert(m.member.id())) {
             return;
@@ -435,21 +437,6 @@ impl MembersV1 {
         members_by_id: &HashMap<MemberId, &'a AuthorizedMember>,
         verified: &mut HashSet<&'a AuthorizedMember>,
     ) -> Result<(), String> {
-        Self::verify_invite_chain_memo(member, parameters, members_by_id, verified, None)
-    }
-
-    /// [`Self::verify_invite_chain`], also remembering failures in `failed`
-    /// when given: a walk that fails marks every record on it (each one's chain
-    /// runs through the failing link), and a later walk reaching one of them
-    /// fails at once. Only walks starting from the lookup record use either
-    /// memo, so a record whose chain returns to its own id marks nothing.
-    pub(crate) fn verify_invite_chain_memo<'a>(
-        member: &'a AuthorizedMember,
-        parameters: &ChatRoomParametersV1,
-        members_by_id: &HashMap<MemberId, &'a AuthorizedMember>,
-        verified: &mut HashSet<&'a AuthorizedMember>,
-        mut failed: Option<&mut HashSet<&'a AuthorizedMember>>,
-    ) -> Result<(), String> {
         let use_memo = members_by_id
             .get(&member.member.id())
             .is_some_and(|held| *held == member);
@@ -460,21 +447,8 @@ impl MembersV1 {
             if use_memo && verified.contains(current) {
                 break Ok(());
             }
-            if use_memo
-                && failed
-                    .as_ref()
-                    .is_some_and(|failed| failed.contains(current))
-            {
-                break Err(format!(
-                    "Invite chain of member {:?} failed verification",
-                    current.member.id()
-                ));
-            }
             match Self::verify_invite_link(current, parameters, members_by_id, &mut path_ids) {
-                Err(e) => {
-                    path.push(current);
-                    break Err(e);
-                }
+                Err(e) => break Err(e),
                 Ok(None) => {
                     path.push(current);
                     break Ok(());
@@ -485,15 +459,8 @@ impl MembersV1 {
                 }
             }
         };
-        if use_memo {
-            match &result {
-                Ok(()) => verified.extend(path),
-                Err(_) => {
-                    if let Some(failed) = failed.as_mut() {
-                        failed.extend(path);
-                    }
-                }
-            }
+        if use_memo && result.is_ok() {
+            verified.extend(path);
         }
         result
     }
@@ -1492,7 +1459,7 @@ pub(crate) mod tests {
         CHAIN_STEPS.with(|c| c.get())
     }
 
-    pub(super) fn count_invite_signature_check() {
+    pub(crate) fn count_invite_signature_check() {
         INVITE_SIGNATURE_CHECKS.with(|c| c.set(c.get() + 1));
     }
 

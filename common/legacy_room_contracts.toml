@@ -301,3 +301,9 @@ version = "V43"
 description = "Room-contract generation before join events got their own window, so they no longer evict messages"
 date = "2026-12-27"
 code_hash = "8c0379f77b65ea796445da4df0ff628d226c86f962ff8a374582b7a7d5d09bf7"
+
+[[entry]]
+version = "V44"
+description = "Room-contract generation before ban evidence kept the invite record nearest the owner (freenet/river#703 merge laws)"
+date = "2026-12-31"
+code_hash = "392571fc44bf854a9a809de9b938c2ec17501f4b152de3a916ff51f17e3d1bb9"
