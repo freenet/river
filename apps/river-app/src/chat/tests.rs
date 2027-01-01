@@ -1303,6 +1303,69 @@ fn no_node_rooms_says_where_rooms_come_from() {
 }
 
 #[test]
+fn a_newcomer_is_offered_river_lobby_first() {
+    use river_discover::start;
+    let mut rt = render(node_chat(), WINDOW_SIZE);
+    assert!(shows(&rt, start::WHAT_RIVER_IS));
+    press(&mut rt, "no-rooms-official");
+    assert_eq!(rt.take_url_requests(), [start::INVITE_FORM_URL]);
+    press(&mut rt, "no-rooms-lobby");
+    assert_eq!(rt.state.chat.form.open, Some(super::DialogKind::Join));
+    assert_eq!(
+        rt.state.chat.form.code.text,
+        super::discover::card_link(start::LOBBY_OWNER_KEY)
+    );
+    assert!(shows(&rt, "This is River Lobby"));
+    press(&mut rt, "form-submit");
+    assert!(rt.state.chat.outgoing.iter().any(|c| matches!(
+        &c.action,
+        crate::rooms::Action::JoinByLink { room, .. }
+            if bs58::encode(room.to_bytes()).into_string() == start::LOBBY_OWNER_KEY
+    )));
+}
+
+#[test]
+fn the_first_screens_other_ways_in_open_their_dialogs() {
+    for (key, kind) in [
+        ("no-rooms-create", super::DialogKind::Create),
+        ("no-rooms-code", super::DialogKind::Join),
+    ] {
+        let mut rt = render(node_chat(), WINDOW_SIZE);
+        press(&mut rt, key);
+        assert_eq!(rt.state.chat.form.open, Some(kind), "{key}");
+        assert_eq!(rt.state.chat.form.code.text, "");
+    }
+    let mut rt = render(node_chat(), WINDOW_SIZE);
+    press(&mut rt, "no-rooms-discover");
+    assert!(rt.state.chat.discover.open);
+}
+
+/// Nothing is offered that cannot be done yet.
+#[test]
+fn the_first_screen_offers_no_room_while_none_can_be_joined() {
+    type Set = fn(&mut crate::rooms::Issues);
+    let states: [Set; 3] = [
+        |i| i.setting_up = true,
+        |i| i.store_missing = true,
+        |i| i.update_required = true,
+    ];
+    for set in states {
+        let mut s = node_chat();
+        set(&mut s.chat.issues);
+        let rt = render(s, WINDOW_SIZE);
+        assert!(rt.find("no-rooms-hint").is_some());
+        for key in [
+            "no-rooms-lobby",
+            "no-rooms-official",
+            "no-rooms-create",
+            "no-rooms-code",
+        ] {
+            assert!(rt.find(key).is_none(), "{key}");
+        }
+    }
+}
+
+#[test]
 fn what_the_node_rooms_are_missing_is_said_in_the_room_list() {
     let mut s = node_chat();
     s.chat.show_node_rooms(

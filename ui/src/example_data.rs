@@ -556,11 +556,21 @@ pub fn resolver_fixture(id: &freenet_stdlib::prelude::ContractInstanceId) -> Opt
     None
 }
 
-/// The fixture room whose owner key is `owner_vk`.
+/// The fixture room whose owner key is `owner_vk`. River Lobby and Freenet
+/// Official, whose real keys are built in, show the open and the invite-only
+/// fixture's contents.
 pub fn viewable_room_state(owner_vk: &VerifyingKey) -> Option<ChatRoomStateV1> {
+    let key = crate::public_room::owner_key_b58(owner_vk);
+    let stand_in = if key == river_discover::start::LOBBY_OWNER_KEY {
+        Some("open")
+    } else if key == crate::short_handle::OFFICIAL_ROOM_OWNER_KEY {
+        Some("public")
+    } else {
+        None
+    };
     viewable_fixtures()
         .iter()
-        .find(|(_, vk, _)| vk == owner_vk)
+        .find(|(kind, vk, _)| vk == owner_vk || Some(*kind) == stand_in)
         .map(|(_, _, state)| state.clone())
 }
 

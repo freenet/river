@@ -731,7 +731,7 @@ fn PublicRoomView(
         .as_ref()
         .map(|d| d.to_string_lossy())
         .filter(|d| !d.is_empty());
-    let note = composer_note(&state);
+    let (note, offer_invitation) = composer_note(&state, owner_vk.as_ref());
     // Before the hue's fallible salt read (dioxus-signal-safety.md).
     crate::util::signal_guard::anchor();
     let rows = lines(
@@ -945,12 +945,22 @@ fn PublicRoomView(
             div { class: "border-t border-border",
                 div { class: "px-3 md:px-5 py-3 conversation-column",
                     // Its own wrapper: `.conversation-column > *` resets a direct child's size.
-                    div {
+                    div { class: "flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-surface border border-border rounded-lg",
                         p {
                             role: "status",
-                            class: "px-3 py-2 bg-surface border border-border rounded-lg text-sm text-text-secondary",
+                            class: "text-sm text-text-secondary",
                             "data-testid": "viewed-room-composer-note",
                             "{note}"
+                        }
+                        if offer_invitation {
+                            a {
+                                "data-testid": "viewed-room-get-invitation",
+                                class: "px-4 py-2 rounded-lg bg-accent text-white text-sm font-semibold hover:opacity-90 transition-opacity",
+                                href: crate::components::first_steps::official_invite_href(),
+                                target: "_blank",
+                                rel: "noopener noreferrer",
+                                "Get an invitation"
+                            }
                         }
                     }
                 }

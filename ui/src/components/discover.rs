@@ -8,8 +8,9 @@ use crate::components::icons::{line_icon, SEARCH_ICON_PATH};
 use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
 use crate::discover_view::{
-    activity_label, attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN,
-    DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY, LOADING_TITLE, NO_MATCH,
+    activity_label, attribution, availability_note, narrow, pane, short_chips, tag_chips, Pane,
+    DISCOVER_OPEN, DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY,
+    LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
 
@@ -71,6 +72,7 @@ fn retry() {
 pub fn DiscoverPane() -> Element {
     let mut query = use_signal(String::new);
     let mut selected = use_signal(Vec::<String>::new);
+    let mut all_tags = use_signal(|| false);
 
     // Read the index while the pane is up; stop retrying when it goes.
     use_hook(|| crate::util::defer(discover_index::open));
@@ -157,7 +159,12 @@ pub fn DiscoverPane() -> Element {
                         },
                         Pane::List(hits) => {
                             let now = now_secs();
-                            let chips = tag_chips(hits);
+                            let every = tag_chips(hits);
+                            let short = short_chips(hits, &selected.read());
+                            // Nothing more to show: no button for it.
+                            let can_expand = short.len() < every.len();
+                            let expanded = *all_tags.read();
+                            let chips = if expanded { every } else { short };
                             let shown = narrow(hits, &query.read(), &selected.read(), now);
                             rsx! {
                                 div { class: "relative mb-3",
@@ -174,7 +181,7 @@ pub fn DiscoverPane() -> Element {
                                         oninput: move |e| query.set(e.value()),
                                     }
                                 }
-                                if !chips.is_empty() {
+                                if !chips.is_empty() || can_expand {
                                     div { class: "flex flex-wrap gap-1.5 mb-4", "data-testid": "discover-tags",
                                         for tag in chips {
                                             {
@@ -202,6 +209,16 @@ pub fn DiscoverPane() -> Element {
                                                         "{tag}"
                                                     }
                                                 }
+                                            }
+                                        }
+                                        if can_expand {
+                                            button {
+                                                r#type: "button",
+                                                "data-testid": "discover-tags-more",
+                                                "aria-expanded": "{expanded}",
+                                                class: "px-2.5 py-1 rounded-full text-xs text-link hover:underline",
+                                                onclick: move |_| all_tags.set(!expanded),
+                                                if expanded { "Fewer tags" } else { "More tags" }
                                             }
                                         }
                                     }

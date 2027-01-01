@@ -80,6 +80,40 @@ pub fn availability_note(a: Availability) -> Option<&'static str> {
 /// The tags to offer as chips: each tag once (compared without case), most
 /// listed first, then alphabetical.
 pub fn tag_chips(hits: &[RoomHit]) -> Vec<String> {
+    counted_tags(hits).into_iter().map(|(t, _)| t).collect()
+}
+
+/// The most chips in the short row, before those switched on.
+pub const SHORT_CHIPS: usize = 3;
+
+/// The one short row shown until all the tags are asked for: the
+/// [`SHORT_CHIPS`] most listed, leaving out a tag on more than half the rooms,
+/// which narrows little, and then every tag in `selected`, so a filter in force
+/// can be switched off. All of them when there are no more than that.
+pub fn short_chips(hits: &[RoomHit], selected: &[String]) -> Vec<String> {
+    let all = counted_tags(hits);
+    if all.len() <= SHORT_CHIPS {
+        return all.into_iter().map(|(t, _)| t).collect();
+    }
+    let on = |t: &str| {
+        selected
+            .iter()
+            .any(|s| s.to_lowercase() == t.to_lowercase())
+    };
+    let (mut short, mut rest) = (Vec::new(), Vec::new());
+    for (tag, count) in all {
+        if short.len() < SHORT_CHIPS && count * 2 <= hits.len() {
+            short.push(tag);
+        } else if on(&tag) {
+            rest.push(tag);
+        }
+    }
+    short.append(&mut rest);
+    short
+}
+
+/// Each tag once, as first spelled, with how many times it is listed.
+fn counted_tags(hits: &[RoomHit]) -> Vec<(String, usize)> {
     // Indexed by the folded tag, so a large index costs one pass, not one pass
     // per distinct tag; the first spelling seen is the one shown.
     let mut counts: Vec<(String, String, usize)> = Vec::new();
@@ -98,7 +132,7 @@ pub fn tag_chips(hits: &[RoomHit]) -> Vec<String> {
         }
     }
     counts.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-    counts.into_iter().map(|(_, shown, _)| shown).collect()
+    counts.into_iter().map(|(_, shown, n)| (shown, n)).collect()
 }
 
 fn score(h: &RoomHit, q: &str) -> u8 {
@@ -341,5 +375,24 @@ mod tests {
             hit("C", "", &["dev", "chat", ""], false),
         ];
         assert_eq!(tag_chips(&hits), ["Chat", "dev", "art"]);
+    }
+
+    #[test]
+    fn the_short_row_leaves_out_tags_most_rooms_have_but_not_ones_switched_on() {
+        let hits = vec![
+            hit("A", "", &["chat", "freenet", "music"], false),
+            hit("B", "", &["chat", "freenet", "art"], false),
+            hit("C", "", &["chat", "games"], false),
+            hit("D", "", &["Chat", "zoo"], false),
+        ];
+        let on = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(short_chips(&hits, &[]), ["freenet", "art", "games"]);
+        assert_eq!(
+            short_chips(&hits, &on(&["ZOO", "chat", "art"])),
+            ["freenet", "art", "games", "chat", "zoo"]
+        );
+        // Few enough to show whole, common ones too.
+        assert_eq!(short_chips(&hits[2..], &[]), ["chat", "games", "zoo"]);
+        assert!(short_chips(&[], &[]).is_empty());
     }
 }

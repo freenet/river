@@ -5,8 +5,8 @@ import { waitForApp } from "./example-room";
 // is selected) must offer a concrete next step for new users — a link to
 // the Freenet quickstart invite form so they can get into the "Freenet
 // Official" room. The issue specifically called out that, especially on
-// mobile, a brand-new user has no idea what to do after "Create a new
-// room, or get invited to an existing one."
+// mobile, a brand-new user had no idea what to do. The other ways in are in
+// first-steps.spec.ts.
 
 const INVITE_HREF = "https://freenet.org/quickstart#invite-form";
 // The quickstart button opens River on localhost:7509, which a visitor to the
@@ -37,7 +37,7 @@ async function expectInviteLink(page: Page, address = "/", href = INVITE_HREF) {
   });
 
   const link = page.getByRole("link", {
-    name: 'Click here to get an invitation to room "Freenet Official"',
+    name: "Get an invitation to Freenet Official, the busiest room",
   });
   await expect(link).toBeVisible({ timeout: 5_000 });
   await expect(link).toHaveAttribute("href", href);

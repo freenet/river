@@ -51,6 +51,7 @@
 
 pub mod activity;
 pub mod atlas;
+pub mod start;
 pub mod view;
 
 use ed25519_dalek::VerifyingKey;

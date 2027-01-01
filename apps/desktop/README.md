@@ -111,8 +111,10 @@ a VPN, and point River at the local end of the tunnel.
 3. **Identity and rooms.** River keeps your rooms and identity in your Freenet node. To bring an
    identity over from the web UI, use **Back up identity** there, then **Settings > Identity > Import identity** in the
    app (or **Import it** in the Join dialog), and paste the token.
-4. **Join a room.** Choose **Enter invite code**, paste an invite code or link, and press Join room.
-   You can also create a room with the plus button.
+4. **Join a room.** With no rooms yet, **Say hello in River Lobby** joins a room that is open to
+   everyone, and **Browse public rooms** lists the others. To use an invitation, choose **Enter
+   invite code**, paste the code or link, and press Join room. You can also create a room with the
+   plus button.
 
 River saves a few small files in your per-user config directory (on Linux, `~/.config/river`, or `river` under `$XDG_CONFIG_HOME`): the
 node address you chose, the permission your node granted, the background settings, and the inbox.

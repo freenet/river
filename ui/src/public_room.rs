@@ -326,9 +326,27 @@ pub fn viewer_notice(offers_join: bool) -> &'static str {
     }
 }
 
-/// The viewer's notice for this room's own policy (`public_join::offers_join`).
-pub fn composer_note(state: &ChatRoomStateV1) -> &'static str {
-    viewer_notice(crate::public_join::offers_join(state))
+/// The viewer's notice in Freenet Official while it is invite-only. Strangers
+/// can get an invitation themselves, so it comes with a button for that rather
+/// than sending them to a member they do not know.
+pub const OFFICIAL_NOTICE: &str = "You're reading this room. You need an invitation to write here.";
+
+pub fn is_official_room(owner_vk: &VerifyingKey) -> bool {
+    owner_key_b58(owner_vk) == crate::short_handle::OFFICIAL_ROOM_OWNER_KEY
+}
+
+/// The viewer's notice for this room's own policy (`public_join::offers_join`),
+/// and whether the "Get an invitation" button goes with it.
+pub fn composer_note(
+    state: &ChatRoomStateV1,
+    owner_vk: Option<&VerifyingKey>,
+) -> (&'static str, bool) {
+    let offers_join = crate::public_join::offers_join(state);
+    if !offers_join && owner_vk.is_some_and(is_official_room) {
+        (OFFICIAL_NOTICE, true)
+    } else {
+        (viewer_notice(offers_join), false)
+    }
 }
 
 /// Whether a room opened from a link is shown, and its name once the state has
@@ -1529,7 +1547,28 @@ mod tests {
         // A public room with no admission policy (the fixture) is invite-only.
         let closed = state_with(PrivacyMode::Public);
         assert!(!crate::public_join::offers_join(&closed));
-        assert_eq!(composer_note(&closed), viewer_notice(false));
+        assert_eq!(composer_note(&closed, None), (viewer_notice(false), false));
+        let other = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        assert_eq!(
+            composer_note(&closed, Some(&other)),
+            (viewer_notice(false), false)
+        );
+        // Freenet Official gives out invitations, so its notice offers one.
+        let official = parse_room_param(crate::short_handle::OFFICIAL_ROOM_OWNER_KEY).unwrap();
+        assert_eq!(
+            composer_note(&closed, Some(&official)),
+            (OFFICIAL_NOTICE, true)
+        );
+        // Opened to everyone, it is a room like any other.
+        let mut open = closed;
+        let mut config = open.configuration.configuration.clone();
+        config.public_admission = Some(crate::util::open_admission::new_default_policy(100));
+        open.configuration.configuration = config;
+        assert!(crate::public_join::offers_join(&open));
+        assert_eq!(
+            composer_note(&open, Some(&official)),
+            (viewer_notice(true), false)
+        );
     }
 
     // ---- claim-first routing -------------------------------------------
