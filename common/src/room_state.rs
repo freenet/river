@@ -546,6 +546,7 @@ impl ChatRoomStateV1 {
     /// records than its own owner-signed configuration allows, every
     /// incoming record is applied, and the merged room's caps decide what is
     /// kept. Returns the delta applied (`None` when the two already agree).
+    /// On an error this state is unchanged.
     pub fn merge_through_summary(
         &mut self,
         parameters: &ChatRoomParametersV1,
@@ -582,9 +583,13 @@ impl ChatRoomStateV1 {
         });
         // `apply_delta` ignores its outer parent (the macro reads `self`
         // per field), so a cheap default stands in for it.
+        // Applied to a copy: `apply_delta` changes one field after another, so
+        // one that fails has already changed the fields before it.
+        let mut merged = self.clone();
         work_bounds::lifted_while(|| {
-            self.apply_delta(&ChatRoomStateV1::default(), parameters, &delta)
+            merged.apply_delta(&ChatRoomStateV1::default(), parameters, &delta)
         })?;
+        *self = merged;
         Ok(delta)
     }
 
@@ -793,6 +798,9 @@ impl ChatRoomStateV1 {
         let depth_cap = crate::room_state::ban_evidence::evidence_depth_cap(
             self.configuration.configuration.max_members,
         );
+        // One record per member, as every members apply leaves them, before
+        // anything reads or counts them: a whole state can hold two.
+        self.members.normalize_held_records(parameters);
         // Every key a `members` or ban-evidence record holds for an id at the
         // start of the pass, before anything below drops a record: the
         // records the field applies read when they resolved a provisional

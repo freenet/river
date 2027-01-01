@@ -354,11 +354,13 @@ impl MembersV1 {
     /// the owner counts as deepest), then the lower record digest. Depth
     /// first, because the shallowest record depends on the fewest others to
     /// stay valid; the digest breaks a tie. Records for one id that name one
-    /// key are kept the same way whatever order they are stored in. Applied
+    /// key are kept the same way whatever order they are stored in. Runs at
+    /// the start of every members apply and every cleanup pass, so the
+    /// `max_members` cap never counts a member twice. Applied
     /// only among duplicates one state already holds: an arriving record
     /// never replaces a held one (see `resolve_records`). A no-op, after one
     /// pass over the ids, when no id is held twice.
-    fn normalize_held_records(&mut self, parameters: &ChatRoomParametersV1) {
+    pub(crate) fn normalize_held_records(&mut self, parameters: &ChatRoomParametersV1) {
         let mut seen = HashSet::new();
         if self.members.iter().all(|m| seen.insert(m.member.id())) {
             return;
