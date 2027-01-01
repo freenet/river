@@ -324,16 +324,18 @@ pub(crate) fn current_import_gate() -> ImportGate {
     gate
 }
 
-/// What the stored journal says about every generation that River's first
-/// address asks, including those this page cannot ask. Reads only.
-pub(crate) async fn stored_status_for_every_generation() -> Result<JournalStatus, String> {
+/// What the stored records say was copied from every generation that River's
+/// first address asks, including those this page cannot ask. Reads only.
+pub(crate) async fn copied_from_every_generation() -> Result<app_move::Copied, String> {
     super::archived_recovery::ensure_loaded().await?;
-    stored_status(
+    let status = stored_status(
         &NodeDelegateChannel,
         &chat_delegate::current_delegate_key(),
         &super::archived_recovery::every_asked_lineage(),
     )
-    .await
+    .await?;
+    let pending = super::archived_recovery::search_pending_now();
+    Ok(app_move::copied(&status, pending))
 }
 
 pub(crate) async fn stored_status<C: RiverDelegateChannel>(
@@ -358,11 +360,15 @@ pub(crate) async fn stored_status<C: RiverDelegateChannel>(
 pub(crate) fn settled_now() -> app_move::Settled {
     let s = session();
     app_move::Settled {
-        loaded: chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
+        loaded: super::archived_recovery::search_ended()
+            && chat_delegate::room_set_complete(chat_delegate::current_load_attempt())
             && chat_delegate::pending_load_workers() == 0
             && !chat_delegate::legacy_sweep_pacing(),
         copying: s.walk_in_flight || s.walk_status_unknown || s.sweep_flagged_since_status,
-        copied: s.status.as_ref().map(app_move::copied),
+        copied: s
+            .status
+            .as_ref()
+            .map(|status| app_move::copied(status, super::archived_recovery::search_pending_now())),
     }
 }
 

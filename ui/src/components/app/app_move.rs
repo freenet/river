@@ -109,7 +109,7 @@ pub(crate) fn answering(
 // What was copied
 // ---------------------------------------------------------------------------
 
-/// What the migration journal shows about the older generations' data.
+/// What is known of the older generations' data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Copied {
     /// Some generation that may hold data has not been copied in full.
@@ -121,7 +121,12 @@ pub(crate) enum Copied {
     ForGood,
 }
 
-pub(crate) fn copied(status: &JournalStatus) -> Copied {
+/// By the migration journal, and by whether the generations it leaves out (the
+/// archived ones, `archived_recovery`) are still to be searched.
+pub(crate) fn copied(status: &JournalStatus, archived_pending: bool) -> Copied {
+    if archived_pending {
+        return Copied::No;
+    }
     match status {
         JournalStatus::Complete { .. } => Copied::ForGood,
         JournalStatus::Incomplete { pending, .. } => {
@@ -173,14 +178,11 @@ pub(crate) fn first_address_path() -> String {
 pub(crate) fn on_journal_begun() {
     match here() {
         Address::Next => crate::util::safe_spawn_local(async {
-            let status = migration_journal::stored_status_for_every_generation().await;
-            let result = match status {
-                Ok(status) => copied(&status),
-                Err(e) => {
-                    warn!("app move: could not read what was copied: {e}");
-                    Copied::No
-                }
-            };
+            let result = migration_journal::copied_from_every_generation().await;
+            let result = result.unwrap_or_else(|e| {
+                warn!("app move: could not read what was copied: {e}");
+                Copied::No
+            });
             crate::util::defer(move || *COPIED_HERE.write() = Some(result));
         }),
         Address::First if MOVED => leave_when_copied(),
@@ -195,7 +197,8 @@ pub(crate) fn on_journal_begun() {
 /// What the page at the old address knows when it decides whether to leave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Settled {
-    /// This load read every stored room, and no load worker or sweep runs.
+    /// This load read every stored room, and no load worker, sweep or search
+    /// for archived generations runs.
     pub(crate) loaded: bool,
     /// A walk is running, or the sweep merged something the journal does not
     /// show yet.
@@ -267,7 +270,7 @@ fn leave_when_copied() {
             // A reader who is writing something keeps the page and the banner.
             if offer == Copied::ForGood && !super::freenet_api::generation_watch::user_is_busy_now()
             {
-                match super::chat_delegate::save_rooms_and_read_back().await {
+                match save_and_check().await {
                     Ok(()) => go_to_next_address(),
                     Err(e) => warn!("app move: staying at the old address: {e}"),
                 }
@@ -275,6 +278,16 @@ fn leave_when_copied() {
             break;
         }
     });
+}
+
+/// Save, read back, and ask the stored records once more: they know of a
+/// generation that was found since the last walk.
+async fn save_and_check() -> Result<(), String> {
+    super::chat_delegate::save_rooms_and_read_back().await?;
+    match migration_journal::copied_from_every_generation().await? {
+        Copied::ForGood => Ok(()),
+        other => Err(format!("the stored records say otherwise ({other:?})")),
+    }
 }
 
 /// Open River at its new address in this tab.

@@ -65,10 +65,27 @@ fn the_new_address_never_asks_a_generation_that_cannot_answer() {
 #[test]
 fn only_a_finished_or_absent_lineage_counts_as_copied() {
     let complete = JournalStatus::Complete { rejected_items: 0 };
-    assert_eq!(copied(&complete), Copied::ForGood);
-    assert_eq!(copied(&JournalStatus::NotStarted), Copied::No);
-    assert_eq!(copied(&all_absent_status(1)), Copied::Yes);
-    assert_eq!(copied(&all_absent_status(3)), Copied::ForGood);
+    assert_eq!(copied(&complete, false), Copied::ForGood);
+    assert_eq!(copied(&JournalStatus::NotStarted, false), Copied::No);
+    assert_eq!(copied(&all_absent_status(1), false), Copied::Yes);
+    assert_eq!(copied(&all_absent_status(3), false), Copied::ForGood);
+}
+
+/// The journal leaves out the archived generations until one is found, so by
+/// itself it reads complete for someone whose only rooms are in one of them.
+#[test]
+fn an_unfinished_search_of_archived_generations_is_not_copied() {
+    use crate::components::app::freenet_api::archived_recovery::{search_pending, Record};
+    let record = |done| Record {
+        done,
+        ..Default::default()
+    };
+    assert!(search_pending(Some(&record(false)), false));
+    assert!(!search_pending(Some(&record(true)), true));
+    assert!(search_pending(None, true), "no rooms, and nobody looked");
+    assert!(!search_pending(None, false), "rooms, as at the old address");
+    let complete = JournalStatus::Complete { rejected_items: 0 };
+    assert_eq!(copied(&complete, true), Copied::No);
 }
 
 /// An empty list at the new address must never look final while older rooms may

@@ -570,6 +570,26 @@ pub(crate) fn probe_wanted(
     }
 }
 
+/// Whether the archived generations may still hold rooms that nobody looked
+/// for: the search is unfinished, or none was made although one is `wanted`.
+/// Pure.
+pub(crate) fn search_pending(record: Option<&Record>, wanted: bool) -> bool {
+    record.map_or(wanted, |r| !r.done)
+}
+
+/// [`search_pending`] by the record this page load read.
+pub(crate) fn search_pending_now() -> bool {
+    with_state(|s| {
+        let wanted = s.listed_no_rooms != Some(false) || s.desktop_carried;
+        search_pending(s.record.as_ref(), wanted)
+    })
+}
+
+/// Whether this page load's search ran to its end (or was not needed).
+pub(crate) fn search_ended() -> bool {
+    !RUNNING.load(Ordering::Relaxed) && with_state(|s| s.asked)
+}
+
 /// How new an archived generation is: its registry index.
 fn age(key: &[u8; 32]) -> usize {
     legacy_delegate_pairs()

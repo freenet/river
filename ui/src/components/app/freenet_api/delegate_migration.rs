@@ -5961,7 +5961,7 @@ mod tests {
         use crate::components::app::app_move::{copied, Copied};
         let seen_from_new = |channel: &MockChannel| {
             let status = block_on(stored_status(channel, &successor_key(), &lineage3()));
-            copied(&status.expect("the journal is readable"))
+            copied(&status.expect("the journal is readable"), false)
         };
         let channel = channel_with_gen0(gen0_with_blob());
         assert_eq!(seen_from_new(&channel), Copied::No, "nothing begun yet");
@@ -5998,11 +5998,11 @@ mod tests {
         walk_j(&channel, failing);
         let status = block_on(stored_status(&channel, &successor_key(), &lineage3())).unwrap();
         assert!(status.interrupted_import(), "{status:?}");
-        assert_eq!(copied(&status), Copied::No);
+        assert_eq!(copied(&status, false), Copied::No);
 
         walk_j(&channel, MemorySeam::new());
         let status = block_on(stored_status(&channel, &successor_key(), &lineage3())).unwrap();
-        assert_eq!(copied(&status), Copied::ForGood);
+        assert_eq!(copied(&status, false), Copied::ForGood);
     }
 
     /// A silent delegate is not an unwritten journal.
