@@ -4680,8 +4680,11 @@ impl ApiClient {
 
         // Persist our chosen nickname so a later rejoin (after
         // an inactivity prune) restores it instead of "Member".
-        self.storage
-            .update_self_nickname(&room_owner_vk, nickname)?;
+        self.storage.update_self_nickname(
+            &room_owner_vk,
+            &invitation.invitee_signing_key,
+            nickname,
+        )?;
 
         // Update stored state
         self.storage
@@ -5345,7 +5348,10 @@ impl ApiClient {
             return (None, None);
         }
 
-        // Try to get stored authorized member
+        // The stored member record, invite chain and nickname belong to the
+        // room's stored identity. Under a signing-key override for another
+        // identity they are not this signer's: using them would add that
+        // member and sign their nickname with our key.
         let storage = match self.storage.load_rooms() {
             Ok(s) => s,
             Err(_) => return (None, None),
@@ -5354,13 +5360,13 @@ impl ApiClient {
         let (authorized_member, invite_chain, self_nickname, invitation_secrets) =
             match storage.rooms.get(&key_str) {
                 Some(info) => match &info.self_authorized_member {
-                    Some(am) => (
+                    Some(am) if am.member.member_vk == self_vk => (
                         am.clone(),
                         info.invite_chain.clone(),
                         info.self_nickname.clone(),
                         info.invitation_secrets.clone(),
                     ),
-                    None => return (None, None),
+                    _ => return (None, None),
                 },
                 None => return (None, None),
             };
@@ -6899,7 +6905,7 @@ impl ApiClient {
         let authorized_member_info =
             AuthorizedMemberInfo::new_with_member_key(new_member_info, &signing_key);
 
-        // Update local state first. Drop ALL existing records for our own
+        // Update our copy of the state. Drop ALL existing records for our own
         // member_id (not just the first match) before pushing the new one — the
         // new record's version (`current_version + 1`) strictly outranks any
         // existing duplicate, so this collapses to the same single canonical
@@ -6914,17 +6920,16 @@ impl ApiClient {
             .member_info
             .push(authorized_member_info.clone());
 
-        // Save the updated state locally
-        self.storage
-            .update_room_state(room_owner_key, room_state.clone())?;
-
-        // Persist our chosen nickname so a later rejoin (after an inactivity
-        // prune) restores it instead of "Member".
-        self.storage
-            .update_self_nickname(room_owner_key, &new_nickname)?;
-
         // Check if we need to re-add ourselves (pruned for inactivity)
         let (members_delta, _) = self.build_rejoin_delta(&room_state, room_owner_key, &signing_key);
+        // The contract silently skips the record of a key that is not in the
+        // room, so refuse here rather than report a change that never happened.
+        authorize_send(
+            &room_state,
+            room_owner_key,
+            &signing_key.verifying_key(),
+            members_delta.as_ref(),
+        )?;
 
         // Create delta with member info update (and members delta if needed)
         let delta = ChatRoomStateV1Delta {
@@ -6965,6 +6970,18 @@ impl ApiClient {
             "Nickname updated successfully for contract: {}",
             contract_key.id()
         );
+
+        // Stored only once the node has accepted the change, so a failed
+        // command leaves the old nickname in place. The nickname is kept so a
+        // later rejoin (after an inactivity prune) restores it instead of
+        // "Member".
+        self.storage
+            .update_room_state(room_owner_key, room_state)
+            .and_then(|()| {
+                self.storage
+                    .update_self_nickname(room_owner_key, &signing_key, &new_nickname)
+            })
+            .context("The nickname was changed in the room, but could not be saved locally")?;
         Ok(())
     }
 
@@ -14732,6 +14749,29 @@ mod authorize_send_tests {
         }
     }
 
+    /// A nickname change that is refused, fails to send or is rejected by the
+    /// node stores nothing. Pinned by source order, since the method needs a
+    /// node.
+    #[test]
+    fn a_failed_nickname_change_stores_nothing() {
+        let production = production_source(include_str!("api.rs"));
+        let code = strip_comment_lines(&production.source);
+        let body = method_body(&code, "pub async fn set_nickname(")
+            .expect("set_nickname is missing from the scanned source");
+        let at = |what: &str| {
+            body.find(what)
+                .unwrap_or_else(|| panic!("set_nickname no longer calls {what}"))
+        };
+        let confirmed = at("await_update_response(&mut web_api, &contract_key).await?;");
+        assert!(at("authorize_send(") < at(".send(client_request)"));
+        for write in [".update_room_state(", ".update_self_nickname("] {
+            assert!(
+                confirmed < at(write),
+                "set_nickname must not call {write} before the node accepts the change"
+            );
+        }
+    }
+
     /// An invitee the room already bans is refused at accept, with the
     /// reason, before anything is stored or sent.
     #[test]
@@ -17788,5 +17828,95 @@ mod send_time_tests {
         );
         let t: SystemTime = m.time.into();
         assert!(t + Duration::from_millis(1) >= before && t <= SystemTime::now());
+    }
+}
+
+/// Signing with a key other than the room's stored identity (`--signing-key`,
+/// `--signing-key-file`) must not use that identity's membership or nickname.
+#[cfg(test)]
+mod rejoin_identity_tests {
+    use super::*;
+    use river_core::room_state::member::Member;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// A client whose config directory is `dir`, connected to a listener that
+    /// accepts the connection and then says nothing.
+    async fn client(
+        dir: &tempfile::TempDir,
+        signing_key_override: Option<SigningKey>,
+    ) -> ApiClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        ApiClient::new_with_signing_key_override(
+            &url,
+            Config::default(),
+            Some(dir.path().to_str().unwrap()),
+            signing_key_override,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_stored_identity_rejoins_with_its_credentials() {
+        let (owner, stored, other) = (key(1), key(2), key(3));
+        let owner_vk = owner.verifying_key();
+        let dir = tempfile::TempDir::new().unwrap();
+        let membership = AuthorizedMember::new(
+            Member {
+                owner_member_id: MemberId::from(&owner_vk),
+                invited_by: MemberId::from(&owner_vk),
+                member_vk: stored.verifying_key(),
+            },
+            &owner,
+        );
+        // Everyone but the owner has been pruned.
+        let state = ChatRoomStateV1::default();
+
+        let api = client(&dir, None).await;
+        api.storage
+            .add_room(
+                &owner_vk,
+                &stored,
+                state.clone(),
+                &compute_contract_key(&owner_vk), // bundled-wasm-ok: offline test fixture
+            )
+            .unwrap();
+        api.storage
+            .store_authorized_member(&owner_vk, &membership, &[])
+            .unwrap();
+        api.storage
+            .update_self_nickname(&owner_vk, &stored, "Alice")
+            .unwrap();
+
+        // The stored identity rejoins as itself.
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &stored);
+        assert!(members.is_some());
+        assert_eq!(
+            info.unwrap()[0].member_info.member_id,
+            MemberId::from(&stored.verifying_key())
+        );
+
+        // Another key, given inline (`--signing-key`), gets nothing.
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &other);
+        assert!(members.is_none(), "added the stored member for another key");
+        assert!(
+            info.is_none(),
+            "signed the stored nickname with another key"
+        );
+
+        // Nor does one that replaces the stored key (`--signing-key-file`).
+        let api = client(&dir, Some(other)).await;
+        let (signing_key, _, _) = api.storage.get_room(&owner_vk).unwrap().unwrap();
+        let (members, info) = api.build_rejoin_delta(&state, &owner_vk, &signing_key);
+        assert!(members.is_none() && info.is_none());
     }
 }

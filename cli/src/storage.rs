@@ -1173,14 +1173,23 @@ impl Storage {
 
     /// Persist the member's own nickname for `owner_vk`'s room, so a later
     /// rejoin (`ApiClient::build_rejoin_delta`) can restore it instead of the
-    /// generic "Member" placeholder. No-op if the room isn't stored yet.
-    pub fn update_self_nickname(&self, owner_vk: &VerifyingKey, nickname: &str) -> Result<()> {
+    /// generic "Member" placeholder. No-op if the room isn't stored yet, or if
+    /// `signing_key`, whose nickname this is, is not the room's stored identity
+    /// (a signing-key override): the stored nickname is that identity's.
+    pub fn update_self_nickname(
+        &self,
+        owner_vk: &VerifyingKey,
+        signing_key: &SigningKey,
+        nickname: &str,
+    ) -> Result<()> {
         self.with_lock(|| {
             let mut storage = self.load_rooms_unlocked()?;
             let owner_key_str = bs58::encode(owner_vk.as_bytes()).into_string();
             if let Some(info) = storage.rooms.get_mut(&owner_key_str) {
-                info.self_nickname = Some(nickname.to_string());
-                self.save_rooms_unlocked(&storage)?;
+                if info.signing_key_bytes == signing_key.to_bytes() {
+                    info.self_nickname = Some(nickname.to_string());
+                    self.save_rooms_unlocked(&storage)?;
+                }
             }
             Ok(())
         })
@@ -2246,13 +2255,51 @@ mod tests {
             None
         );
 
-        storage.update_self_nickname(&owner_vk, "Alice").unwrap();
+        storage
+            .update_self_nickname(&owner_vk, &owner_sk, "Alice")
+            .unwrap();
         assert_eq!(
             storage.load_rooms().unwrap().rooms[&key_str]
                 .self_nickname
                 .as_deref(),
             Some("Alice"),
             "nickname must persist across a load_rooms reload"
+        );
+    }
+
+    /// A nickname chosen under a signing-key override for another identity
+    /// does not replace the stored identity's.
+    #[test]
+    fn another_identitys_nickname_is_not_stored() {
+        let (storage, temp_dir) = create_test_storage();
+        let owner_sk = create_test_signing_key();
+        let owner_vk = owner_sk.verifying_key();
+        let member_sk = create_test_signing_key();
+        storage
+            .add_room(
+                &owner_vk,
+                &member_sk,
+                create_test_state(&owner_sk),
+                &expected_contract_key(&owner_vk),
+            )
+            .unwrap();
+        storage
+            .update_self_nickname(&owner_vk, &member_sk, "Alice")
+            .unwrap();
+
+        let other = create_test_signing_key();
+        let overridden =
+            Storage::new_with_override(temp_dir.path().to_str(), Some(other.clone())).unwrap();
+        overridden
+            .update_self_nickname(&owner_vk, &other, "Bot")
+            .unwrap();
+
+        let key_str = bs58::encode(owner_vk.as_bytes()).into_string();
+        assert_eq!(
+            storage.load_rooms().unwrap().rooms[&key_str]
+                .self_nickname
+                .as_deref(),
+            Some("Alice")
         );
     }
 
@@ -2351,12 +2398,12 @@ mod tests {
              the clear or one over max_nickname_size."
         );
         assert!(
-            api_src.contains("update_self_nickname(&room_owner_vk, nickname)"),
+            api_src.contains("update_self_nickname(\n            &room_owner_vk,"),
             "accept_invitation must persist the chosen nickname via \
              Storage::update_self_nickname."
         );
         assert!(
-            api_src.contains("update_self_nickname(room_owner_key, &new_nickname)"),
+            api_src.contains("update_self_nickname(room_owner_key, &signing_key, &new_nickname)"),
             "set_nickname must persist the new nickname via \
              Storage::update_self_nickname."
         );
@@ -2792,7 +2839,7 @@ mod tests {
         let owner_sk = create_test_signing_key();
         // No room stored for this key — must be a no-op, not an error.
         storage
-            .update_self_nickname(&owner_sk.verifying_key(), "Ghost")
+            .update_self_nickname(&owner_sk.verifying_key(), &owner_sk, "Ghost")
             .expect("updating a nickname for an unknown room should be a no-op");
     }
 
@@ -3201,7 +3248,9 @@ mod tests {
                 std::slice::from_ref(&authorized_member),
             )
             .unwrap();
-        storage.update_self_nickname(&owner_vk, "Alice").unwrap();
+        storage
+            .update_self_nickname(&owner_vk, &first_identity, "Alice")
+            .unwrap();
 
         // Sanity: the guard's trigger condition is now true.
         assert!(
