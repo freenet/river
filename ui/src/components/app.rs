@@ -803,6 +803,7 @@ pub fn App() -> Element {
         EditRoomModal {}
         NotificationModal {}
         crate::components::mentions_inbox::MentionsInbox {}
+        crate::components::message_history_view::MessageHistory {}
         MemberInfoModal {}
         // Mounted here, not in the conversation: the Ban button of the members panel
         // opens it too, and on a phone the conversation is not on screen then.
@@ -817,6 +818,7 @@ pub fn App() -> Element {
         DocumentTitleUpdater {}
         crate::components::user_wait_dots::UserWaitStatus {}
         MentionsRecorder {}
+        MessageHistoryRecorder {}
         } else {
             app_move::MoveGate {}
         }
@@ -825,6 +827,13 @@ pub fn App() -> Element {
         // Last, so it paints above the ordinary modals and the banner.
         crate::components::toast::ToastHost {}
     }
+}
+
+/// Saves new messages to the user's own node whenever the rooms change.
+#[component]
+fn MessageHistoryRecorder() -> Element {
+    use_effect(crate::message_history::record_from_rooms);
+    rsx! {}
 }
 
 /// Records mentions and replies whenever the rooms change.

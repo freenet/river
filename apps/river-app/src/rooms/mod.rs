@@ -72,6 +72,7 @@ pub mod dm_store;
 mod dm_tests;
 pub mod generation;
 pub mod grant;
+pub mod history;
 pub mod identity;
 pub mod inbox_store;
 pub mod keys;
@@ -159,6 +160,8 @@ struct Inner {
     /// The room the window shows, as last told by [`Link::viewing`]: told again to each new
     /// session, which reads it again when it has heard nothing about it for a while.
     viewing: Mutex<Option<String>>,
+    /// The message history's worker, which each session feeds ([`history`]).
+    history: Mutex<Option<history::History>>,
 }
 
 impl Link {
@@ -242,6 +245,7 @@ impl Link {
                 watch: Mutex::new(Arc::new(watch)),
                 replace_watch: Mutex::new(false),
                 viewing: Mutex::new(None),
+                history: Mutex::new(None),
             }),
         }
     }
@@ -258,6 +262,15 @@ impl Link {
             .clone();
         let token = saved_grant(dir, &authority, self.inner.explicit.load(Ordering::Acquire))?;
         Some((authority, token))
+    }
+
+    /// Save the messages the sessions started from now on see through `history`.
+    pub fn keep_history(&self, history: history::History) {
+        *self
+            .inner
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(history);
     }
 
     /// The number of the node in use: it grows with every [`set_node`](Link::set_node), and
@@ -392,6 +405,11 @@ impl Link {
                         *outbox = outbox::Outbox::default();
                         while inbox.try_recv().is_ok() {}
                     }
+                    outbox.history = inner
+                        .history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     // Each session starts knowing nothing of the window: tell it the room shown.
                     let viewing = inner
                         .viewing

@@ -112,6 +112,9 @@ stored-rooms = []
 # other than the web UI (the native app). Client only, like `stored-rooms`: the
 # WASM builds do not enable it. It adds no dependencies.
 invitation = []
+# The message history kept on the user's own node (`history`). Client only, like
+# `stored-rooms`: the WASM builds do not enable it. It adds no dependencies.
+history = ["ecies"]
 
 # Client API for open admission to public rooms (freenet/river#974): the
 # requirements and status of a key in a room, the proof-of-work solver and the

@@ -9262,6 +9262,8 @@ async fn fire_load_outbound_dms_request(attempt: u32) {
     crate::avatar_salt::current_delegate_present();
     // And the Mentions & Replies log is read, by its first merge-and-save.
     crate::mentions_log::current_delegate_present();
+    // And the message history may be saved.
+    crate::message_history::current_delegate_present();
 
     let request = ChatDelegateRequestMsg::GetRequest {
         key: ChatDelegateKey::new(OUTBOUND_DMS_STORAGE_KEY.to_vec()),
@@ -10903,7 +10905,23 @@ fn note_delegate_send() {
 #[cfg(not(all(target_arch = "wasm32", feature = "example-data", feature = "no-sync")))]
 fn note_delegate_send() {}
 
+/// Send a request to the current delegate. If it is full, message history gives
+/// way to what the request stores.
 pub async fn send_delegate_request(
+    request: ChatDelegateRequestMsg,
+) -> Result<ChatDelegateResponseMsg, String> {
+    use crate::message_history::{make_room, send_before_history};
+    send_before_history(
+        request,
+        send_to_current_delegate,
+        |answer| answer.as_ref().ok(),
+        make_room,
+    )
+    .await
+}
+
+/// [`send_delegate_request`] for the message history itself.
+pub(crate) async fn send_to_current_delegate(
     request: ChatDelegateRequestMsg,
 ) -> Result<ChatDelegateResponseMsg, String> {
     // Current delegate: bare correlation (unchanged — keeps the proven path,

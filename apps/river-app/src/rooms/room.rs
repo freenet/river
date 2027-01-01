@@ -372,6 +372,11 @@ impl LiveRoom {
         all
     }
 
+    /// The room's secrets by version, as [`river_core::history::observe`] takes them.
+    pub(super) fn secrets(&self) -> &HashMap<u32, [u8; 32]> {
+        &self.secrets
+    }
+
     pub fn is_private(&self) -> bool {
         self.stored
             .room_state
@@ -930,6 +935,8 @@ impl LiveRoom {
             members,
             messages,
             joins,
+            full: state.recent_messages.non_event_count()
+                >= state.configuration.configuration.max_recent_messages,
             me: me_id,
             me_full_id: me.map_or(0, |me| me.0.0),
             unread,
@@ -1344,7 +1351,7 @@ pub(crate) fn clean_multiline(s: &str) -> String {
 /// in the browser. Empty when there is nothing to show (nothing, or only whitespace and
 /// characters that draw nothing), for the stand-in "Member <id>"; the web UI shows "Unnamed"
 /// for a name made only of emoji, and so does this.
-fn shown_nickname(raw: &str) -> String {
+pub(crate) fn shown_nickname(raw: &str) -> String {
     use crate::chat::visual_fold::{UNNAMED, sanitize_display_name};
     let shown = sanitize_display_name(raw);
     if shown == UNNAMED && clean(raw).is_empty() {

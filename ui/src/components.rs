@@ -11,6 +11,7 @@ pub(crate) mod loading_dots;
 pub mod members;
 pub mod mention_click_interceptor;
 pub mod mentions_inbox;
+pub mod message_history_view;
 pub(crate) mod older_rooms;
 pub mod room_list;
 pub mod scroll_to_latest;
@@ -116,6 +117,8 @@ mod volatile_value_binding_audit {
         r#"components/members.rs <input> "{member_query}""#,
         r#"components/members.rs <textarea> "{token_input}""#,
         r#"components/members/member_info_modal/nickname_field.rs <input> "{temp_nickname}""#,
+        // History search: `oninput` writes every keystroke into `query`.
+        r#"components/message_history_view.rs <input> "{query}""#,
         r#"components/room_list/create_room_modal.rs <input> "{nickname}""#,
         r#"components/room_list/create_room_modal.rs <input> "{room_name}""#,
         r#"components/room_list/edit_room_modal.rs <input> "{shown}""#,

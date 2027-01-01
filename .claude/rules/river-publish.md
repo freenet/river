@@ -471,6 +471,9 @@ added to prevent.
 `outbound_dms` normally holds the same texts and more. The crate walk merges one a
 move left in a peer's predecessor, as sent DMs; an unreadable one is skipped.
 
+The `history:` keys (saved messages) are not carried by either importer, which skip
+them: `Archive::carry_from` moves them after the walk (`message-history.md`).
+
 Two keys are deliberate exceptions, with no fixed probe in either importer.
 
 **Exception 1: `river_mentions_log_v1`** (the Mentions & Replies log,

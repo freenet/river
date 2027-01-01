@@ -128,6 +128,8 @@ struct Backoff {
 
 #[derive(Default)]
 pub struct KeySweep {
+    /// The delegate did not store a key: [`KeySweep::take_refused`].
+    refused: bool,
     current: Option<Current>,
     /// Rooms whose key the delegate holds, this run.
     verified: HashSet<Key>,
@@ -176,6 +178,11 @@ fn owned(k: &Key) -> bool {
 pub type Pace = (Duration, Duration);
 
 impl KeySweep {
+    /// Whether the delegate did not store a key since the last call: it may be out of space.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+
     /// The user imported `identity` for `owner`'s room: the delegate's key for the room is made
     /// this one, over whatever it holds. (The only case it is replaced: the user chose it.)
     pub fn authoritative(&mut self, owner: VerifyingKey, identity: VerifyingKey) {
@@ -357,6 +364,7 @@ impl KeySweep {
                         "River: the delegate refused a room's signing key: {}",
                         crate::diag::scrub(e)
                     );
+                    self.refused = true;
                     self.fail(cur.room, pace, now)
                 }
             },
@@ -401,6 +409,8 @@ impl KeySweep {
                 crate::diag::scrub(why)
             );
         }
+        // A delegate with no space for the key fails as a whole.
+        self.refused |= cur.phase == Phase::Store;
         self.ensure_over(cur.room, cur.phase, pace, now);
         true
     }

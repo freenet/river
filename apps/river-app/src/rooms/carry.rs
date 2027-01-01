@@ -274,6 +274,17 @@ pub fn predecessors() -> &'static [Predecessor] {
     })
 }
 
+/// The earlier chat delegates that can hold message history, newest first.
+pub fn predecessors_with_history() -> Vec<Predecessor> {
+    let mut list = parse_registry(REGISTRY_TOML).unwrap_or_default();
+    list.truncate(
+        list.len()
+            .saturating_sub(river_core::history::GENERATIONS_WITHOUT_HISTORY),
+    );
+    list.retain(|p| &p.key != super::delegate::chat_delegate_key());
+    list
+}
+
 /// A request to a predecessor, as the web UI sends one: its key, empty parameters, one CBOR
 /// application message.
 pub fn request(key: &DelegateKey, msg: &ChatDelegateRequestMsg) -> ClientRequest<'static> {

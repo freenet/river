@@ -241,6 +241,7 @@ impl Chat {
             || self.settings.open
             || self.status.open
             || self.discover.open
+            || self.history.is_open()
             || self.shortcuts_open
             || self.link_notice.is_some()
     }

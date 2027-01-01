@@ -27,6 +27,7 @@ mod invite_preview;
 mod invite_qr;
 mod invites;
 mod mentions_log;
+mod message_history;
 mod modal_a11y;
 mod nickname;
 #[allow(dead_code)]

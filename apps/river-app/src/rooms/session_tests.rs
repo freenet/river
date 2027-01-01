@@ -1,4 +1,5 @@
 use super::*;
+use crate::rooms::history::{History, Page, PageState, Query};
 use crate::rooms::identity::IdentityToken;
 use crate::rooms::outbox::InviteCode;
 use crate::rooms::outbox::{Action, Outbox};
@@ -358,6 +359,7 @@ fn loaded(slots: Vec<StoredRoom>) -> Loaded {
     Loaded {
         listed: slots.len(),
         listed_rooms: slots.iter().map(|s| s.owner_vk).collect(),
+        left: Vec::new(),
         archive: crate::rooms::carry::Archive::Skip,
         owed: Default::default(),
         slots,
@@ -820,6 +822,11 @@ struct World {
     /// Take the next CAS store of a room key, but answer nothing (then clear this).
     silence_first_room_store: bool,
     /// Answer every CAS store of this delegate key with a refusal (`CasStoreResult::Failed`).
+    /// The message history has a connection of its own: the first one stays, and gets what the
+    /// node pushes.
+    history_beside: bool,
+    /// The most bytes the store takes in all.
+    quota: Option<usize>,
     fail_cas: Option<Vec<u8>>,
     /// Answer the next listing with nothing (then clear this).
     silence_next_list: bool,
@@ -1160,14 +1167,19 @@ fn serve(mut ws: tungstenite::WebSocket<TcpStream>, n: usize, world: &Mutex<Worl
     loop {
         {
             let mut w = world.lock().unwrap();
-            if w.connections.len() - 1 != n {
+            if w.connections.len() - 1 != n && !w.history_beside {
                 return;
             }
             if w.drop_live {
                 w.drop_live = false;
                 return;
             }
-            for m in std::mem::take(&mut w.push) {
+            let pushed = if w.history_beside && n > 0 {
+                Vec::new()
+            } else {
+                std::mem::take(&mut w.push)
+            };
+            for m in pushed {
                 if !sent_or_queued(ws.send(m)) {
                     return;
                 }
@@ -1412,6 +1424,14 @@ fn answer(world: &Mutex<World>, n: usize, bytes: &[u8]) -> Vec<Vec<u8>> {
                             key,
                         }
                     }
+                    ChatDelegateRequestMsg::DeleteRequest { key } => {
+                        w.slots.remove(key.as_bytes());
+                        w.generations.remove(key.as_bytes());
+                        ChatDelegateResponseMsg::DeleteResponse {
+                            key,
+                            result: Ok(()),
+                        }
+                    }
                     // The chat delegate's compare-and-swap (`handle_cas_store_request`).
                     ChatDelegateRequestMsg::CasStoreRequest {
                         key,
@@ -1439,8 +1459,17 @@ fn answer(world: &Mutex<World>, n: usize, bytes: &[u8]) -> Vec<Vec<u8>> {
                             w.generations.insert(key.as_bytes().to_vec(), current + 1);
                             continue;
                         }
+                        let others: usize = w
+                            .slots
+                            .iter()
+                            .filter(|(k, _)| k.as_slice() != key.as_bytes())
+                            .map(|(_, v)| v.len())
+                            .sum();
+                        let full = w.quota.is_some_and(|q| others + value.len() > q);
                         let result = if failing {
                             CasStoreResult::Failed("disk".into())
+                        } else if full {
+                            CasStoreResult::Failed("quota".into())
                         } else if taken {
                             w.slots.insert(key.as_bytes().to_vec(), value);
                             w.generations.insert(key.as_bytes().to_vec(), current + 1);
@@ -1507,6 +1536,12 @@ fn answer(world: &Mutex<World>, n: usize, bytes: &[u8]) -> Vec<Vec<u8>> {
                                 continue;
                             }
                             None => {}
+                        }
+                        let held: usize = w.slots.values().map(Vec::len).sum();
+                        if w.quota.is_some_and(|q| held + signing_key_bytes.len() > q) {
+                            // The real one fails as a whole when it cannot write.
+                            out.push(encode(Err(delegate_other("quota"))));
+                            continue;
                         }
                         if w.key_play.refuse_store {
                             ChatDelegateResponseMsg::StoreSigningKeyResponse {
@@ -1710,6 +1745,7 @@ fn quick() -> Pace {
         key_retry_max: Duration::from_millis(120),
         key_delay: Duration::from_millis(200),
         key_owed_cap: Duration::from_secs(60),
+        history_every: Duration::from_millis(20),
         grant: GrantPacing {
             pause: Duration::ZERO,
             margin: Duration::ZERO,
@@ -13224,4 +13260,222 @@ fn the_signing_key_sweep_waits_while_a_short_link_lookup_is_pending() {
         node.with(|w| w.key_reads.len() > key_reads)
     });
     assert_eq!(node.with(|w| w.connections.len()), 1);
+}
+
+type Pages = Arc<Mutex<Vec<Page>>>;
+
+/// An outbox whose sessions save what they see, with the pages read back.
+fn with_history() -> (Arc<Mutex<Outbox>>, History, Pages) {
+    let pages: Arc<Mutex<Vec<Page>>> = Arc::default();
+    let sink = pages.clone();
+    let history = History::start(move |p| sink.lock().unwrap().push(p));
+    let mut outbox = Outbox::default();
+    outbox.history = Some(history.clone());
+    (Arc::new(Mutex::new(outbox)), history, pages)
+}
+
+fn history_keys(node: &FakeNode) -> usize {
+    node.with(|w| {
+        w.slots
+            .keys()
+            .filter(|k| river_core::history::is_history_key(k))
+            // Holds no messages: it is written to find out whether there is space.
+            .filter(|k| !k.ends_with(b":trial"))
+            .count()
+    })
+}
+
+/// What the history of `room` holds, newest first, read through the worker.
+fn saved_texts(
+    running: &Running,
+    history: &History,
+    pages: &Mutex<Vec<Page>>,
+    room: &TestRoom,
+    words: &str,
+) -> Vec<String> {
+    let run = history.open(Query {
+        room: room.vk().to_bytes().to_vec(),
+        words: words.into(),
+        until: None,
+    });
+    let of_run = || -> Vec<Page> {
+        let pages = pages.lock().unwrap();
+        pages.iter().filter(|p| p.run == run).cloned().collect()
+    };
+    running.wait_until("the history to be read", || {
+        of_run()
+            .last()
+            .is_some_and(|p| p.state != PageState::Loading)
+    });
+    let all = of_run();
+    assert_eq!(all.last().unwrap().state, PageState::Done);
+    all.into_iter()
+        .flat_map(|p| p.records)
+        .map(|m| m.text)
+        .collect()
+}
+
+#[test]
+fn messages_seen_are_saved_on_the_node_and_read_back() {
+    let dir = temp_dir("history-save");
+    save_token(&dir, "good");
+    let node = fake_node(vec![]);
+    let room = TestRoom::new(1, "A", 1, &["first words", "second"]);
+    node.with(|w| {
+        w.history_beside = true;
+        w.add_room(&room)
+    });
+    let (outbox, history, pages) = with_history();
+    let running = Running::start_with(&node, &dir, quick(), outbox, std::sync::mpsc::channel());
+    running.wait_until("the history to be stored", || history_keys(&node) >= 2);
+    assert_eq!(
+        saved_texts(&running, &history, &pages, &room, ""),
+        ["second", "first words"]
+    );
+    let third = message(&room.owner, SystemTime::now(), "third");
+    node.with(|w| w.push.push(update_notification(&room, vec![third])));
+    running.wait_until("the new message to be saved", || {
+        saved_texts(&running, &history, &pages, &room, "").len() == 3
+    });
+    assert_eq!(
+        saved_texts(&running, &history, &pages, &room, "WORDS first"),
+        ["first words"]
+    );
+}
+
+#[test]
+fn the_history_of_a_room_that_was_left_is_deleted() {
+    let dir = temp_dir("history-left");
+    save_token(&dir, "good");
+    let node = fake_node(vec![]);
+    let (a, b) = (
+        TestRoom::new(1, "A", 1, &["a1"]),
+        TestRoom::new(2, "B", 1, &["b1"]),
+    );
+    node.with(|w| {
+        w.history_beside = true;
+        w.add_room(&a);
+        w.add_room(&b);
+    });
+    let (outbox, history, pages) = with_history();
+    let pace = Pace {
+        refresh: Duration::from_millis(50),
+        ..quick()
+    };
+    let running = Running::start_with(&node, &dir, pace, outbox, std::sync::mpsc::channel());
+    running.wait_until("both histories", || history_keys(&node) >= 3);
+    // Left in the browser, which keeps a tombstone.
+    node.with(|w| {
+        w.slots
+            .insert(room_storage_key(&a.vk()), cbor(&Slot::Tombstone))
+    });
+    running.wait_until("the history of the room left to go", || {
+        history_keys(&node) == 2
+    });
+    assert!(saved_texts(&running, &history, &pages, &a, "").is_empty());
+    assert_eq!(saved_texts(&running, &history, &pages, &b, ""), ["b1"]);
+}
+
+/// The store is full of message history: what River must keep is stored all the same.
+#[test]
+fn history_gives_way_to_a_write_the_store_has_no_space_for() {
+    for kept in [true, false] {
+        let dir = temp_dir(&format!("history-full-{kept}"));
+        save_token(&dir, "good");
+        let node = fake_node(vec![]);
+        let long: Vec<String> = (0..30)
+            .map(|n| format!("{n} {}", "x".repeat(900)))
+            .collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let room = TestRoom::new(1, "A", 1, &long);
+        node.with(|w| {
+            w.history_beside = true;
+            w.add_room(&room)
+        });
+        let (outbox, ..) = if kept {
+            with_history()
+        } else {
+            (Arc::default(), with_history().1, Arc::default())
+        };
+        let running = Running::start_with(&node, &dir, quick(), outbox, std::sync::mpsc::channel());
+        if kept {
+            running.wait_until("the history to be stored", || history_keys(&node) >= 2);
+        } else {
+            running.wait_rooms("the room", |r, _, _| r.len() == 1);
+        }
+        // Let the writes under way end, then leave no space.
+        std::thread::sleep(Duration::from_millis(300));
+        node.with(|w| w.quota = Some(w.slots.values().map(Vec::len).sum()));
+        running.act(
+            &room,
+            Action::SetNotificationMode {
+                mode: NotificationMode::Muted,
+            },
+        );
+        let meta = || node.with(|w| w.cas.iter().filter(|(k, _)| k == ROOMS_META_KEY).count());
+        running.wait_until("the mode to be tried", || meta() >= 1);
+        let stored = || node.with(|w| w.slots.contains_key(ROOMS_META_KEY));
+        if kept {
+            running.wait_until("the mode to be stored", stored);
+        } else {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!stored(), "no history, so nothing gives way");
+        }
+    }
+}
+
+/// The same for a room's signing key, which a full delegate answers with an error. The history may
+/// be from an earlier run.
+#[test]
+fn history_gives_way_to_a_signing_key_the_store_has_no_space_for() {
+    for (kept, restarted) in [(true, false), (true, true), (false, false)] {
+        let dir = temp_dir(&format!("history-key-{kept}-{restarted}"));
+        save_token(&dir, "good");
+        let node = fake_node(vec![]);
+        let room = TestRoom::new(1, "A", 1, &[&"x".repeat(900)]);
+        node.with(|w| {
+            w.history_beside = true;
+            w.key_play.errors = usize::MAX;
+            w.add_room(&room)
+        });
+        let start = || {
+            let outbox = if kept {
+                with_history().0
+            } else {
+                Arc::default()
+            };
+            Running::start_with(&node, &dir, quick(), outbox, std::sync::mpsc::channel())
+        };
+        let running = start();
+        if kept {
+            running.wait_until("the history to be stored", || history_keys(&node) >= 2);
+        } else {
+            running.wait_rooms("the room", |r, _, _| r.len() == 1);
+        }
+        // Let the writes under way end, then leave no space.
+        std::thread::sleep(Duration::from_millis(300));
+        let fill = || {
+            node.with(|w| {
+                w.quota = Some(w.slots.values().map(Vec::len).sum());
+                w.key_play.errors = 0;
+            })
+        };
+        let running = if restarted {
+            drop(running);
+            fill();
+            start()
+        } else {
+            fill();
+            running
+        };
+        let tried = || node.with(|w| w.key_stores.len());
+        let before = tried();
+        let stored = || node.with(|w| !w.signing_keys.is_empty());
+        if kept {
+            running.wait_until("the key to be stored", stored);
+        } else {
+            running.wait_until("the key to be tried", || tried() >= before + 2);
+            assert!(!stored(), "no history, so nothing gives way");
+        }
+    }
 }

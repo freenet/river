@@ -32,6 +32,9 @@ mod emoji;
 pub mod example;
 mod icons;
 mod identity;
+pub mod message_history;
+#[cfg(test)]
+mod message_history_tests;
 /// What the identity dialogs say and hold, for tests that pin them to the web UI's.
 pub mod identity_texts {
     pub use super::identity::{
@@ -636,6 +639,8 @@ pub struct Chat {
     pub dm: dm_view::DmUi,
     /// The Discover rooms dialog ([`discover`]).
     pub discover: discover::DiscoverUi,
+    /// The Message history dialog ([`message_history`]).
+    pub history: message_history::HistoryUi,
     /// A modal notice shown when a River link in chat cannot be opened directly (`(title, body)`).
     pub link_notice: Option<(&'static str, String)>,
     /// What this device's avatar colours are made from ([`avatar_hue`]).
@@ -738,6 +743,7 @@ impl Chat {
         // from any node, and kept so a reopen that finds it unchanged still shows it.
         old.close_discover();
         std::mem::swap(&mut self.discover, &mut old.discover);
+        self.history.take_host(&mut old.history);
     }
 
     /// The hue of a member's avatar, by their [`Member::full_id`], in the room keyed `room`.
@@ -1059,6 +1065,7 @@ impl Chat {
             shortcuts_open: false,
             dm: Default::default(),
             discover: Default::default(),
+            history: Default::default(),
             link_notice: None,
             catching_up: true,
             full_list: false,
@@ -1857,6 +1864,7 @@ impl Chat {
             || self.status.open
             || self.settings.open
             || self.discover.open
+            || self.history.is_open()
             || self.shortcuts_open
             || self.link_menu.is_some()
             || self.link_notice.is_some()
@@ -1884,6 +1892,7 @@ impl Chat {
             self.overview,
             self.overview_tab == overview::Tab::Mentions,
             self.discover.open,
+            self.history.is_open(),
             self.shortcuts_open,
             self.link_menu.is_some(),
             self.room_menu.is_some(),
@@ -2620,6 +2629,7 @@ impl Chat {
             self.close_settings();
         }
         self.close_discover();
+        self.close_message_history();
         self.close_switcher();
         self.close_shortcuts();
         self.close_dialog();

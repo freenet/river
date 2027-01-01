@@ -7152,6 +7152,7 @@ const FIT_BUTTON_KEYS: &[&str] = &[
     "dm-invite-cancel",
     "dm-invite-send",
     "discover-close",
+    "message-history-close",
 ];
 
 /// Scenes (by name prefix) showing dialogs that hold variable-length content.
@@ -7165,6 +7166,7 @@ const FIT_SCENE_PREFIXES: &[&str] = &[
     "chat-revoke-deputy",
     "chat-member-modal",
     "chat-discover",
+    "chat-history",
     "not-installed-node",
 ];
 

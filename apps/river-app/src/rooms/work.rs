@@ -422,6 +422,8 @@ struct Task {
     step: Step,
     phase: Phase,
     out: Option<(Out, Instant)>,
+    /// A refused write already made the history give up space: a second refusal fails the task.
+    space_asked: bool,
     /// Connections dropped for this task's unanswered requests.
     reconnects: u32,
     /// Conflicts in the current write.
@@ -548,6 +550,7 @@ impl Task {
             step,
             phase: Phase::Read,
             out: None,
+            space_asked: false,
             reconnects: 0,
             conflicts: 0,
             failed: None,
@@ -980,9 +983,28 @@ impl Task {
     }
 }
 
+/// Whether the store has space for what a task writes. Message history fills the same store and
+/// gives way ([`super::history`]).
+#[derive(Default)]
+enum Space {
+    #[default]
+    Enough,
+    /// The store refused the task's write of `bytes` bytes, saying `why`.
+    Wanted {
+        task: u64,
+        bytes: usize,
+        why: String,
+    },
+    /// The history was asked to give up space.
+    Asked { task: u64, why: String },
+}
+
 /// The tasks, oldest first. Only the oldest one still working works.
 #[derive(Default)]
 pub struct Work {
+    /// There is a message history that can give up space, so a refused write is not the end.
+    pub(super) history_kept: bool,
+    space: Space,
     tasks: VecDeque<Task>,
     /// The rooms joined from their link whose first message the room has not taken yet, kept
     /// on disk ([`super::link_pending`]): set when a [`Kind::LinkJoin`] finishes, cleared by
@@ -1980,7 +2002,7 @@ impl Work {
         reading: bool,
         now: Instant,
     ) -> Option<ClientRequest<'static>> {
-        if reading {
+        if reading || !matches!(self.space, Space::Enough) {
             return None;
         }
         let unit = self.jitter_unit.unwrap_or_else(rand::random::<f64>);
@@ -2149,6 +2171,8 @@ impl Work {
     /// A chat delegate answer. True when it was the working task's.
     pub fn on_delegate(&mut self, answer: &ChatDelegateResponseMsg) -> bool {
         let rooms = self.dm_rooms.clone();
+        let history_kept = self.history_kept;
+        let mut space = Space::Enough;
         let Some(t) = self.active() else {
             return false;
         };
@@ -2213,15 +2237,59 @@ impl Work {
                             );
                         }
                     }
-                    CasStoreResult::Failed(e) => t.fail(
-                        format!("River's storage on this computer refused: {e}"),
-                        true,
-                    ),
+                    CasStoreResult::Failed(e) => {
+                        let why = format!("River's storage on this computer refused: {e}");
+                        if history_kept && !std::mem::replace(&mut t.space_asked, true) {
+                            space = Space::Wanted {
+                                task: t.id,
+                                bytes: match &t.phase {
+                                    Phase::Store { value, .. } => value.len(),
+                                    Phase::Read => 0,
+                                },
+                                why,
+                            };
+                            t.out = None;
+                            t.wipe();
+                        } else {
+                            t.fail(why, true)
+                        }
+                    }
                 }
             }
             _ => return false,
         }
+        if matches!(self.space, Space::Enough) {
+            self.space = space;
+        }
         self.note_done();
+        true
+    }
+
+    /// How many bytes a task needs space for, once per refusal. The answer comes through
+    /// [`Work::space_made`], and no task goes on before it.
+    pub fn space_wanted(&mut self) -> Option<usize> {
+        match std::mem::take(&mut self.space) {
+            Space::Wanted { task, bytes, why } => {
+                self.space = Space::Asked { task, why };
+                Some(bytes)
+            }
+            other => {
+                self.space = other;
+                None
+            }
+        }
+    }
+
+    /// Whether the history gave up space: the refused write is made again, or its task fails.
+    /// Returns whether anything was waiting for this.
+    pub fn space_made(&mut self, made: bool) -> bool {
+        let Space::Asked { task, why } = std::mem::take(&mut self.space) else {
+            return false;
+        };
+        if !made && let Some(t) = self.tasks.iter_mut().find(|t| t.id == task && t.running()) {
+            t.fail(why, true);
+            self.note_done();
+        }
         true
     }
 

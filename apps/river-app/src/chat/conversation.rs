@@ -196,7 +196,8 @@ fn header(chat: &Chat, room: &Room, narrow: bool, heights: Heights, p: &Palette,
     } else {
         header.center_y()
     };
-    for button in bell.into_iter().chain([toggle]) {
+    let search = super::message_history::header_button(chat, p);
+    for button in search.into_iter().chain(bell).chain([toggle]) {
         header = header.child(button.mt(if tall { 6.0 } else { 0.0 }));
     }
     header
@@ -822,6 +823,7 @@ fn history(chat: &Chat, room: &Room, p: &Palette, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
+                .children(super::message_history::older_button(chat, room, p))
                 .child(
                     items
                         .selection_group(true)
