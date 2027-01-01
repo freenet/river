@@ -194,6 +194,67 @@ test("a name taken while the proof runs is refused, and the next Send asks for a
   expect(panics).toEqual([]);
 });
 
+test("the name prompt refuses a name longer than the room allows", async ({ page }) => {
+  const panics = panicsOf(page);
+  await openRoom(page, "open");
+  expect(await callRiverTest(page, "setViewedNicknameLimit", "open", 5)).toBe(true);
+  await page.getByTestId("viewed-room-composer").fill("Hello in short");
+  await page.getByTestId("viewed-room-send").click();
+  const input = page.getByTestId("viewed-room-nickname-input");
+  const cont = page.getByTestId("viewed-room-nickname-continue");
+  const error = page.getByTestId("viewed-room-nickname-length-error");
+  await input.fill("Alexis");
+  await expect(cont).toBeDisabled();
+  await expect(error).toContainText("at most 5");
+  await expect(input).toHaveAttribute("aria-invalid", "true");
+  await input.press("Enter");
+  await expect(page.getByTestId("viewed-room-nickname-modal")).toBeVisible();
+  // Spaces at the ends are not part of the name that is posted.
+  await input.fill("Alexa ");
+  await expect(error).toHaveCount(0);
+  await expect(input).toHaveAttribute("aria-invalid", "false");
+  await cont.click();
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  expect(await callRiverTest(page, "currentRoomSelfNickname")).toBe("Alexa");
+  expect(panics).toEqual([]);
+});
+
+test("the suggested name fits a room that allows only short names", async ({ page }) => {
+  const panics = panicsOf(page);
+  await openRoom(page, "open");
+  expect(await callRiverTest(page, "setViewedNicknameLimit", "open", 5)).toBe(true);
+  await page.getByTestId("viewed-room-composer").fill("Skip the short name");
+  await page.getByTestId("viewed-room-send").click();
+  const input = page.getByTestId("viewed-room-nickname-input");
+  await expect(input).toBeVisible();
+  const suggested = await input.inputValue();
+  expect(suggested.length).toBeGreaterThan(0);
+  expect(suggested.length).toBeLessThanOrEqual(5);
+  await page.getByTestId("viewed-room-nickname-continue").click();
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  expect(await callRiverTest(page, "currentRoomSelfNickname")).toBe(suggested);
+  expect(panics).toEqual([]);
+});
+
+test("a nickname limit lowered while the proof runs is applied, and the next Send asks for another name", async ({ page }) => {
+  const panics = panicsOf(page);
+  await openRoom(page, "open");
+  await callRiverTest(page, "holdSolver", true);
+  const composer = page.getByTestId("viewed-room-composer");
+  await composer.fill("Just too long");
+  await sendFirst(page, "Alexis");
+  expect(await callRiverTest(page, "setViewedNicknameLimit", "open", 5)).toBe(true);
+  await callRiverTest(page, "holdSolver", false);
+  await expect(page.getByTestId("viewed-room-join-error")).toContainText("longer than this room allows", { timeout: 30_000 });
+  await expect(composer).toHaveValue("Just too long");
+  expect(await callRiverTest(page, "roomMessageCount", "Just too long")).toBe(0);
+  await sendFirst(page, "Alexa");
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  expect(await callRiverTest(page, "roomMessageCount", "Just too long")).toBe(1);
+  expect(await callRiverTest(page, "currentRoomSelfNickname")).toBe("Alexa");
+  expect(panics).toEqual([]);
+});
+
 test("Continue without typing posts under the suggested name", async ({ page }) => {
   const panics = panicsOf(page);
   await openRoom(page, "open");

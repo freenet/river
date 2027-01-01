@@ -9,7 +9,6 @@ use crate::components::conversation::avatar;
 use crate::components::icons::{
     line_icon, CHEVRON_DOWN_ICON_PATH, CHEVRON_UP_ICON_PATH, MENU_ICON_PATH,
 };
-use crate::components::room_list::receive_invitation_modal::invitation_accept_disabled;
 use crate::public_join::{self, offers_join, JoinPhase, JOIN};
 use crate::public_room::{
     close, composer_note, fetch_action, request_fetch, resume, retry, retry_handle, waiting_hint,
@@ -20,6 +19,7 @@ use crate::short_resolve;
 use crate::util::display_name::{contains_hidden_chars, display_nickname, EMOJI_REJECTION_MESSAGE};
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
+use river_core::room_state::configuration::Configuration;
 use river_core::room_state::member::MemberId;
 use river_core::room_state::ChatRoomStateV1;
 use std::collections::HashMap;
@@ -1047,6 +1047,27 @@ fn names_in_use(
     }
 }
 
+/// The viewed room's configuration, for the join prompt to refuse a name
+/// longer than its owner allows. `None` when it cannot be read for this render,
+/// which asks for another render; the join checks the limit again before it
+/// signs anything.
+fn viewed_config(owner_vk: &VerifyingKey) -> Option<Configuration> {
+    match VIEWED_ROOM.try_read() {
+        Ok(viewed) => match viewed.as_ref() {
+            Some(ViewedRoom {
+                owner_vk: Some(o),
+                status: ViewedRoomStatus::Public(state),
+                ..
+            }) if o == owner_vk => Some(state.configuration.configuration.clone()),
+            _ => None,
+        },
+        Err(_) => {
+            crate::util::name_collision::render_again_after_busy_read();
+            None
+        }
+    }
+}
+
 /// What a confirmed name means: the default itself, or nothing, is "no
 /// choice", so the join keeps whatever default its own key gives.
 fn name_choice(default: &str, typed: &str) -> Option<String> {
@@ -1072,6 +1093,10 @@ fn NicknamePrompt(
         std::rc::Rc<crate::util::name_collision::RoomNames>,
         Option<MemberId>,
     )>,
+    /// The room's configuration (`viewed_config`): a name longer than it
+    /// allows is refused here.
+    #[props(default)]
+    config: Option<Configuration>,
 ) -> Element {
     let mut nickname = use_signal({
         let default = default.clone();
@@ -1083,12 +1108,15 @@ fn NicknamePrompt(
     let mut cancel_el = use_signal(|| None::<std::rc::Rc<MountedData>>);
     let on_cancel_nick = use_callback(move |_| on_done.call(NameAnswer::Cancel));
     let has_emoji = contains_hidden_chars(&nickname.read());
-    let too_long = nickname.read().len() > river_core::room_state::member_info::NICKNAME_CEILING;
+    // The name is posted without the spaces around it (`name_choice`).
+    let too_long = config.as_ref().and_then(|config| {
+        river_core::room_state::member_info::nickname_refusal(nickname.read().trim().len(), config)
+    });
     let taken = taken.as_ref().and_then(|(names, me)| {
         crate::util::name_collision::nickname_refusal(names, &nickname.read(), *me)
     });
-    let disabled = taken.is_some() || invitation_accept_disabled(&nickname.read(), None);
-    let invalid = has_emoji || taken.is_some();
+    let invalid = has_emoji || too_long.is_some() || taken.is_some();
+    let disabled = invalid || nickname.read().trim().is_empty();
     rsx! {
         div {
             // The layer scrolls and the dialog centres with `m-auto`, which
@@ -1190,9 +1218,12 @@ fn NicknamePrompt(
                         if has_emoji {
                             p { class: "mt-1 text-xs text-danger", role: "alert", "{EMOJI_REJECTION_MESSAGE}" }
                         }
-                        if too_long {
-                            p { class: "mt-1 text-xs text-danger", role: "alert",
-                                "That display name is too long."
+                        if let Some(too_long) = too_long {
+                            p {
+                                "data-testid": "viewed-room-nickname-length-error",
+                                class: "mt-1 text-xs text-danger",
+                                role: "alert",
+                                "{too_long}"
                             }
                         }
                         if let Some(taken) = taken {
@@ -1384,12 +1415,9 @@ pub(crate) fn JoinComposer(
     };
     let can_send = !draft.read().trim().is_empty() && phase != JoinPhase::Submitting;
 
-    // The name chosen was taken by someone else while the proof ran: the next
-    // Send asks for a name again.
-    let ask_again = matches!(
-        phase,
-        JoinPhase::Failed(public_join::JoinFailure::NameTaken)
-    );
+    // The name chosen was taken by someone else, or the room's limit lowered
+    // below it, while the proof ran: the next Send asks for a name again.
+    let ask_again = matches!(&phase, JoinPhase::Failed(f) if f.asks_for_name());
 
     // Sends the draft now.
     let mut do_send = move || {
@@ -1503,7 +1531,12 @@ pub(crate) fn JoinComposer(
 
     rsx! {
         if let Some(default) = nick_prompt.read().clone() {
-            NicknamePrompt { default, on_done: on_nickname, taken: names_in_use(&owner_vk) }
+            NicknamePrompt {
+                default,
+                on_done: on_nickname,
+                taken: names_in_use(&owner_vk),
+                config: viewed_config(&owner_vk),
+            }
         }
         div { class: "border-t border-border",
         div { class: "px-3 md:px-5 py-3 conversation-column",
