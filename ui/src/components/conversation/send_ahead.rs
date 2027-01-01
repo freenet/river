@@ -104,9 +104,10 @@ fn plan(
 /// `Some`, record and commit in a later macrotask: a signal write now would
 /// re-render before the update leaves the page.
 ///
-/// If the room's secret rotates between the two, the entry is sealed again and
-/// sent again, so a private message could show twice. Nothing is lost, and
-/// the gap is one macrotask.
+/// If the room's secret rotates between the two, the commit treats the entry as
+/// unsent: it is sealed and sent again, or fails back to the composer if this
+/// device lacks the new secret. A private message could then show twice. Nothing
+/// is lost, and the gap is one macrotask.
 pub(crate) fn try_send(
     room: VerifyingKey,
     id: u64,
@@ -283,6 +284,24 @@ mod tests {
         assert!(plan(&data, &[], &data.room_state, None).is_none());
     }
 
+    /// The commit watches which messages a newcomer's cap drops.
+    #[test]
+    fn a_newcomers_message_is_left_to_the_ordinary_path() {
+        use river_core::room_state::provisional::{
+            AdmissionEvidence, AuthorizedProvisionalMember, ProvisionalMember,
+        };
+        let mut data = room();
+        let entry = AuthorizedProvisionalMember {
+            provisional: ProvisionalMember {
+                member_vk: owner_sk().verifying_key(),
+                evidence: AdmissionEvidence::Pow { nonce: 0 },
+            },
+            signature: owner_sk().sign(b""),
+        };
+        data.room_state.provisional.entries.push(entry);
+        assert!(plan(&data, &ready(&owner_sk(), "hello"), &data.room_state, None).is_none());
+    }
+
     /// Sealed under a secret the room, or this device, has moved on from: it
     /// would reach a member the rotation excluded. The commit seals it again.
     #[test]
@@ -417,6 +436,22 @@ mod tests {
             commit_ready_now(room, Some(sent));
             let shown = shown(&room);
             assert!(shown.contains(&"other".to_string()) && shown.contains(&"hello".to_string()));
+            assert!(pass_sends(&room));
+        });
+    }
+
+    /// A second message is signed between the first one's send and its commit.
+    /// Taking over the first one's state would drop the second.
+    #[test]
+    fn a_message_signed_since_the_send_is_committed_too() {
+        in_runtime(|| {
+            let (room, sent) = sent_ahead(self::room());
+            OUTBOX.with_mut(|o| {
+                let (id, sig) = queue(o, &owner_sk(), "second", 2);
+                o.record_signature(&room, id, 0, sig);
+            });
+            commit_ready_now(room, Some(sent));
+            assert_eq!(shown(&room), ["earlier", "hello", "second"]);
             assert!(pass_sends(&room));
         });
     }
