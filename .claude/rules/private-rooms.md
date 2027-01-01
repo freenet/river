@@ -345,6 +345,12 @@ plaintext nickname.
 arrives — and emits a standalone `member_info`-only UPDATE delta. The heal is
 skipped under a `--signing-key` override that selects an identity other than
 the room's stored one (the persisted nickname/secrets are not that identity's).
+A non-owner heals only while in the room and only if they survive the cleanup
+that every update triggers, whatever the repair (first record, key upgrade or
+reseal): otherwise the update would remove them, or touch a record kept only as
+ban evidence. For the same reason `set_nickname` and a present member's
+`update_own_deputies` go through `own_record_update`, which adds a join event
+when the room would otherwise prune the member and drop the change.
 Wiring is pinned by `member_info_heal_wiring_pinned` in `cli/src/storage.rs`;
 behaviour by the `heal_*` tests in `cli/src/private_room.rs`.
 
