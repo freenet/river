@@ -23,6 +23,11 @@ use std::time::{Duration, Instant};
 /// The web container contract id of the River web app whose identity River asks for.
 pub const RIVER_WEB_APP: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";
 
+/// The address River moves to (freenet/freenet-core#6568). Only links use it: the app keeps asking
+/// for the identity of [`RIVER_WEB_APP`], which every chat-delegate generation answers, while the
+/// older ones answer this one as if they held nothing. Both reach the same storage.
+pub const RIVER_WEB_APP_NEXT: &str = "GG5tGcBPGmRpGhNsyyo961pwxzjch4TmFBFkPtpvQacF";
+
 /// The name the approval page shows (labelled there as unverified).
 pub const CLIENT_NAME: &str = "River desktop app";
 

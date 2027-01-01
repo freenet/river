@@ -224,6 +224,26 @@ pub fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// Whether River runs in a frame rather than as the top-level page. River is
+/// only ever top-level in development, or framed by the gateway's shell page,
+/// so "framed" means "in the gateway shell".
+pub fn is_framed() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(window) = web_sys::window() else {
+            return false;
+        };
+        match window.parent() {
+            Ok(Some(parent)) => !js_sys::Object::is(parent.as_ref(), window.as_ref()),
+            _ => false,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
 /// Whether the media query `query` matches now; `None` where there is no
 /// `matchMedia` (and off the web).
 pub fn media_matches(query: &str) -> Option<bool> {

@@ -1006,6 +1006,7 @@ pub use runtime::{
     is_reloading, mark_ready, note_sync_queued, on_connected, on_disconnected, on_page_visible,
     reload_now, snooze, UPDATE_NOTICE,
 };
+pub(crate) use runtime::{open_path, path_for_this_page, user_is_busy_now};
 
 #[cfg(target_arch = "wasm32")]
 mod runtime {
@@ -1252,16 +1253,6 @@ mod runtime {
             .then(|| state.observed.target(&WATCHED))
     }
 
-    fn is_framed() -> bool {
-        let Some(window) = web_sys::window() else {
-            return false;
-        };
-        match window.parent() {
-            Ok(Some(parent)) => !js_sys::Object::is(parent.as_ref(), window.as_ref()),
-            _ => false,
-        }
-    }
-
     /// Hand the reload to the shell (framed) or do it (top level). Returns
     /// whether it was issued.
     fn navigate(param: &str) -> bool {
@@ -1279,7 +1270,34 @@ mod runtime {
             param,
         );
         info!("generation watch: reloading to {href}");
-        if is_framed() {
+        open_href(&location, &href)
+    }
+
+    /// [`user_is_busy`] for River's move to its new address (`app_move`).
+    pub(crate) fn user_is_busy_now() -> bool {
+        user_is_busy()
+    }
+
+    /// Open the path `path_for` makes of this page's query and fragment.
+    /// Returns whether it was issued.
+    pub(crate) fn open_path(path_for: impl FnOnce(&str, &str) -> String) -> bool {
+        let href = path_for_this_page(path_for);
+        location().is_some_and(|location| open_href(&location, &href))
+    }
+
+    /// What `path_for` makes of this page's query and fragment.
+    pub(crate) fn path_for_this_page(path_for: impl FnOnce(&str, &str) -> String) -> String {
+        let (search, hash) = location()
+            .map(|l| (l.search().unwrap_or_default(), l.hash().unwrap_or_default()))
+            .unwrap_or_default();
+        let processed =
+            crate::components::room_list::receive_invitation_modal::processed_hash_for_reload();
+        path_for(&search, &reload_fragment(&hash, &processed))
+    }
+
+    /// Hand `href` to the shell (framed) or open it (top level).
+    fn open_href(location: &web_sys::Location, href: &str) -> bool {
+        if crate::util::is_framed() {
             // The shell silently ignores a `navigate` href over 4096 UTF-16
             // units. Count that as never posted, so the page may reconnect.
             // (Byte length is never smaller, so this errs on the safe side.)
@@ -1290,7 +1308,7 @@ mod runtime {
             let msg = js_sys::Object::new();
             let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &JsValue::TRUE);
             let _ = js_sys::Reflect::set(&msg, &"type".into(), &"navigate".into());
-            let _ = js_sys::Reflect::set(&msg, &"href".into(), &href.as_str().into());
+            let _ = js_sys::Reflect::set(&msg, &"href".into(), &href.into());
             let posted = web_sys::window()
                 .and_then(|w| w.parent().ok().flatten())
                 .map(|parent| parent.post_message(&msg, "*").is_ok())
@@ -1300,7 +1318,7 @@ mod runtime {
             }
             posted
         } else {
-            match location.replace(&href) {
+            match location.replace(href) {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("generation watch: reload failed: {e:?}");
@@ -1628,6 +1646,15 @@ mod runtime {
     pub fn on_page_visible() {}
     pub fn reload_now() {}
     pub fn snooze() {}
+    pub(crate) fn user_is_busy_now() -> bool {
+        false
+    }
+    pub(crate) fn open_path(_path_for: impl FnOnce(&str, &str) -> String) -> bool {
+        false
+    }
+    pub(crate) fn path_for_this_page(path_for: impl FnOnce(&str, &str) -> String) -> String {
+        path_for("", "")
+    }
 }
 
 #[cfg(test)]

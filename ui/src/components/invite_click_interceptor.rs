@@ -35,6 +35,7 @@
 //! share links that happen to carry `?invitation=`, freenet.org, etc.) is
 //! untouched.
 
+use super::app::app_move::{contract_id_in, is_river};
 use dioxus::logger::tracing::warn;
 use dioxus::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -152,20 +153,14 @@ pub(crate) fn invitation_code_to_intercept(
     // The gateway serves webapps under `/v1/` and `/v2/`. Either route on
     // either side names the same River, so match the contract id, not the
     // route (a v1 invite clicked on a v2 page is still ours).
-    const MARKERS: [&str; 2] = ["/v1/contract/web/", "/v2/contract/web/"];
-    let strip_marker = |path: &'_ str| -> Option<String> {
-        MARKERS
-            .iter()
-            .find_map(|m| path.strip_prefix(m))
-            .map(str::to_string)
-    };
-    let page_rest = strip_marker(pathname)?;
-    let own_id = page_rest.split('/').next()?;
-    if own_id.is_empty() {
+    let own_id = contract_id_in(pathname)?;
+    let href_path = href.strip_prefix(origin)?;
+    let href_id = contract_id_in(href_path)?;
+    // River has two addresses; a link to either is for the River on this page.
+    if href_id != own_id && !(is_river(href_id) && is_river(own_id)) {
         return None;
     }
-    let href_rest = strip_marker(href.strip_prefix(origin)?)?;
-    let after_prefix = href_rest.strip_prefix(own_id)?;
+    let after_prefix = &href_path["/v1/contract/web/".len() + href_id.len()..];
     // The id must end here, not merely share a prefix with a longer one.
     if !after_prefix.starts_with(['/', '?']) {
         return None;
@@ -187,6 +182,28 @@ pub(crate) fn invitation_code_to_intercept(
 #[cfg(test)]
 mod tests {
     use super::invitation_code_to_intercept;
+
+    /// River has two addresses (freenet/freenet-core#6568): an invitation that
+    /// names either opens in the River on the page. Any other app's does not.
+    #[test]
+    fn an_invitation_to_either_river_address_is_ours() {
+        use crate::components::app::app_move::{RIVER_APP, RIVER_APP_NEXT};
+        let origin = "http://127.0.0.1:7509";
+        let code = |page: &str, link: &str| {
+            invitation_code_to_intercept(
+                &format!("{origin}/v1/contract/web/{link}/?invitation=abc"),
+                origin,
+                &format!("/v2/contract/web/{page}/"),
+            )
+        };
+        for page in [RIVER_APP, RIVER_APP_NEXT] {
+            for link in [RIVER_APP, RIVER_APP_NEXT] {
+                assert_eq!(code(page, link).as_deref(), Some("abc"), "{page} {link}");
+            }
+            assert_eq!(code(page, "otherapp"), None);
+            assert_eq!(code("otherapp", page), None);
+        }
+    }
 
     const ORIGIN: &str = "http://127.0.0.1:7509";
     const RIVER: &str = "raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv";

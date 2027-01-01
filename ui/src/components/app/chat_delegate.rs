@@ -6852,14 +6852,15 @@ mod tests {
     /// 0.8.0): the delegate links the room-state code that change edits. V43
     /// (`d9f64f34…`) is the outgoing generation.
     ///
-    /// Updated for V44 (room merge fixes, river-core 0.8.0 -> 0.8.1). V44
-    /// (`c104ed88…`) is the outgoing generation.
+    /// Updated for V44 (the delegate gives River's next web address the storage
+    /// of its first, freenet/freenet-core#6568). V44 (`c104ed88…`) is the
+    /// outgoing generation.
     #[test]
     fn chat_delegate_wasm_is_byte_identical() {
         let bytes = include_bytes!("../../../public/contracts/chat_delegate.wasm");
         assert_eq!(
             blake3::hash(bytes).to_hex().as_str(),
-            "b74be6c88655fe8a30eb21453dc1f19e0a60b30a3b6ead57a3eb3da499f251ef",
+            "0077cdfe0adddc2d23c7226128acae62d6c0ec7c09535dd9fd7702dfb0d5663e",
             "chat_delegate.wasm changed, which re-keys the delegate; if the change is \
              intentional, follow .claude/rules/delegate-migration.md \
              (cargo make add-migration) and update this pin in the same commit"
@@ -12066,6 +12067,13 @@ pub(crate) fn migration_may_announce_migrating_core(recovery_latch: u64, attempt
 /// (probes fired — a migration might still arrive) or resolve to `Loaded`
 /// (nothing more is coming) — see [`load_state_after_probe_legacy`].
 pub(crate) async fn fire_legacy_migration_request() -> bool {
+    // At River's new address no generation may be able to answer yet: nothing
+    // goes out, and nothing is concluded or recorded about them.
+    if super::app_move::here() == super::app_move::Address::Next
+        && super::freenet_api::archived_recovery::asked_generations().is_empty()
+    {
+        return false;
+    }
     // A previous sweep with this delegate and generation set proved every
     // generation empty (freenet/river#972): nothing to find, so resolve as a
     // sweep that found nothing. The read comes FIRST, before the session guard

@@ -1,4 +1,4 @@
-import { Page } from "@playwright/test";
+import { Frame, Page } from "@playwright/test";
 
 export type RoomsLoadState = "loading" | "migrating" | "failed" | "loaded";
 
@@ -218,6 +218,8 @@ type RiverTestHooks = {
   // The connection pill's status, through the app's deferred status setter.
   // "error" is a closed connection; "error:<message>" a Disconnected report with that text.
   setSyncStatus(status: SyncStatus): void;
+  // The node rejects the auth token of a new connection, as it does after a restart.
+  rejectAuthToken(): void;
   // A connection error report with one of the report labels.
   setSyncErrorReport(label: ReportLabel, summary: string, detail: string): void;
   // The current room as still subscribing, with the sync pass having skipped its unsent
@@ -264,7 +266,7 @@ type ReportLabel =
 
 // One hook per round trip.
 export async function callRiverTest<K extends keyof RiverTestHooks>(
-  page: Page,
+  page: Page | Frame,
   name: K,
   ...args: Parameters<RiverTestHooks[K]>
 ): Promise<ReturnType<RiverTestHooks[K]>> {

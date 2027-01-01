@@ -2633,6 +2633,19 @@ pub fn install_test_hooks() {
         .into_js_value(),
     );
 
+    // The node rejects the auth token of a new connection, as it does after a
+    // restart.
+    set_hook(
+        "rejectAuthToken",
+        Closure::<dyn FnMut()>::new(move || {
+            use crate::components::app::freenet_api::connection_manager::{
+                control, on_auth_rejected,
+            };
+            on_auth_rejected(control::get().begin_attempt(), "AUTH_TOKEN_INVALID");
+        })
+        .into_js_value(),
+    );
+
     // A connection error report with a given label (one of the report
     // labels in `error_report.rs`), summary and detail.
     set_hook(
