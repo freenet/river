@@ -33,11 +33,12 @@ use rune_kit::{Button, ButtonVariant, Kit, ScrollBar, TextInput};
 use river_discover::atlas::RoomHit;
 use river_discover::view::{
     DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LOADING_BODY, LOADING_TITLE, NO_MATCH, Pane,
-    attribution, availability_note, narrowed, pane, tag_chips,
+    activity_label, attribution, availability_note, narrowed, pane, tag_chips,
 };
 use river_discover::{DiscoverIndex, Unavailable};
 
 use super::dialog_kit::{self as dk, DialogSpec};
+use super::node_status::now_secs;
 use super::style::{self as st, Palette};
 use super::view::label;
 use super::{Chat, DialogKind};
@@ -179,7 +180,12 @@ impl Chat {
     /// one per room (a card's key is its room's).
     pub fn discover_shown(&self) -> Vec<&RoomHit> {
         let mut hits = match shown(&self.discover.index) {
-            Pane::List(hits) => narrowed(hits, &self.discover.query.text, &self.discover.tags),
+            Pane::List(hits) => narrowed(
+                hits,
+                &self.discover.query.text,
+                &self.discover.tags,
+                now_secs(),
+            ),
             _ => Vec::new(),
         };
         let mut seen = std::collections::HashSet::new();
@@ -316,12 +322,20 @@ fn small_tag(text: String, p: &Palette) -> El {
 /// any snippet carries its own attribution below it.
 fn card(hit: &RoomHit, member: bool, p: &Palette) -> El {
     let owner = hit.owner_key.clone();
-    let title = col().grow(1.0).min_w(0.0).child(
+    let mut title = col().grow(1.0).min_w(0.0).child(
         label(hit.title.clone(), st::ROOM_STRONG, p.text)
             .wrap()
             .w_full()
             .key(format!("discover-card-title-{}", hit.owner_key)),
     );
+    if let Some(activity) = activity_label(hit.activity.as_ref(), now_secs()) {
+        title = title.gap(4.0).child(
+            label(activity, st::SMALL, p.text_muted)
+                .wrap()
+                .w_full()
+                .key(format!("discover-card-activity-{}", hit.owner_key)),
+        );
+    }
     let mut side = col().gap(4.0);
     if hit.featured {
         side = side.child(
@@ -524,7 +538,13 @@ pub(super) fn discover_dialog(chat: &Chat, win_h: f32, k: &Kit, layer: &mut Vec<
 /// Listings for the scenes: two rooms anyone could join, one of them featured, one Atlas could
 /// not reach lately, and one whose owner key is an example room's (so it is in the list).
 pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
+    use river_discover::activity::Activity;
     use river_discover::atlas::{Availability, TextSource};
+    // Read by Atlas a minute ago, the newest message `ago` seconds before that.
+    let active = |ago: u64, people: u32| {
+        let read = now_secs().saturating_sub(60);
+        Activity::decode(&format!("{read}.{}.{people}", read.saturating_sub(ago)))
+    };
     let hit = |owner: &str, title: &str, snippet: &str, tags: &[&str]| RoomHit {
         owner_key: owner.to_owned(),
         subject_id: owner.to_owned(),
@@ -539,6 +559,7 @@ pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
         landing: Some("general".to_owned()),
         has_adult_sections: Some(false),
         config_version: None,
+        activity: None,
     };
     let mut open = hit(
         "6MpL9vJ2k1cQw8rT5yZ3nB7xH4dF2aS9uE1oG6iK8mN",
@@ -547,6 +568,7 @@ pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
         &["freenet", "help"],
     );
     open.featured = true;
+    open.activity = active(600, 20);
     let mut garden = hit(
         "9QwE2rT6yU1iO5pA8sD3fG7hJ4kL2zX6cV9bN1mQ3wE",
         "Slow Gardening",
@@ -554,6 +576,7 @@ pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
         &["hobby", "chat"],
     );
     garden.snippet_source = Some(TextSource::Llm);
+    garden.activity = active(3 * 86_400, 2);
     let mut far = hit(
         "3ZxC5vB8nM2aS6dF9gH1jK4lQ7wE3rT6yU9iO2pA5sD",
         "Local History",
@@ -561,11 +584,12 @@ pub fn example_hits(member_key: &str) -> Vec<RoomHit> {
         &["history"],
     );
     far.availability = Availability::Unreachable;
-    let member = hit(
+    let mut member = hit(
         member_key,
         "Town Square",
         "A room you are already in.",
         &["chat"],
     );
+    member.activity = active(12 * 86_400, 0);
     vec![open, garden, far, member]
 }

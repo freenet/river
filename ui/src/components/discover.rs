@@ -8,7 +8,7 @@ use crate::components::icons::{line_icon, SEARCH_ICON_PATH};
 use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
 use crate::discover_view::{
-    attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN,
+    activity_label, attribution, availability_note, narrow, pane, tag_chips, Pane, DISCOVER_OPEN,
     DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY, LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
@@ -156,8 +156,9 @@ pub fn DiscoverPane() -> Element {
                             }
                         },
                         Pane::List(hits) => {
+                            let now = now_secs();
                             let chips = tag_chips(hits);
-                            let shown = narrow(hits, &query.read(), &selected.read());
+                            let shown = narrow(hits, &query.read(), &selected.read(), now);
                             rsx! {
                                 div { class: "relative mb-3",
                                     span { class: "absolute left-3 top-1/2 -translate-y-1/2 text-text-muted pointer-events-none",
@@ -212,7 +213,12 @@ pub fn DiscoverPane() -> Element {
                                 } else {
                                     ul { class: "space-y-3", "data-testid": "discover-list",
                                         for hit in shown {
-                                            Card { key: "{hit.owner_key}", hit }
+                                            Card {
+                                                key: "{hit.owner_key}",
+                                                // Made here: a card whose hit is the same is not drawn again.
+                                                activity: activity_label(hit.activity.as_ref(), now),
+                                                hit,
+                                            }
                                         }
                                     }
                                 }
@@ -248,8 +254,14 @@ fn Notice(
     }
 }
 
+fn now_secs() -> u64 {
+    crate::util::get_current_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[component]
-fn Card(hit: RoomHit) -> Element {
+fn Card(hit: RoomHit, activity: Option<String>) -> Element {
     let note = availability_note(hit.availability);
     let owner_key = hit.owner_key.clone();
     rsx! {
@@ -270,6 +282,9 @@ fn Card(hit: RoomHit) -> Element {
                             span { class: "text-[11px] text-text-muted", "data-testid": "discover-card-unavailable", "{note}" }
                         }
                     }
+                }
+                if let Some(activity) = activity {
+                    span { class: "block mt-1 text-xs text-text-muted", "data-testid": "discover-card-activity", "{activity}" }
                 }
                 if !hit.snippet.is_empty() {
                     span { class: "block mt-2 text-sm text-text break-words", "data-testid": "discover-card-snippet", "{hit.snippet}" }
