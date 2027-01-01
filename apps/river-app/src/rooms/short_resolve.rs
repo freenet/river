@@ -13,8 +13,9 @@ use crate::short_handle::{ShortError, ShortHandle, resolve_state};
 /// Web UI parity (`ui/src/short_resolve.rs`): retry once after 7 s, time out at 20 s.
 const LOOKUP_RETRY_AFTER: Duration = Duration::from_secs(7);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
-/// Maximum time the first GET waits behind `busy` background traffic before sending anyway so a
-/// stalled room read or update never starves a short-link lookup up to `FETCH_TIMEOUT`.
+/// How long after the link was opened `busy` background traffic may hold back its GET, whether the
+/// first or one sent again after a reconnect or an error, so a stalled room read or update never
+/// starves a short-link lookup up to `FETCH_TIMEOUT`.
 const BUSY_GRACE: Duration = Duration::from_secs(5);
 /// How long an abandoned GET's unnamed errors are still kept off other requests, matching the
 /// node's ~60 s GET retry window (`session.rs::late_reads`).
@@ -172,7 +173,8 @@ impl ShortResolver {
     }
 
     /// Advance the pending lookup: enforce `FETCH_TIMEOUT` whether online or offline, send the
-    /// initial GET once the connection is not `busy`, and send one retry after `LOOKUP_RETRY_AFTER`.
+    /// GET once the connection is not `busy` or `BUSY_GRACE` has passed, and send one retry after
+    /// `LOOKUP_RETRY_AFTER`.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -208,8 +210,7 @@ impl ShortResolver {
             return (reqs, None);
         };
         if !p.asked {
-            let allow_busy_break = !p.sent_once && now.duration_since(p.started) >= busy_grace;
-            if busy && !allow_busy_break {
+            if busy && now.duration_since(p.started) < busy_grace {
                 return (reqs, None);
             }
             let id = p.resolver_id;
@@ -799,5 +800,37 @@ mod tests {
             1
         );
         assert!(r.has_out());
+    }
+
+    /// A GET lost to a reconnect, or one that failed, is sent again by the same rule as the first:
+    /// busy traffic holds it back only until `busy_grace` after the link was opened.
+    #[test]
+    fn busy_grace_applies_to_a_get_sent_again() {
+        let owner = SigningKey::from_bytes(&[97; 32]).verifying_key();
+        let handle = ShortHandle::derive(owner.as_bytes());
+        let error = format!("failed {}", handle.resolver_instance_id());
+        let lose = |r: &mut ShortResolver, reconnect: bool, now| {
+            if reconnect {
+                r.on_connected();
+            } else {
+                assert_eq!(r.on_error(&error, false, now), (true, None));
+            }
+        };
+        for reconnect in [true, false] {
+            let mut r = ShortResolver::default();
+            let t0 = Instant::now();
+            let at = |secs| t0 + Duration::from_secs(secs);
+            r.begin(handle, t0);
+            assert_eq!(r.tick(t0, true, false).0.len(), 1);
+            lose(&mut r, reconnect, at(1));
+            assert!(r.tick(at(4), true, true).0.is_empty());
+            assert_eq!(r.tick(at(5), true, true).0.len(), 1);
+
+            // Lost close to the 20 s deadline: there is no time for another wait.
+            r.begin(handle, t0);
+            assert_eq!(r.tick(t0, true, false).0.len(), 1);
+            lose(&mut r, reconnect, at(16));
+            assert_eq!(r.tick(at(16), true, true).0.len(), 1);
+        }
     }
 }

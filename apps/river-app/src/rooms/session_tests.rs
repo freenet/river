@@ -13190,6 +13190,113 @@ fn short_link_breaks_through_persistent_busy_after_busy_grace() {
     });
 }
 
+/// An error that names nothing, while a short-link GET sent after `busy_grace` is out beside a
+/// read of the stored rooms, could be either's: it does not end the read, whose requests are still
+/// out. Nor does one that comes while a lookup given up on may still fail and a new one is out. An
+/// error of the delegate's is the read's whatever else is out.
+#[test]
+fn an_unnamed_error_beside_a_short_link_does_not_abort_the_stored_rooms_read() {
+    let owner = SigningKey::from_bytes(&[96; 32]).verifying_key();
+    let handle = crate::short_handle::ShortHandle::derive(owner.as_bytes());
+    let resolver_id = handle.resolver_instance_id();
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        refresh: Duration::from_millis(200),
+        delegate_deadline: Duration::from_secs(60),
+        key_delay: Duration::from_secs(3600),
+        short_resolve_timeouts: Some((Duration::from_secs(3600), Duration::from_secs(3600))),
+        short_busy_grace: Some(Duration::from_millis(50)),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&a], "short-vs-reload", pace);
+    node.with(|w| w.read_play = ReadPlay::Silence);
+    let lists = node.with(|w| {
+        w.silence_next_list = true;
+        w.lists
+    });
+    session.wait_on_one_connection(&node, "a stored-rooms read is out", || {
+        node.with(|w| w.lists > lists && !w.silence_next_list)
+    });
+    let lists = node.with(|w| w.lists);
+    let unnamed_error = |sync: &str| {
+        node.with(|w| {
+            w.push_error(
+                ErrorKind::OperationError {
+                    cause: "GET failed".into(),
+                }
+                .into(),
+            );
+            w.notify_full(&a, sync);
+        });
+        session.wait_rooms("the error was handled", |rooms, _, _| {
+            rooms
+                .iter()
+                .any(|r| r.messages.iter().any(|m| m.text == sync))
+        });
+    };
+    // No lookup is pending below, so a read that had been aborted would be followed by the next
+    // within `refresh`.
+    let assert_read_goes_on = |what: &str| {
+        session.list(Action::CancelShortLink);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(node.with(|w| w.lists), lists, "{what}");
+    };
+
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_on_one_connection(&node, "the lookup is sent after the busy grace", || {
+        node.with(|w| w.reads_of(resolver_id) == 1)
+    });
+    unnamed_error("sync1");
+    assert_read_goes_on("an unnamed error beside a lookup aborted the stored-rooms read");
+
+    session.list(Action::ResolveShortLink { handle: handle.0 });
+    session.wait_on_one_connection(&node, "a second lookup is sent", || {
+        node.with(|w| w.reads_of(resolver_id) == 2)
+    });
+    unnamed_error("sync2");
+    assert_read_goes_on("a late lookup's unnamed error aborted the stored-rooms read");
+
+    node.with(|w| {
+        w.push_error(
+            ErrorKind::RequestError(RequestError::DelegateError(DelegateError::ExecutionError(
+                "cannot list".into(),
+            )))
+            .into(),
+        )
+    });
+    session.wait_on_one_connection(&node, "a delegate error ends the read", || {
+        node.with(|w| w.lists > lists)
+    });
+}
+
+/// With nothing else out, an error that names nothing is the stored rooms read's: it ends at once
+/// instead of at `delegate_deadline`.
+#[test]
+fn a_lone_unnamed_error_ends_the_stored_rooms_read() {
+    let node = fake_node(vec![]);
+    let a = TestRoom::new(1, "A", 1, &["a1"]);
+    let pace = Pace {
+        refresh: Duration::from_millis(200),
+        delegate_deadline: Duration::from_secs(60),
+        key_delay: Duration::from_secs(3600),
+        ..quick()
+    };
+    let (session, _dir) = following(&node, &[&a], "lone-vs-reload", pace);
+    let lists = node.with(|w| {
+        w.silence_next_list = true;
+        w.lists
+    });
+    session.wait_on_one_connection(&node, "a stored-rooms read is out", || {
+        node.with(|w| w.lists > lists && !w.silence_next_list)
+    });
+    let lists = node.with(|w| w.lists);
+    node.with(|w| w.push_error(ErrorKind::FailedOperation.into()));
+    session.wait_on_one_connection(&node, "the next read starts", || {
+        node.with(|w| w.lists > lists)
+    });
+}
+
 /// The signing key sweep sends nothing beside a short-link lookup: an error that names nothing
 /// could then be either's, so nobody would take it and the lookup's quick retry would be lost.
 #[test]

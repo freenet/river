@@ -1430,6 +1430,14 @@ fn follow_on(
                 let now = Instant::now();
                 let other = other_out(&subs, &resyncs, reload.is_some(), rooms, now);
                 let alone = other.none();
+                // Likewise, whether only the read of the stored rooms could have caused it.
+                let reload_alone = OtherOut {
+                    reading_store: false,
+                    ..other
+                }
+                .none()
+                    && !rooms.outbox.work.has_out()
+                    && !rooms.outbox.has_stale();
                 let short_unnamed_alone = names_nothing(&e)
                     && rooms.short_resolver.has_out()
                     && !rooms.short_resolver.has_late(now)
@@ -1447,8 +1455,7 @@ fn follow_on(
                 let late_reads = (names_nothing(&e)
                     && (resyncs.any_late()
                         || rooms.outbox.work.has_late()
-                        || (rooms.short_resolver.has_late(now)
-                            && !rooms.short_resolver.has_out())))
+                        || rooms.short_resolver.has_late(now)))
                     || failed_contract(&e).is_some_and(|id| {
                         resyncs.is_late(&id)
                             && !resyncs.is_out(&id)
@@ -1526,6 +1533,21 @@ fn follow_on(
                     resyncs.failed(&id);
                 } else if let Some(id) = failed_contract(&e) {
                     changed |= rooms.subscribe_failed(&mut subs, id, pace);
+                } else if reload.is_some()
+                    && !matches!(
+                        e.kind(),
+                        ErrorKind::RequestError(RequestError::DelegateError(_))
+                    )
+                    && !reload_alone
+                {
+                    // It could be another request's, such as a short-link lookup's sent beside
+                    // the read. Ending the read would leave its requests out, for their answers
+                    // to be taken for a later request's. If the read did fail,
+                    // `delegate_deadline` ends it, on a new connection.
+                    crate::diag!(
+                        "River: an error that may not be the stored rooms read's, taken by none: {}",
+                        crate::diag::scrub(&e)
+                    );
                 } else if reload.is_some() {
                     match delegate_error(&e) {
                         // The store went away: keep the list shown (see the module docs).
