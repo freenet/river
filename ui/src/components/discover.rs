@@ -3,16 +3,21 @@
 //! index itself: [`crate::discover_index`]. Browsing writes nothing: no
 //! `ROOMS`, no delegate, no browser storage.
 
-use crate::components::app::{MobileView, MOBILE_VIEW};
-use crate::components::icons::{line_icon, SEARCH_ICON_PATH};
+use crate::components::app::{MobileView, CURRENT_ROOM, MOBILE_VIEW};
+use crate::components::icons::{line_icon, ARROW_LEFT_ICON_PATH, SEARCH_ICON_PATH};
 use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
+use crate::discover_return::{self, FROM_DISCOVER};
 use crate::discover_view::{
     activity_label, attribution, availability_note, narrow, pane, short_chips, tag_chips, Pane,
     DISCOVER_OPEN, DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY,
     LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
+use ed25519_dalek::VerifyingKey;
+
+/// The list's scrolling element.
+const SCROLL_ID: &str = "discover-scroll";
 
 /// Show the Discover view in the main pane (also on a phone) and start
 /// reading the index. Safe to call from an event handler.
@@ -27,7 +32,21 @@ pub fn open_discover() {
     });
 }
 
+/// Back reached the list's history entry: show it as it was left.
+pub fn return_to_discover() {
+    crate::util::defer(|| {
+        // Already showing (opened again from the rail): opening it once more
+        // would start it over.
+        if DISCOVER_OPEN.try_peek().is_ok_and(|open| *open) {
+            *MOBILE_VIEW.write() = MobileView::Chat;
+        } else {
+            open_discover();
+        }
+    });
+}
+
 fn close_discover() {
+    discover_return::forget();
     crate::util::defer(|| {
         if DISCOVER_OPEN.try_read().is_ok_and(|open| *open) {
             *DISCOVER_OPEN.write() = false;
@@ -56,10 +75,83 @@ fn focus_discover_button() {
 
 fn open_card(owner_key: String) {
     crate::util::defer(move || {
-        *DISCOVER_OPEN.write() = false;
-        crate::public_room::open_from_discover(&owner_key);
-        *MOBILE_VIEW.write() = MobileView::Chat;
+        discover_return::room_opened(&owner_key);
+        show_room(&owner_key);
     });
+}
+
+/// Show the room of a card, with the way back to the list. Call from a
+/// deferred context.
+pub fn show_room(owner_key: &str) {
+    *DISCOVER_OPEN.write() = false;
+    crate::public_room::open_from_discover(owner_key);
+    let owner = crate::public_room::VIEWED_ROOM
+        .try_peek()
+        .ok()
+        .and_then(|viewed| viewed.as_ref().and_then(|v| v.owner_vk));
+    *FROM_DISCOVER.write() = owner;
+    *MOBILE_VIEW.write() = MobileView::Chat;
+}
+
+/// Whether the room `owner` on screen was opened from a card. Subscribes the
+/// calling component.
+pub fn opened_from_discover(owner: Option<VerifyingKey>) -> bool {
+    crate::util::signal_guard::anchor();
+    match FROM_DISCOVER.try_read() {
+        Ok(from) => from.is_some() && *from == owner,
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            false
+        }
+    }
+}
+
+/// The bar over a room opened from Discover.
+#[component]
+pub fn BackToDiscover() -> Element {
+    rsx! {
+        div { class: "flex-shrink-0 px-3 md:px-5 border-b border-border bg-panel",
+            button {
+                r#type: "button",
+                "data-testid": "back-to-discover",
+                class: "inline-flex items-center gap-1.5 min-h-11 md:min-h-9 text-sm text-link hover:underline",
+                onclick: move |_| discover_return::back_to_discover(),
+                {line_icon(ARROW_LEFT_ICON_PATH, 16)}
+                "Back to Discover"
+            }
+        }
+    }
+}
+
+/// [`BackToDiscover`] over the user's own room, when a card led to it. A
+/// component of its own so that only it follows the selected room.
+#[component]
+pub fn BackToDiscoverFromOwnRoom() -> Element {
+    crate::util::signal_guard::anchor();
+    let owner = match CURRENT_ROOM.try_read() {
+        Ok(room) => room.owner_key,
+        Err(_) => {
+            crate::util::signal_guard::schedule_nudge();
+            return rsx! {};
+        }
+    };
+    if !opened_from_discover(owner) {
+        return rsx! {};
+    }
+    rsx! { BackToDiscover {} }
+}
+
+/// Scroll the list to where it was left.
+fn restore_scroll(top: f64) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(list) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(SCROLL_ID))
+    {
+        list.set_scroll_top(top as i32);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = top;
 }
 
 fn retry() {
@@ -70,9 +162,14 @@ fn retry() {
 
 #[component]
 pub fn DiscoverPane() -> Element {
-    let mut query = use_signal(String::new);
-    let mut selected = use_signal(Vec::<String>::new);
-    let mut all_tags = use_signal(|| false);
+    // As it was left, when a card was opened from it. Each change below is
+    // recorded as it is made.
+    let left = use_hook(discover_return::place);
+    let mut query = use_signal(|| left.query.clone());
+    let mut selected = use_signal(|| left.tags.clone());
+    let mut all_tags = use_signal(|| left.all_tags);
+    // Taken by the list the first time it is on screen.
+    let scroll_to = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(Some(left.scroll_top))));
 
     // Read the index while the pane is up; stop retrying when it goes.
     use_hook(|| crate::util::defer(discover_index::open));
@@ -122,7 +219,14 @@ pub fn DiscoverPane() -> Element {
                     "Close"
                 }
             }
-            div { class: "flex-1 overflow-y-auto",
+            div {
+                id: SCROLL_ID,
+                "data-testid": "discover-scroll",
+                class: "flex-1 overflow-y-auto",
+                onscroll: move |e| {
+                    let top = e.scroll_top();
+                    discover_return::remember(|p| p.scroll_top = top);
+                },
                 div { class: "max-w-3xl mx-auto w-full px-4 md:px-6 py-4",
                     match pane(&index) {
                         Pane::Loading => rsx! {
@@ -164,7 +268,14 @@ pub fn DiscoverPane() -> Element {
                             // Nothing more to show: no button for it.
                             let can_expand = short.len() < every.len();
                             let expanded = *all_tags.read();
-                            let chips = if expanded { every } else { short };
+                            let mut chips = if expanded { every } else { short };
+                            // A kept tag the index no longer lists still
+                            // narrows the list, so it needs a chip to switch off.
+                            for tag in selected.read().iter() {
+                                if !chips.iter().any(|c| c.to_lowercase() == tag.to_lowercase()) {
+                                    chips.push(tag.clone());
+                                }
+                            }
                             let shown = narrow(hits, &query.read(), &selected.read(), now);
                             rsx! {
                                 div { class: "relative mb-3",
@@ -178,7 +289,10 @@ pub fn DiscoverPane() -> Element {
                                         placeholder: "Search rooms",
                                         class: "w-full pl-9 pr-3 py-2 rounded-lg bg-surface border border-border text-text text-sm",
                                         value: "{query}",
-                                        oninput: move |e| query.set(e.value()),
+                                        oninput: move |e| {
+                                            query.set(e.value());
+                                            discover_return::remember(|p| p.query = e.value());
+                                        },
                                     }
                                 }
                                 if !chips.is_empty() || can_expand {
@@ -205,6 +319,7 @@ pub fn DiscoverPane() -> Element {
                                                             } else {
                                                                 sel.push(label.clone());
                                                             }
+                                                            discover_return::remember(|p| p.tags = sel.clone());
                                                         },
                                                         "{tag}"
                                                     }
@@ -217,7 +332,10 @@ pub fn DiscoverPane() -> Element {
                                                 "data-testid": "discover-tags-more",
                                                 "aria-expanded": "{expanded}",
                                                 class: "px-2.5 py-1 rounded-full text-xs text-link hover:underline",
-                                                onclick: move |_| all_tags.set(!expanded),
+                                                onclick: move |_| {
+                                                    all_tags.set(!expanded);
+                                                    discover_return::remember(|p| p.all_tags = !expanded);
+                                                },
                                                 if expanded { "Fewer tags" } else { "More tags" }
                                             }
                                         }
@@ -228,7 +346,14 @@ pub fn DiscoverPane() -> Element {
                                         "{NO_MATCH}"
                                     }
                                 } else {
-                                    ul { class: "space-y-3", "data-testid": "discover-list",
+                                    ul {
+                                        class: "space-y-3",
+                                        "data-testid": "discover-list",
+                                        onmounted: move |_| {
+                                            if let Some(top) = scroll_to.take() {
+                                                restore_scroll(top);
+                                            }
+                                        },
                                         for hit in shown {
                                             Card {
                                                 key: "{hit.owner_key}",

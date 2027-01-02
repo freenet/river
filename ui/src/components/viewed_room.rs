@@ -187,11 +187,15 @@ pub fn ViewedRoomPane() -> Element {
     let Some(viewed) = viewed else {
         return rsx! { div { class: "flex-1" } };
     };
+    let from_discover = crate::components::discover::opened_from_discover(viewed.owner_vk);
 
     rsx! {
         div {
             class: "flex-1 flex flex-col min-w-0 bg-bg",
             "data-testid": "viewed-room",
+            if from_discover {
+                crate::components::discover::BackToDiscover {}
+            }
             match viewed.status {
                 ViewedRoomStatus::Public(state) => rsx! {
                     PublicRoomView { owner_vk: viewed.owner_vk, state: *state }

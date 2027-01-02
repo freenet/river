@@ -1820,7 +1820,7 @@ async fn submit(generation: u64, owner_vk: VerifyingKey) {
         remember_entry(owner_vk, entry, solved_bits);
         step(|m| m.succeed(generation));
         if !readmit {
-            crate::public_room::close();
+            crate::util::defer(crate::public_room::close_into_member_room);
             // The room now holds the key (`self_sk`, which signs when the
             // delegate cannot). Store it through the delegate like an invited
             // member's, once the room exists, so an abandoned join never

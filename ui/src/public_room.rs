@@ -30,6 +30,7 @@ use river_core::room_state::privacy::PrivacyMode;
 use river_core::room_state::ChatRoomStateV1;
 use std::sync::Mutex;
 
+use crate::discover_return::FROM_DISCOVER;
 use crate::discover_view::DISCOVER_OPEN;
 
 /// The URL query parameter that carries the address.
@@ -863,10 +864,21 @@ pub fn redirect_to_member_room(owner: VerifyingKey) {
                 *crate::components::app::CURRENT_ROOM.write() = crate::room_data::CurrentRoom {
                     owner_key: Some(owner),
                 };
-                close_now();
+                close_into_member_room();
             }
         }
     });
+}
+
+/// Close the viewer because its room is now shown as the user's own (they
+/// belong to it, or have just joined). It is still the room they picked in
+/// Discover, so the way back stays. Call from a deferred context.
+pub(crate) fn close_into_member_room() {
+    let from = FROM_DISCOVER.try_peek().ok().and_then(|from| *from);
+    close_now();
+    if from.is_some() {
+        *FROM_DISCOVER.write() = from;
+    }
 }
 
 /// Whether the main pane shows something the user opened: a room of theirs, a
@@ -895,6 +907,10 @@ pub(crate) fn close_now() {
     // Choosing a room from the rail, or closing the viewer, closes Discover too.
     if DISCOVER_OPEN.try_read().is_ok_and(|open| *open) {
         *DISCOVER_OPEN.write() = false;
+        crate::discover_return::forget();
+    }
+    if FROM_DISCOVER.try_peek().map_or(true, |from| from.is_some()) {
+        *FROM_DISCOVER.write() = None;
     }
     #[cfg(target_arch = "wasm32")]
     strip_room_param_from_url();
