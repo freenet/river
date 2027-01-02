@@ -228,6 +228,8 @@ pub struct SeedEnd {
     pub room: VerifyingKey,
     /// The node took the room under its current key.
     pub moved: bool,
+    /// It was there already, and what its earlier keys add was PUT ([`Task::is_fold`]).
+    pub fold: bool,
     /// Earlier keys that did not answer: their states are still to fold in.
     pub unresolved: Vec<ContractInstanceId>,
 }
@@ -332,7 +334,9 @@ enum Kind {
     /// (`Probe`), then PUT the newest real state found, merged with `local` (`Forward`).
     /// `candidates` are the earlier keys to read, newest first; `owed` those of them a merge is
     /// owed from (the stored key, and the slot's `rekey_merge.owed`): one answering NotFound is
-    /// read again later, as the web UI keeps an owed key until it answered.
+    /// read again later, as the web UI keeps an owed key until it answered. With no `candidates`
+    /// this only PUTs `local`, what the session found earlier keys add to a current key that has
+    /// the room already.
     Seed {
         room: VerifyingKey,
         name: String,
@@ -600,6 +604,11 @@ impl Task {
     /// Whether this moves a stored room to its current contract key.
     fn is_seed(&self) -> bool {
         matches!(self.kind, Kind::Seed { .. })
+    }
+
+    /// Whether this only PUTs what earlier keys add to a current key that has the room already.
+    fn is_fold(&self) -> bool {
+        matches!(&self.kind, Kind::Seed { candidates, .. } if candidates.is_empty())
     }
 
     /// Whether this is work the app does on its own (carrying rooms over, moving a room), which
@@ -1193,6 +1202,7 @@ impl Work {
             out.push(SeedEnd {
                 room,
                 moved: t.failed.is_none(),
+                fold: t.is_fold(),
                 unresolved: std::mem::take(&mut t.unresolved),
             });
             false
@@ -2654,10 +2664,15 @@ impl Work {
         t.out = None;
         t.wipe();
         t.reconnects += 1;
-        // A save of sent messages may not cost the session more than one new connection: it is
-        // tried again later on its own pace.
+        // A save of sent messages is sent again on one new connection only, and given up on with a
+        // second: it is tried again later on its own pace. So is a fold, whose room is in use: the
+        // next start tries it again.
         let is_dm = t.is_dm();
-        let limit = if is_dm { 1 } else { MAX_RECONNECTS };
+        let limit = if is_dm || t.is_fold() {
+            1
+        } else {
+            MAX_RECONNECTS
+        };
         if t.reconnects > limit {
             t.fail("Freenet didn't answer.", true);
             self.note_done();
@@ -2724,12 +2739,13 @@ impl Work {
                 // Carrying rooms over is shown while it works, and when it failed with something
                 // to try again. Not once done (the rooms show), and not when River moved on
                 // (halted: the newer build carries them). A move of a room only while it works:
-                // the session tries one that failed again on its own.
+                // the session tries one that failed again on its own. Never a fold: its room can
+                // be used all along.
                 Kind::Carry(_) => match &t.failed {
                     Some((_, retry)) => *retry,
                     None => t.step != Step::Done,
                 },
-                Kind::Seed { .. } => t.running(),
+                Kind::Seed { .. } => t.running() && !t.is_fold(),
                 _ => true,
             })
             .map(Task::view)

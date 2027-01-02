@@ -191,6 +191,12 @@ impl Resyncs {
         self.late.contains_key(id)
     }
 
+    /// A read whose answer nothing waits for was sent: it counts as late from the start, so it
+    /// holds nothing back ([`super::session`]'s reads of a room's earlier contract keys).
+    pub fn asked_late(&mut self, id: ContractInstanceId, now: Instant) {
+        self.late.insert(id, now);
+    }
+
     /// A late read of the room has had its answer or error: nothing more can come from it.
     pub fn late_done(&mut self, id: &ContractInstanceId) {
         self.late.remove(id);

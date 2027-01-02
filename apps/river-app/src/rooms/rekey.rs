@@ -28,12 +28,18 @@
 //!   read that goes unanswered is passed over without a new connection: its answer names a key
 //!   nothing else asks for. `NotFound` is not proof of absence; the PUT is safe because the room
 //!   contract merges.
-//! - **What is left to the web UI.** Folding earlier keys into a current key that already had
-//!   state when this app first followed it (the web UI's owed re-key merge, `rekey_merge`, which
-//!   a carried slot keeps). An owner who uses only this app does not publish the upgrade pointer
-//!   on the old contract. Messages posted to the earlier key between the move's reads and its
-//!   PUT are not folded (the web UI has the same window). While a room moves, the session also
-//!   subscribes to its earlier key: both are GETs of one key, so either answer serves either.
+//! - **A current key that has state already** (someone else moved the room first). People on an
+//!   older River may have written to an earlier key since, this user included until this start, so
+//!   the same earlier keys are read all the same, as the web UI's owed re-key merge does
+//!   (`rekey_merge`, which a carried slot keeps). The room is followed and used under its current
+//!   key meanwhile, and nothing waits for these reads: the session sends them one by one and takes
+//!   the answers as they come. What they add ([`fold`]) is PUT by a task; when they add nothing,
+//!   nothing is. Each key is read until it answered once in a run.
+//! - **What is left to the web UI.** A slot it moved already but still owes a merge. An owner who
+//!   uses only this app does not publish the upgrade pointer on the old contract. Messages posted
+//!   to the earlier key after it was read wait for the next start (the web UI has the same
+//!   window). While a room moves, the session also subscribes to its earlier key: both are GETs of
+//!   one key, so either answer serves either.
 
 use std::sync::Arc;
 
@@ -294,6 +300,23 @@ impl Probe {
     pub fn owner(&self) -> VerifyingKey {
         self.owner
     }
+}
+
+/// `into`, a state of `owner`'s room, with `bytes`, the state an earlier key answered with, folded
+/// in. `None` when that adds nothing to PUT ([`put_forward`], so an upgrade pointer doesn't count),
+/// or `bytes` is not the room's state.
+pub fn fold(owner: &VerifyingKey, into: &ChatRoomStateV1, bytes: &[u8]) -> Option<ChatRoomStateV1> {
+    let ops = RiverOps { owner: *owner };
+    let mut earlier = ops.decode(bytes).filter(|s| ops.is_real(s))?;
+    earlier.upgrade = OptionalUpgradeV1(None);
+    let merged = ops.merge_generations(into.clone(), earlier);
+    let encoded = |state: &ChatRoomStateV1| {
+        let params = ChatRoomParametersV1 { owner: *owner };
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&state.normalized(&params).ok()?, &mut out).ok()?;
+        Some(out)
+    };
+    (encoded(into)? != encoded(&merged)?).then_some(merged)
 }
 
 /// The PUT that carries `state` to `owner`'s room under the current key: its upgrade pointer
