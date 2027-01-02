@@ -101,6 +101,30 @@ fn current_entry() -> Option<Entry> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The address a card was last opened at.
+    static OPENED_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn address() -> Option<String> {
+    web_sys::window()?.location().href().ok()
+}
+
+/// Whether Back from a card's room reached the list's entry without its state.
+/// WebKit drops the state when the page around the iframe was reloaded while
+/// the iframe had entries of its own. A step to another fragment has no state
+/// either, but it changes the address.
+#[cfg(target_arch = "wasm32")]
+fn list_entry_lost_its_state() -> bool {
+    let no_state = history()
+        .and_then(|h| h.state().ok())
+        .is_some_and(|state| state.is_null());
+    let in_room = FROM_DISCOVER.try_peek().is_ok_and(|from| from.is_some());
+    no_state && in_room && OPENED_AT.with_borrow(|at| at.is_some() && *at == address())
+}
+
 /// Record that a card was opened, so Back returns to the list. No address is
 /// given: the sandboxed iframe may not change it.
 pub fn room_opened(owner_key: &str) {
@@ -110,6 +134,7 @@ pub fn room_opened(owner_key: &str) {
     let room = Entry::Room(owner_key.to_string()).to_state();
     #[cfg(target_arch = "wasm32")]
     if let Some(history) = history() {
+        OPENED_AT.set(address());
         let result = if reuse {
             history.replace_state(&room.into(), "")
         } else {
@@ -125,9 +150,36 @@ pub fn room_opened(owner_key: &str) {
     let _ = (reuse, room);
 }
 
+/// How long a second press of the control is ignored, in milliseconds.
+#[cfg(target_arch = "wasm32")]
+const REPEAT_PRESS_MS: f64 = 1000.0;
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// When the control was last pressed, until a room is shown again.
+    static PRESSED_AT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// A room from a card is on screen, so the control may be pressed again.
+pub fn room_shown() {
+    #[cfg(target_arch = "wasm32")]
+    PRESSED_AT.set(None);
+}
+
 /// The "Back to Discover" control: the browser's own Back when that leads to
 /// the list, so using the control does not pile up entries.
 pub fn back_to_discover() {
+    // Back takes effect later, and until then this still looks like the room's
+    // entry: a double click would go back twice, and so out of River.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now = js_sys::Date::now();
+        let repeat = |at: f64| (0.0..REPEAT_PRESS_MS).contains(&(now - at));
+        if PRESSED_AT.get().is_some_and(repeat) {
+            return;
+        }
+        PRESSED_AT.set(Some(now));
+    }
     if matches!(current_entry(), Some(Entry::Room(_))) {
         #[cfg(target_arch = "wasm32")]
         if history().is_some_and(|h| h.back().is_ok()) {
@@ -157,6 +209,7 @@ pub fn install_history_listener() {
         Some(Entry::Room(owner)) => {
             crate::util::defer(move || crate::components::discover::show_room(&owner))
         }
+        None if list_entry_lost_its_state() => crate::components::discover::return_to_discover(),
         None => {}
     }) as Box<dyn Fn()>);
     let _ = window.add_event_listener_with_callback("popstate", cb.as_ref().unchecked_ref());
@@ -181,9 +234,18 @@ mod tests {
     fn the_place_is_kept_until_forgotten() {
         forget();
         remember(|p| p.query = "garden".into());
+        remember(|p| p.tags = vec!["hobby".into()]);
+        remember(|p| p.all_tags = true);
         remember(|p| p.scroll_top = 120.0);
-        let kept = place();
-        assert_eq!((kept.query.as_str(), kept.scroll_top), ("garden", 120.0));
+        assert_eq!(
+            place(),
+            Place {
+                query: "garden".into(),
+                tags: vec!["hobby".into()],
+                all_tags: true,
+                scroll_top: 120.0,
+            }
+        );
         forget();
         assert_eq!(place(), Place::default());
     }

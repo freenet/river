@@ -13,14 +13,14 @@ const card = (scope: Page | Frame, title: string) => scope.getByTestId("discover
 const back = (scope: Page | Frame) => scope.getByTestId("back-to-discover");
 const tag = (scope: Page | Frame, name: string) => scope.getByTestId("discover-tag").filter({ hasText: new RegExp(`^${name}$`) });
 
-async function openDiscover(scope: Page | Frame) {
+async function openDiscover(scope: Page | Frame, fixture = "ready", rooms = 4) {
   await scope.waitForFunction(() => typeof (window as any).__riverTest?.setDiscoverFixture === "function");
-  await scope.evaluate(() => {
-    (window as any).__riverTest.setDiscoverFixture("ready");
+  await scope.evaluate((kind) => {
+    (window as any).__riverTest.setDiscoverFixture(kind);
     (window as any).__riverTest.setMobileView("rooms");
-  });
+  }, fixture);
   await scope.getByTestId("discover-rooms-button").click();
-  await expect(titles(scope)).toHaveCount(4);
+  await expect(titles(scope)).toHaveCount(rooms);
 }
 
 async function start(page: Page) {
@@ -44,7 +44,14 @@ for (const [name, viewport] of [
       await page.getByTestId("discover-search").fill("room");
       await expect(titles(page)).toHaveCount(2);
       const scroller = page.getByTestId("discover-scroll");
-      await scroller.evaluate((el) => (el.scrollTop = el.scrollHeight));
+      // The position is recorded from the scroll event, which comes a frame later.
+      await scroller.evaluate(
+        (el) =>
+          new Promise((done) => {
+            el.addEventListener("scroll", () => requestAnimationFrame(done), { once: true });
+            el.scrollTop = el.scrollHeight;
+          }),
+      );
       const top = await scroller.evaluate((el) => el.scrollTop);
       expect(top).toBeGreaterThan(20);
 
@@ -60,8 +67,10 @@ for (const [name, viewport] of [
       await expect(page.getByTestId("viewed-room")).toHaveCount(0);
       await expect(page.getByTestId("discover-search")).toHaveValue("room");
       await expect(tag(page, "chat")).toHaveAttribute("aria-pressed", "true");
+      await expect(page.getByTestId("discover-tags-more")).toHaveAttribute("aria-expanded", "true");
       await expect(titles(page)).toHaveCount(2);
-      await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBe(top);
+      // Within a pixel: it is restored as a whole number.
+      await expect.poll(() => scroller.evaluate((el, was) => Math.abs(el.scrollTop - was), top)).toBeLessThanOrEqual(1);
       expect(panics).toEqual([]);
     });
   });
@@ -92,6 +101,70 @@ test("browser Back and Forward move between the list and the room, and Back then
   expect(page.url()).toBe("about:blank");
 });
 
+test("a double click on the control goes back once", async ({ page }) => {
+  await page.goto("about:blank");
+  await start(page);
+  await page.getByTestId("discover-search").fill("software");
+  for (let visit = 0; visit < 2; visit++) {
+    await card(page, "Atlas Open Room").click();
+    await back(page).evaluate((el: HTMLElement) => {
+      el.click();
+      el.click();
+    });
+    await expect(titles(page)).toHaveText(["Atlas Open Room"]);
+    await expect(page.getByTestId("discover-search")).toHaveValue("software");
+  }
+  await page.goBack();
+  expect(page.url()).toBe("about:blank");
+});
+
+test("Discover opened again from the rail adds no second step to go back through", async ({ page }) => {
+  await page.goto("about:blank");
+  await start(page);
+  await card(page, "Atlas Open Room").click();
+  await expect(page.getByTestId("viewed-room")).toBeVisible();
+  const entries = await page.evaluate(() => history.length);
+  await openDiscover(page);
+  await card(page, "Atlas Faraway Room").click();
+  await expect(page.getByTestId("viewed-room-not-found")).toBeVisible();
+  expect(await page.evaluate(() => history.length)).toBe(entries);
+  await back(page).click();
+  await expect(titles(page)).toHaveCount(4);
+  await page.goBack();
+  expect(page.url()).toBe("about:blank");
+});
+
+test("browser Back keeps the search typed after opening Discover again from the rail", async ({ page }) => {
+  await start(page);
+  await card(page, "Atlas Open Room").click();
+  await expect(page.getByTestId("viewed-room")).toBeVisible();
+  await openDiscover(page);
+  await page.getByTestId("discover-search").fill("software");
+  await page.goBack();
+  await expect.poll(() => page.evaluate(() => history.state)).toBe("river:discover");
+  // What the step back does, it does in a few tasks' time.
+  await page.waitForTimeout(300);
+  await expect(page.getByTestId("discover-search")).toHaveValue("software");
+  await card(page, "Atlas Open Room").click();
+  await back(page).click();
+  await expect(page.getByTestId("discover-search")).toHaveValue("software");
+});
+
+test("joining the room with a first message keeps the way back", async ({ page }) => {
+  await page.goto("/");
+  await waitForApp(page);
+  await openDiscover(page, "joinable", 1);
+  await card(page, "Atlas Joinable Room").click();
+  await page.getByTestId("viewed-room-composer").fill("Hello from Discover");
+  await page.getByTestId("viewed-room-send").click();
+  await page.getByTestId("viewed-room-nickname-continue").click();
+  await expect(page.getByTestId("viewed-room")).toHaveCount(0, { timeout: 30_000 });
+  await expect(page.getByTestId("send-message-button")).toBeVisible();
+  await expect(back(page)).toBeVisible();
+  await back(page).click();
+  await expect(titles(page)).toHaveText(["Atlas Joinable Room"]);
+});
+
 test("a room that cannot be shown still has the way back", async ({ page }) => {
   await start(page);
   await card(page, "Atlas Faraway Room").click();
@@ -104,6 +177,11 @@ test("the user's own room, opened from a card, has the way back until another ro
   await start(page);
   await card(page, "Atlas Team Room").click();
   await expect(page.getByTestId("message-composer").first()).toBeVisible();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(overflow).toBeLessThanOrEqual(0);
+  await back(page).click();
+  await expect(titles(page)).toHaveCount(4);
+  await card(page, "Atlas Team Room").click();
   await expect(back(page)).toBeVisible();
   await callRiverTest(page, "setMobileView", "rooms");
   await page.getByTestId("room-list").locator("li").first().click();
@@ -127,6 +205,18 @@ test("closing Discover starts the next visit over", async ({ page }) => {
   await expect(page.getByTestId("discover-search")).toHaveValue("");
 });
 
+test("choosing a room in the rail starts the next visit over", async ({ page }) => {
+  await start(page);
+  await page.getByTestId("discover-search").fill("software");
+  await callRiverTest(page, "setMobileView", "rooms");
+  await page.getByTestId("room-list").locator("li").first().click();
+  await expect(page.getByTestId("discover")).toHaveCount(0);
+  await openDiscover(page);
+  await expect(page.getByTestId("discover-search")).toHaveValue("");
+});
+
+// Dioxus replaces the entry's state as it starts, so the card opened after the
+// reload adds a pair of entries of its own.
 test("after a reload on a room's history entry, the way back still works", async ({ page }) => {
   await start(page);
   await card(page, "Atlas Open Room").click();
@@ -172,4 +262,15 @@ test("Back works in the gateway's sandboxed iframe without reloading it", async 
   expect(await frame.evaluate(() => (window as any).__sameDocument)).toBe(true);
   // The shell saw no step of its own, so it has nothing to restore.
   expect(await page.evaluate(() => (window as any).pops)).toBe(0);
+
+  // Reloaded while in a room: WebKit then drops the state of the list's entry.
+  await card(frame, "Atlas Open Room").click();
+  await expect(frame.getByTestId("viewed-room")).toBeVisible();
+  await page.reload();
+  const reloaded = (await (await page.waitForSelector("#river")).contentFrame())!;
+  await reloaded.waitForSelector(".app-root");
+  await openDiscover(reloaded);
+  await card(reloaded, "Atlas Faraway Room").click();
+  await back(reloaded).click();
+  await expect(titles(reloaded)).toHaveCount(4);
 });

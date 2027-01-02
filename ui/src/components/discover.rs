@@ -9,9 +9,9 @@ use crate::discover_index::atlas::RoomHit;
 use crate::discover_index::{self, DISCOVER_INDEX};
 use crate::discover_return::{self, FROM_DISCOVER};
 use crate::discover_view::{
-    activity_label, attribution, availability_note, narrow, pane, short_chips, tag_chips, Pane,
-    DISCOVER_OPEN, DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT, LOADING_BODY,
-    LOADING_TITLE, NO_MATCH,
+    activity_label, attribution, availability_note, narrow, pane, same_tag, short_chips, tag_chips,
+    with_selected, Pane, DISCOVER_OPEN, DISCOVER_SUBTITLE, EMPTY_TITLE, HIDDEN_TITLE, LINK_HINT,
+    LOADING_BODY, LOADING_TITLE, NO_MATCH,
 };
 use dioxus::prelude::*;
 use ed25519_dalek::VerifyingKey;
@@ -46,11 +46,11 @@ pub fn return_to_discover() {
 }
 
 fn close_discover() {
-    discover_return::forget();
     crate::util::defer(|| {
         if DISCOVER_OPEN.try_read().is_ok_and(|open| *open) {
             *DISCOVER_OPEN.write() = false;
         }
+        discover_return::forget();
     });
 }
 
@@ -90,6 +90,7 @@ pub fn show_room(owner_key: &str) {
         .ok()
         .and_then(|viewed| viewed.as_ref().and_then(|v| v.owner_vk));
     *FROM_DISCOVER.write() = owner;
+    discover_return::room_shown();
     *MOBILE_VIEW.write() = MobileView::Chat;
 }
 
@@ -224,8 +225,11 @@ pub fn DiscoverPane() -> Element {
                 "data-testid": "discover-scroll",
                 class: "flex-1 overflow-y-auto",
                 onscroll: move |e| {
-                    let top = e.scroll_top();
-                    discover_return::remember(|p| p.scroll_top = top);
+                    // Not one that arrives after Close, which starts over.
+                    if DISCOVER_OPEN.try_peek().is_ok_and(|open| *open) {
+                        let top = e.scroll_top();
+                        discover_return::remember(|p| p.scroll_top = top);
+                    }
                 },
                 div { class: "max-w-3xl mx-auto w-full px-4 md:px-6 py-4",
                     match pane(&index) {
@@ -268,14 +272,7 @@ pub fn DiscoverPane() -> Element {
                             // Nothing more to show: no button for it.
                             let can_expand = short.len() < every.len();
                             let expanded = *all_tags.read();
-                            let mut chips = if expanded { every } else { short };
-                            // A kept tag the index no longer lists still
-                            // narrows the list, so it needs a chip to switch off.
-                            for tag in selected.read().iter() {
-                                if !chips.iter().any(|c| c.to_lowercase() == tag.to_lowercase()) {
-                                    chips.push(tag.clone());
-                                }
-                            }
+                            let chips = with_selected(if expanded { every } else { short }, &selected.read());
                             let shown = narrow(hits, &query.read(), &selected.read(), now);
                             rsx! {
                                 div { class: "relative mb-3",
@@ -299,7 +296,7 @@ pub fn DiscoverPane() -> Element {
                                     div { class: "flex flex-wrap gap-1.5 mb-4", "data-testid": "discover-tags",
                                         for tag in chips {
                                             {
-                                                let on = selected.read().iter().any(|t| t.eq_ignore_ascii_case(&tag));
+                                                let on = selected.read().iter().any(|t| same_tag(t, &tag));
                                                 let label = tag.clone();
                                                 rsx! {
                                                     button {
@@ -314,7 +311,7 @@ pub fn DiscoverPane() -> Element {
                                                         },
                                                         onclick: move |_| {
                                                             let mut sel = selected.write();
-                                                            if let Some(i) = sel.iter().position(|t| t.eq_ignore_ascii_case(&label)) {
+                                                            if let Some(i) = sel.iter().position(|t| same_tag(t, &label)) {
                                                                 sel.remove(i);
                                                             } else {
                                                                 sel.push(label.clone());
