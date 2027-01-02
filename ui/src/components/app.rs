@@ -305,6 +305,8 @@ pub fn App() -> Element {
     // the browser will show anything at all (freenet/river#510). No-op when
     // served as a top-level page. Installs once.
     crate::components::app::notifications::install_shell_notification_listener();
+    #[cfg(target_arch = "wasm32")]
+    crate::discover_return::install_history_listener();
 
     // Install the document-level click interceptor that catches
     // in-page invite-URL anchor clicks and routes them through the
@@ -774,8 +776,9 @@ pub fn App() -> Element {
                     // Stays mounted (hidden) under Discover, so an unsent
                     // draft survives opening and closing it.
                     div {
-                        class: if discover_open { "hidden" } else { "flex flex-1 min-w-0" },
-                        Conversation {}
+                        class: if discover_open { "hidden" } else { "flex flex-col flex-1 min-w-0 min-h-0" },
+                        crate::components::discover::BackToDiscoverFromOwnRoom {}
+                        div { class: "flex flex-1 min-w-0 min-h-0", Conversation {} }
                     }
                 }
             }

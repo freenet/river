@@ -141,17 +141,25 @@ impl Chat {
         true
     }
 
-    /// Close it: the reader stops retrying and drops its connection. The search and chips are
-    /// cleared, as the web UI's are (they live in its view, which closing drops), so a chip for
-    /// a tag a later index no longer lists cannot stay switched on unseen.
+    /// Close it and start over next time: the search and chips are cleared, as the web UI's are.
     pub fn close_discover(&mut self) {
         if !self.discover.open {
             return;
         }
-        self.discover.open = false;
+        self.leave_discover();
         self.discover.query = TextEdit::new("");
         self.discover.tags.clear();
         self.discover.all_tags = false;
+    }
+
+    /// Close it for a room chosen in it: the reader stops retrying and drops its connection, but
+    /// the search and chips stay, so opening it again goes on from the same list, as the web
+    /// UI's "Back to Discover" does. A chip stays on show while it is on ([`Self::discover_chips`]).
+    fn leave_discover(&mut self) {
+        if !self.discover.open {
+            return;
+        }
+        self.discover.open = false;
         if let Some(h) = &self.discover.host {
             h.close();
         }
@@ -220,14 +228,14 @@ impl Chat {
     /// with its link filled in.
     pub fn discover_choose(&mut self, owner_key: &str) {
         if self.rooms().iter().any(|r| r.key == owner_key) {
-            self.close_discover();
+            self.leave_discover();
             self.open_room(owner_key);
             return;
         }
         if !self.can_change_rooms() {
             return;
         }
-        self.close_discover();
+        self.leave_discover();
         self.open_dialog(DialogKind::Join);
         self.form.code.replace_text(card_link(owner_key));
         self.form.code.focused = false;

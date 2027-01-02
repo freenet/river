@@ -48,6 +48,7 @@ pub(crate) const PEOPLE_ICON_PATH: &str = "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4
 pub(crate) const MENU_ICON_PATH: &str = "M4 6h16M4 12h16M4 18h16";
 pub(crate) const CHEVRON_DOWN_ICON_PATH: &str = "m6 9 6 6 6-6";
 pub(crate) const CHEVRON_UP_ICON_PATH: &str = "m18 15-6-6-6 6";
+pub(crate) const ARROW_LEFT_ICON_PATH: &str = "M19 12H5M12 19l-7-7 7-7";
 pub(crate) const SEARCH_ICON_PATH: &str = "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5";
 pub(crate) const SEND_ICON_PATH: &str = "m22 2-7 20-4-9-9-4ZM22 2 11 13";
 pub(crate) const PLUS_ICON_PATH: &str = "M5 12h14M12 5v14";

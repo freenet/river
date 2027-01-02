@@ -12,8 +12,35 @@ pub use river_discover::view::*;
 /// Whether the Discover view fills the main pane. Session-only.
 pub static DISCOVER_OPEN: GlobalSignal<bool> = Global::new(|| false);
 
+/// Whether two spellings are one tag, as the filter ([`narrow`]) takes them.
+pub fn same_tag(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+/// `chips` and any selected tag missing from them: a tag kept from an earlier
+/// visit still narrows the list when the index no longer has it, so it needs a
+/// chip to switch it off.
+pub fn with_selected(mut chips: Vec<String>, selected: &[String]) -> Vec<String> {
+    for tag in selected {
+        if !chips.iter().any(|c| same_tag(c, tag)) {
+            chips.push(tag.clone());
+        }
+    }
+    chips
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_selected_tag_always_has_one_chip() {
+        let chips = || vec!["chat".to_string(), "\u{d6}dland".to_string()];
+        let with = |tag: &str| super::with_selected(chips(), &[tag.to_string()]);
+        assert_eq!(with("gone"), ["chat", "\u{d6}dland", "gone"]);
+        // Listed under another case now, beyond ASCII too.
+        assert_eq!(with("\u{f6}dland"), chips());
+        assert!(super::same_tag("\u{f6}dland", "\u{d6}dland"));
+    }
+
     /// Browsing must leave no trace on the hosted page: nothing in the view
     /// logic or the component may write the rooms map, the chat delegate or
     /// browser storage.
@@ -21,6 +48,7 @@ mod tests {
     fn discover_never_writes_rooms_the_delegate_or_storage() {
         for (name, src) in [
             ("discover_view.rs", include_str!("discover_view.rs")),
+            ("discover_return.rs", include_str!("discover_return.rs")),
             (
                 "components/discover.rs",
                 include_str!("components/discover.rs"),

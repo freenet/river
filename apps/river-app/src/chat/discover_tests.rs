@@ -549,6 +549,34 @@ fn closing_clears_the_search_and_the_chips() {
 }
 
 #[test]
+fn choosing_a_room_keeps_the_search_and_the_chips_for_the_next_time() {
+    let (mut w, views) = worker(Some(signed_index()), false);
+    run(&mut w, 1);
+    let (mut rt, _) = open(last(&views));
+    press(&mut rt, "discover-tag-hobby");
+    rt.state.chat.discover.query.replace_text("garden");
+    rt.state.chat.discover.all_tags = true;
+    rt.state.chat.discover_choose(&owner(11));
+    assert!(!rt.state.chat.discover.open);
+    rt.state.chat.close_dialog();
+    assert!(rt.state.chat.open_discover());
+    assert_eq!(rt.state.chat.discover.tags, ["hobby"]);
+    assert_eq!(rt.state.chat.discover.query.text, "garden");
+    assert!(rt.state.chat.discover.all_tags);
+}
+
+#[test]
+fn choosing_a_room_already_in_the_list_keeps_the_search_too() {
+    let hits = super::discover::example_hits("rust-help");
+    let (mut rt, _) = open(DiscoverIndex::Ready(hits));
+    rt.state.chat.discover.query.replace_text("garden");
+    rt.state.chat.discover_choose("rust-help");
+    assert!(!rt.state.chat.discover.open);
+    assert!(rt.state.chat.open_discover());
+    assert_eq!(rt.state.chat.discover.query.text, "garden");
+}
+
+#[test]
 fn a_chip_and_its_filter_fold_case_alike() {
     let mut hit = room(1, 1, "Ödland", owner(11));
     hit.tags = vec!["Ödland/Wild".into()];

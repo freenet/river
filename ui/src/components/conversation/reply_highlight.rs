@@ -96,6 +96,7 @@ pub(crate) fn jump_to_newcomer_message(
         }
         if DISCOVER_OPEN.try_read().is_ok_and(|open| *open) {
             *DISCOVER_OPEN.write() = false;
+            crate::discover_return::forget();
         }
         if *MOBILE_VIEW.peek() != MobileView::Chat {
             *MOBILE_VIEW.write() = MobileView::Chat;

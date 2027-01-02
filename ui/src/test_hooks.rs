@@ -2527,7 +2527,7 @@ pub fn install_test_hooks() {
     );
 
     // What the Discover index is served as, through the real session (pointer
-    // record, index state, timers): "ready", "hidden", "empty" (signed states
+    // record, index state, timers): "ready", "joinable", "hidden", "empty" (signed states
     // built by the real decode, verify and safe-search pipeline) or
     // "unavailable" (an index state that fails verification); anything else is
     // never answered ("Loading").

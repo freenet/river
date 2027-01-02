@@ -19,6 +19,7 @@ mod constants;
 // Some of the reader's API is used only by its tests.
 #[allow(dead_code)]
 mod discover_index;
+mod discover_return;
 mod discover_view;
 #[cfg(feature = "example-data")]
 mod example_data;

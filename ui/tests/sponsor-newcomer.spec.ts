@@ -455,8 +455,9 @@ test("waiting list shows Jump to message when a newcomer has a visible message, 
   await expect(target).toHaveCount(0);
 
   if (!(await narrowLayout(page))) {
+    await callRiverTest(page, "setDiscoverFixture", "ready");
     await page.getByTestId("discover-rooms-button").click();
-    await expect(page.getByTestId("discover")).toBeVisible();
+    await page.getByTestId("discover-search").fill("software");
   }
   await openMembers(page);
   const jump = prompt(page).getByTestId("newcomer-waiting-jump");
@@ -466,6 +467,11 @@ test("waiting list shows Jump to message when a newcomer has a visible message, 
   await expect(page.getByTestId("discover")).toHaveCount(0);
   await expect(page.getByTestId("conversation-history")).toBeVisible();
   await expectTargetInViewAndHighlighted(page, target);
+  if (!(await narrowLayout(page))) {
+    // The jump closed Discover, so it starts over.
+    await page.getByTestId("discover-rooms-button").click();
+    await expect(page.getByTestId("discover-search")).toHaveValue("");
+  }
   expect(panics).toEqual([]);
 });
 

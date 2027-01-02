@@ -20,8 +20,8 @@ thread_local! {
     static KIND: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// What the index is served as: "ready", "hidden", "empty", "unavailable"; any
-/// other value leaves every request unanswered.
+/// What the index is served as: "ready", "joinable" (one room, which a visitor
+/// can join), "hidden", "empty", "unavailable"; any other value leaves every request unanswered.
 pub fn set_kind(kind: &str) {
     KIND.with(|k| *k.borrow_mut() = Some(kind.to_string()));
 }
@@ -55,14 +55,20 @@ fn pointer_record() -> Vec<u8> {
 pub fn reply(id: &ContractInstanceId) -> Option<Vec<u8>> {
     let kind = KIND.with(|k| k.borrow().clone())?;
     if Some(*id) == pointer_id() {
-        return matches!(kind.as_str(), "ready" | "hidden" | "empty" | "unavailable")
-            .then(pointer_record);
+        return matches!(
+            kind.as_str(),
+            "ready" | "joinable" | "hidden" | "empty" | "unavailable"
+        )
+        .then(pointer_record);
     }
     if *id != index_id(&INDEX_HASH, &params()) {
         return None;
     }
     match kind.as_str() {
         "ready" => Some(encode(&build(entries()).state)),
+        "joinable" => Some(encode(
+            &build(vec![room(8, 1, "Atlas Joinable Room", owner_of("open"))]).state,
+        )),
         "hidden" => Some(encode(
             &build(entries().into_iter().skip(4).collect()).state,
         )),
@@ -76,7 +82,7 @@ pub fn reply(id: &ContractInstanceId) -> Option<Vec<u8>> {
 fn owner_of(kind: &str) -> String {
     match kind {
         // Listed and public now.
-        "public" | "private" => crate::example_data::viewable_fixtures()
+        "public" | "private" | "open" => crate::example_data::viewable_fixtures()
             .iter()
             .find(|(k, _, _)| *k == kind)
             .map(|(_, vk, _)| bs58::encode(vk.to_bytes()).into_string())
