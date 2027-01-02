@@ -167,6 +167,7 @@ hidden "quoted keys" 's/^([a-z_]+) =/"\1" =/; s/^\[\[record\]\]/[[ record ]]/'
 hidden "an indented field" 's/^version/  version/'
 hidden "an escape in a string" 's/river\.extra/river\\u002eextra/'
 hidden "CRLF line endings" 's/$/\r/'
+hidden "CRLF after comments" 's/$/  # a comment\r/'
 # What the scripts do read must still pass, including a header inside a comment.
 git checkout -q -B cm $M
 sed -i -E 's/^\[\[record\]\]/&  # a comment/; s/^version = (.*)/version=\1\t# [[record]]/' pointer-records.toml

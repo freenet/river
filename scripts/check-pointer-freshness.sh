@@ -101,6 +101,7 @@ fi
 FORK_SHA=""
 if [ "$MODE" = "ci" ]; then
     git rev-parse --verify -q "$BASE_SHA^{commit}" >/dev/null || die "base commit $BASE_SHA is not readable"
+    git rev-parse --verify -q "$HEAD_SHA^{commit}" >/dev/null || die "head commit $HEAD_SHA is not readable"
     FORK_SHA="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" \
         || die "no common ancestor of base ($BASE_SHA) and head ($HEAD_SHA)"
     # Two branches merged into each other can have several. Comparing with only one of them
@@ -317,13 +318,9 @@ for i in $(seq 1 "$N"); do
             # and head apps differ, so both records dodge the version gate at
             # once, in a diff where nothing signals "skip me".
             BASE_I="$(index_of_app "$BASE_TOML" "$APP_ID")"
-            BASE_STATE=""
-            BASE_VERSION=""
             if [ -n "$BASE_I" ]; then
                 BASE_STATE="$(field_of_record "$BASE_I" state "$BASE_TOML")"
                 BASE_VERSION="$(field_of_record "$BASE_I" version "$BASE_TOML")"
-            fi
-            if [ -n "$BASE_I" ]; then
                 # `! -gt`, not `-le`: if the base version is missing or not a
                 # number the comparison errors, and must then fail, not pass.
                 if [ "$BASE_STATE" != "$STATE" ] && ! [ "$VERSION" -gt "$BASE_VERSION" ]; then

@@ -48,10 +48,11 @@
 pointer_check_layout() {
     local bad
     bad="$(awk '
+        /\r/ { sub(/\r$/, " (ends in a carriage return)"); print "    line " NR ": " $0; next }
         /^[ \t]*(#.*)?$/ { next }
         /^\[\[record\]\][ \t]*(#.*)?$/ { next }
         /^[a-z_]+[ \t]*=[ \t]*("[^"\\]*"|[0-9]+)[ \t]*(#.*)?$/ { next }
-        { sub(/\r$/, " (ends in a carriage return)"); print "    line " NR ": " $0 }
+        { print "    line " NR ": " $0 }
     ' "$1")" || return 1
     [ -z "$bad" ] && return 0
     echo "ERROR: $1 has line(s) the pointer scripts do not read:" >&2
