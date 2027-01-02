@@ -22,21 +22,46 @@
 # `# comment` after either. A `#` INSIDE a quoted value survives correctly,
 # because a quoted value is taken up to its closing quote.
 #
-# NOT handled: multi-line values, arrays, inline tables, a DUPLICATE key within
-# one block (the first occurrence wins and no error is raised, where real TOML
-# would reject the file — the signer writes this file so a duplicate means a bad
-# merge or a hand-edit), and — deliberately — a key INDENTED from the line
-# start. Every pattern anchors `[[record]]` and
-# the key at column zero, which is what stops a mention of either inside a
-# comment or a prose block from contributing a phantom record or field. The
-# cost is that TOML's legal leading indentation is not read. That cost is paid
-# knowingly: an indented key fails CLOSED, with `record N is missing <field>`,
-# rather than being silently misread. Verified, not assumed — indenting
-# `app_id` produces exactly that error.
+# NOT handled: any other way TOML allows the same thing to be written, such as
+# leading indentation, `[[ record ]]`, quoted keys, multi-line values, arrays or
+# inline tables. Every pattern anchors `[[record]]` and the key at column zero,
+# which is what stops a mention of either inside a comment from contributing a
+# phantom record or field.
 #
-# If indentation is ever wanted, widen the anchor and re-check that a
-# `[[record]]` inside a comment still cannot create a phantom record. The
-# header of pointer-records.toml contains exactly such a mention.
+# Skipping such a line would fail OPEN: a record whose header is not recognised
+# is not counted, so it is never checked, signed or published, and everything
+# reports success. So pointer_check_layout refuses a file with any line outside
+# the subset read here, and pointer_record_count, which every script calls
+# before it goes through the records, runs it first.
+#
+# Also not handled, and not refused: a DUPLICATE key within one block. The first
+# occurrence wins, where real TOML would reject the file. The signer writes this
+# file, so a duplicate means a bad merge or a hand-edit.
+
+# Fails, naming the lines, if FILE has any line this reader would not see.
+#
+# A list of what is allowed rather than of what is not, because TOML has more
+# ways to spell a record than anyone will think to forbid. Allowed: blank lines,
+# comments (indented or not), `[[record]]`, and `key = "string"` or
+# `key = integer` starting at column zero. A string may not contain a backslash,
+# because the reader does not decode escapes. CRLF line endings are refused too.
+pointer_check_layout() {
+    local bad
+    bad="$(awk '
+        /^[ \t]*(#.*)?$/ { next }
+        /^\[\[record\]\][ \t]*(#.*)?$/ { next }
+        /^[a-z_]+[ \t]*=[ \t]*("[^"\\]*"|[0-9]+)[ \t]*(#.*)?$/ { next }
+        { sub(/\r$/, " (ends in a carriage return)"); print "    line " NR ": " $0 }
+    ' "$1")" || return 1
+    [ -z "$bad" ] && return 0
+    echo "ERROR: $1 has line(s) the pointer scripts do not read:" >&2
+    printf '%s\n' "$bad" >&2
+    echo "       They may be valid TOML, but a record written this way would never be" >&2
+    echo "       checked, signed or published. Write each header as [[record]] and each" >&2
+    echo "       field as key = \"string\" or key = integer, on one line, not indented. Key" >&2
+    echo "       names are lowercase letters and _, and strings have no backslash." >&2
+    return 1
+}
 
 # Prints the value of KEY inside the Nth [[record]] block of FILE.
 #   pointer_field <file> <n> <key>
@@ -82,7 +107,8 @@ pointer_top_field() {
     ' "$1"
 }
 
-# Number of [[record]] blocks in FILE. Refuses to return zero.
+# Number of [[record]] blocks in FILE. Refuses to return zero, or to count a
+# file with lines this reader does not see (pointer_check_layout).
 #
 # `grep -c` exits 1 when it matches nothing, so under `set -e` an empty registry
 # killed the caller with a bare exit code and NO message — swallowing the
@@ -100,6 +126,7 @@ pointer_top_field() {
 # registry is still refused where `set -e` is off.
 pointer_record_count() {
     local n
+    pointer_check_layout "$1" || return 1
     n="$(grep -c '^\[\[record\]\]' "$1" || true)"
     if [ "${n:-0}" -eq 0 ]; then
         echo "ERROR: no [[record]] blocks in $1 — the registry is empty, so there is" >&2

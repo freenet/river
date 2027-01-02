@@ -116,11 +116,13 @@ for i in $(seq 1 "$N"); do
 import re, sys
 path, app_id, version, code_hash, state, key = sys.argv[1:7]
 src = open(path, encoding='utf-8').read()
-blocks = src.split('[[record]]')
+# Split where the shared reader sees a header, not wherever the text appears: a
+# comment may mention [[record]]. Each block keeps its own header line.
+blocks = re.split(r'^(?=\[\[record\]\])', src, flags=re.M)
 out = [blocks[0]]
 hits = 0
 for b in blocks[1:]:
-    if re.search(r'^app_id\s*=\s*"%s"\s*$' % re.escape(app_id), b, re.M):
+    if re.search(r'^app_id\s*=\s*"%s"[ \t]*(#.*)?$' % re.escape(app_id), b, re.M):
         hits += 1
         b = re.sub(r'^version\s*=.*$',    'version = %s' % version,     b, count=1, flags=re.M)
         b = re.sub(r'^code_hash\s*=.*$',  'code_hash = "%s"' % code_hash, b, count=1, flags=re.M)
@@ -141,7 +143,7 @@ d = os.path.dirname(os.path.abspath(path)) or '.'
 fd, tmp = tempfile.mkstemp(dir=d, prefix='.pointer-records.', suffix='.tmp')
 try:
     with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write('[[record]]'.join(out))
+        f.write(''.join(out))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
