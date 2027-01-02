@@ -32,16 +32,16 @@ pub fn open_discover() {
     });
 }
 
-/// Back reached the list's history entry: show it as it was left.
+/// Show the list as it was left: the control was used, or Back reached the
+/// list's history entry. In one step, so that a second call finds it open.
 pub fn return_to_discover() {
     crate::util::defer(|| {
-        // Already showing (opened again from the rail): opening it once more
-        // would start it over.
-        if DISCOVER_OPEN.try_peek().is_ok_and(|open| *open) {
-            *MOBILE_VIEW.write() = MobileView::Chat;
-        } else {
-            open_discover();
+        // Already showing: opening it once more would start it over.
+        if !DISCOVER_OPEN.try_peek().is_ok_and(|open| *open) {
+            crate::public_room::close_now();
+            *DISCOVER_OPEN.write() = true;
         }
+        *MOBILE_VIEW.write() = MobileView::Chat;
     });
 }
 
@@ -90,7 +90,6 @@ pub fn show_room(owner_key: &str) {
         .ok()
         .and_then(|viewed| viewed.as_ref().and_then(|v| v.owner_vk));
     *FROM_DISCOVER.write() = owner;
-    discover_return::room_shown();
     *MOBILE_VIEW.write() = MobileView::Chat;
 }
 
@@ -116,7 +115,7 @@ pub fn BackToDiscover() -> Element {
                 r#type: "button",
                 "data-testid": "back-to-discover",
                 class: "inline-flex items-center gap-1.5 min-h-11 md:min-h-9 text-sm text-link hover:underline",
-                onclick: move |_| discover_return::back_to_discover(),
+                onclick: move |_| return_to_discover(),
                 {line_icon(ARROW_LEFT_ICON_PATH, 16)}
                 "Back to Discover"
             }

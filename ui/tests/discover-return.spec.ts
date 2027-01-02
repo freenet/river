@@ -92,8 +92,7 @@ test("browser Back and Forward move between the list and the room, and Back then
   await expect(page.getByTestId("viewed-room-name")).toHaveText("Open Public Room");
   await expect(back(page)).toBeVisible();
 
-  // The control is the same step back, so it adds nothing to go back through.
-  await back(page).click();
+  await page.goBack();
   await expect(titles(page)).toHaveText(["Atlas Open Room"]);
   expect(await page.evaluate(() => (window as any).__sameDocument)).toBe(true);
   expect(panics).toEqual([]);
@@ -101,9 +100,10 @@ test("browser Back and Forward move between the list and the room, and Back then
   expect(page.url()).toBe("about:blank");
 });
 
-test("a double click on the control goes back once", async ({ page }) => {
+test("using the control over and over, even with a double click, adds nothing to go back through", async ({ page }) => {
   await page.goto("about:blank");
   await start(page);
+  const before = await page.evaluate(() => history.length);
   await page.getByTestId("discover-search").fill("software");
   for (let visit = 0; visit < 2; visit++) {
     await card(page, "Atlas Open Room").click();
@@ -114,6 +114,10 @@ test("a double click on the control goes back once", async ({ page }) => {
     await expect(titles(page)).toHaveText(["Atlas Open Room"]);
     await expect(page.getByTestId("discover-search")).toHaveValue("software");
   }
+  expect(await page.evaluate(() => history.length)).toBe(before + 1);
+  // The list's own entry, then out.
+  await page.goBack();
+  await expect(titles(page)).toHaveText(["Atlas Open Room"]);
   await page.goBack();
   expect(page.url()).toBe("about:blank");
 });
@@ -128,7 +132,11 @@ test("Discover opened again from the rail adds no second step to go back through
   await card(page, "Atlas Faraway Room").click();
   await expect(page.getByTestId("viewed-room-not-found")).toBeVisible();
   expect(await page.evaluate(() => history.length)).toBe(entries);
-  await back(page).click();
+  await page.goBack();
+  await expect(titles(page)).toHaveCount(4);
+  await page.goForward();
+  await expect(page.getByTestId("viewed-room-not-found")).toBeVisible();
+  await page.goBack();
   await expect(titles(page)).toHaveCount(4);
   await page.goBack();
   expect(page.url()).toBe("about:blank");
@@ -232,7 +240,8 @@ test("after a reload on a room's history entry, the way back still works", async
 // The gateway's sandbox: an opaque origin, which may not change the address.
 // Unlike the other iframe specs there is no `allow-same-origin`, because that
 // is what decides whether a history entry may be added; the files get the CORS
-// header the gateway sends.
+// header the gateway sends. Like the gateway's shell, the page starts the iframe
+// blank and points it at River from script.
 test("Back works in the gateway's sandboxed iframe without reloading it", async ({ page }) => {
   await page.route(`${BASE}/**`, async (route) => {
     const response = await route.fetch();
@@ -242,7 +251,8 @@ test("Back works in the gateway's sandboxed iframe without reloading it", async 
     route.fulfill({
       contentType: "text/html",
       body: `<!DOCTYPE html><body style="margin:0"><script>window.pops = 0; addEventListener("popstate", () => window.pops++);</script>
-<iframe id="river" sandbox="allow-scripts allow-forms allow-popups" style="border:0;width:100%;height:100vh" src="${BASE}/"></iframe>`,
+<iframe id="river" sandbox="allow-scripts allow-forms allow-popups" style="border:0;width:100%;height:100vh"></iframe>
+<script>document.getElementById("river").contentWindow.location.replace("${BASE}/");</script>`,
     }),
   );
   await page.goto(`${BASE}/shell-stand-in`);
@@ -262,4 +272,16 @@ test("Back works in the gateway's sandboxed iframe without reloading it", async 
   expect(await frame.evaluate(() => (window as any).__sameDocument)).toBe(true);
   // The shell saw no step of its own, so it has nothing to restore.
   expect(await page.evaluate(() => (window as any).pops)).toBe(0);
+
+  // After a reload in a room, the browser's own Back leaves WebKit with a blank
+  // iframe (see discover_return.rs). The control must not take that step.
+  await card(frame, "Atlas Open Room").click();
+  await expect(frame.getByTestId("viewed-room")).toBeVisible();
+  await page.reload();
+  const reloaded = (await (await page.waitForSelector("#river")).contentFrame())!;
+  await reloaded.waitForSelector(".app-root");
+  await openDiscover(reloaded);
+  await card(reloaded, "Atlas Faraway Room").click();
+  await back(reloaded).click();
+  await expect(titles(reloaded)).toHaveCount(4);
 });

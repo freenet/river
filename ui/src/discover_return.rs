@@ -9,10 +9,12 @@
 //! the iframe sees no navigation of its own. The shell's own `hash` message
 //! cannot do this, because it replaces the entry.
 //!
-//! Known gap: in WebKit, once the page was reloaded on a room's entry, Back from
-//! the next card opened lands on an empty iframe until another reload. The
-//! shell starts the iframe blank and points it here from script, and WebKit goes
-//! back to the blank document. River cannot tell that it was reloaded.
+//! Known gap: in WebKit, once the page was reloaded on a room's entry, the
+//! browser's Back from the next card opened lands on an empty iframe until
+//! another reload. The shell starts the iframe blank and points it here from
+//! script, and WebKit goes back to the blank document. River cannot tell that it
+//! was reloaded, so the control never goes through the browser's history: it
+//! shows the list on the room's entry, and the next card reuses that entry.
 //!
 //! All of it lasts only as long as the page: browsing leaves no trace in
 //! storage (see [`crate::discover_view`]).
@@ -109,8 +111,9 @@ fn current_entry() -> Option<Entry> {
 /// Record that a card was opened, so Back returns to the list. No address is
 /// given: the sandboxed iframe may not change it.
 pub fn room_opened(owner_key: &str) {
-    // On a room's entry already (it was closed, and Discover opened again from
-    // the rail): the one before it is Discover's, so reuse it.
+    // On a room's entry already (the reader came back with the control, or
+    // opened Discover again from the rail): the one before it is Discover's,
+    // so reuse it.
     let reuse = matches!(current_entry(), Some(Entry::Room(_)));
     let room = Entry::Room(owner_key.to_string()).to_state();
     #[cfg(target_arch = "wasm32")]
@@ -128,45 +131,6 @@ pub fn room_opened(owner_key: &str) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (reuse, room);
-}
-
-/// How long a second press of the control is ignored, in milliseconds.
-#[cfg(target_arch = "wasm32")]
-const REPEAT_PRESS_MS: f64 = 1000.0;
-
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-    /// When the control was last pressed, until a room is shown again.
-    static PRESSED_AT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
-}
-
-/// A room from a card is on screen, so the control may be pressed again.
-pub fn room_shown() {
-    #[cfg(target_arch = "wasm32")]
-    PRESSED_AT.set(None);
-}
-
-/// The "Back to Discover" control: the browser's own Back when that leads to
-/// the list, so using the control does not pile up entries.
-pub fn back_to_discover() {
-    // Back takes effect later, and until then this still looks like the room's
-    // entry: a double click would go back twice, and so out of River.
-    #[cfg(target_arch = "wasm32")]
-    {
-        let now = js_sys::Date::now();
-        let repeat = |at: f64| (0.0..REPEAT_PRESS_MS).contains(&(now - at));
-        if PRESSED_AT.get().is_some_and(repeat) {
-            return;
-        }
-        PRESSED_AT.set(Some(now));
-    }
-    if matches!(current_entry(), Some(Entry::Room(_))) {
-        #[cfg(target_arch = "wasm32")]
-        if history().is_some_and(|h| h.back().is_ok()) {
-            return;
-        }
-    }
-    crate::components::discover::open_discover();
 }
 
 /// Follow the browser's Back and Forward between the list and a room opened
