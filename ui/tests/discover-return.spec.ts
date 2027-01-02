@@ -262,15 +262,4 @@ test("Back works in the gateway's sandboxed iframe without reloading it", async 
   expect(await frame.evaluate(() => (window as any).__sameDocument)).toBe(true);
   // The shell saw no step of its own, so it has nothing to restore.
   expect(await page.evaluate(() => (window as any).pops)).toBe(0);
-
-  // Reloaded while in a room: WebKit then drops the state of the list's entry.
-  await card(frame, "Atlas Open Room").click();
-  await expect(frame.getByTestId("viewed-room")).toBeVisible();
-  await page.reload();
-  const reloaded = (await (await page.waitForSelector("#river")).contentFrame())!;
-  await reloaded.waitForSelector(".app-root");
-  await openDiscover(reloaded);
-  await card(reloaded, "Atlas Faraway Room").click();
-  await back(reloaded).click();
-  await expect(titles(reloaded)).toHaveCount(4);
 });

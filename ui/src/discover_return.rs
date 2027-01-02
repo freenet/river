@@ -9,6 +9,11 @@
 //! the iframe sees no navigation of its own. The shell's own `hash` message
 //! cannot do this, because it replaces the entry.
 //!
+//! Known gap: in WebKit, once the page was reloaded on a room's entry, Back from
+//! the next card opened lands on an empty iframe until another reload. The
+//! shell starts the iframe blank and points it here from script, and WebKit goes
+//! back to the blank document. River cannot tell that it was reloaded.
+//!
 //! All of it lasts only as long as the page: browsing leaves no trace in
 //! storage (see [`crate::discover_view`]).
 
@@ -101,30 +106,6 @@ fn current_entry() -> Option<Entry> {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-    /// The address a card was last opened at.
-    static OPENED_AT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(target_arch = "wasm32")]
-fn address() -> Option<String> {
-    web_sys::window()?.location().href().ok()
-}
-
-/// Whether Back from a card's room reached the list's entry without its state.
-/// WebKit drops the state when the page around the iframe was reloaded while
-/// the iframe had entries of its own. A step to another fragment has no state
-/// either, but it changes the address.
-#[cfg(target_arch = "wasm32")]
-fn list_entry_lost_its_state() -> bool {
-    let no_state = history()
-        .and_then(|h| h.state().ok())
-        .is_some_and(|state| state.is_null());
-    let in_room = FROM_DISCOVER.try_peek().is_ok_and(|from| from.is_some());
-    no_state && in_room && OPENED_AT.with_borrow(|at| at.is_some() && *at == address())
-}
-
 /// Record that a card was opened, so Back returns to the list. No address is
 /// given: the sandboxed iframe may not change it.
 pub fn room_opened(owner_key: &str) {
@@ -134,7 +115,6 @@ pub fn room_opened(owner_key: &str) {
     let room = Entry::Room(owner_key.to_string()).to_state();
     #[cfg(target_arch = "wasm32")]
     if let Some(history) = history() {
-        OPENED_AT.set(address());
         let result = if reuse {
             history.replace_state(&room.into(), "")
         } else {
@@ -209,7 +189,6 @@ pub fn install_history_listener() {
         Some(Entry::Room(owner)) => {
             crate::util::defer(move || crate::components::discover::show_room(&owner))
         }
-        None if list_entry_lost_its_state() => crate::components::discover::return_to_discover(),
         None => {}
     }) as Box<dyn Fn()>);
     let _ = window.add_event_listener_with_callback("popstate", cb.as_ref().unchecked_ref());
