@@ -44,7 +44,7 @@ png = "0.18"
 getrandom = "0.3"
 # The graphics adapters in the diagnostics report (src/system_info.rs): the wgpu and pollster
 # rune already builds, so nothing new is compiled.
-wgpu = { version = "30.0.1", default-features = false }
+wgpu = { version = "31.0.1", default-features = false }
 pollster = "1.0"
 
 # The diagnostics log (src/log.rs) points fd 2 at a file with dup2. Already in the lockfile.
