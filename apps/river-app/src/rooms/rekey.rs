@@ -29,17 +29,17 @@
 //!   nothing else asks for. `NotFound` is not proof of absence; the PUT is safe because the room
 //!   contract merges.
 //! - **A current key that has state already** (someone else moved the room first). People on an
-//!   older River may have written to the earlier key since, this user included until this start, so
-//!   the earlier keys are folded into the current one all the same, once a run, as the web UI's
-//!   owed re-key merge does (`rekey_merge`, which a carried slot keeps). The room is followed
-//!   and can be written to under its current key meanwhile, and nothing is PUT when they add
-//!   nothing ([`adds`]). An earlier key that does not answer, or a PUT that fails, waits for the
-//!   next start. A slot the web UI moved already but still owes a merge is left to the web UI.
-//! - **What is left to the web UI.** An owner who uses only this app does not publish the upgrade
-//!   pointer on the old contract. Messages posted to the earlier key between the reads and the
-//!   PUT are not folded until the next start (the web UI has the same window). While a room moves,
-//!   the session also subscribes to its earlier key: both are GETs of one key, so either answer
-//!   serves either.
+//!   older River may have written to an earlier key since, this user included until this start, so
+//!   the same earlier keys are read all the same, as the web UI's owed re-key merge does
+//!   (`rekey_merge`, which a carried slot keeps). The room is followed and used under its current
+//!   key meanwhile, and nothing waits for these reads: the session sends them one by one and takes
+//!   the answers as they come. What they add ([`fold`]) is PUT by a task; when they add nothing,
+//!   nothing is. Each key is read until it answered once in a run.
+//! - **What is left to the web UI.** A slot it moved already but still owes a merge. An owner who
+//!   uses only this app does not publish the upgrade pointer on the old contract. Messages posted
+//!   to the earlier key after it was read wait for the next start (the web UI has the same
+//!   window). While a room moves, the session also subscribes to its earlier key: both are GETs of
+//!   one key, so either answer serves either.
 
 use std::sync::Arc;
 
@@ -302,27 +302,21 @@ impl Probe {
     }
 }
 
-/// Whether the PUT of `carried` ([`put_forward`], so without its upgrade pointer) would change
-/// `held`, the state under `owner`'s current key.
-/// True when that can't be told: a PUT that changes nothing does no harm.
-pub fn adds(owner: &VerifyingKey, held: &ChatRoomStateV1, carried: &ChatRoomStateV1) -> bool {
-    let params = ChatRoomParametersV1 { owner: *owner };
-    let bytes = |state: &ChatRoomStateV1| {
-        let normalized = state.normalized(&params).ok()?;
+/// `into`, a state of `owner`'s room, with `bytes`, the state an earlier key answered with, folded
+/// in. `None` when that adds nothing to PUT ([`put_forward`], so an upgrade pointer doesn't count),
+/// or `bytes` is not the room's state.
+pub fn fold(owner: &VerifyingKey, into: &ChatRoomStateV1, bytes: &[u8]) -> Option<ChatRoomStateV1> {
+    let ops = RiverOps { owner: *owner };
+    let mut earlier = ops.decode(bytes).filter(|s| ops.is_real(s))?;
+    earlier.upgrade = OptionalUpgradeV1(None);
+    let merged = ops.merge_generations(into.clone(), earlier);
+    let encoded = |state: &ChatRoomStateV1| {
+        let params = ChatRoomParametersV1 { owner: *owner };
         let mut out = Vec::new();
-        ciborium::ser::into_writer(&normalized, &mut out).ok()?;
+        ciborium::ser::into_writer(&state.normalized(&params).ok()?, &mut out).ok()?;
         Some(out)
     };
-    let mut carried = carried.clone();
-    carried.upgrade = OptionalUpgradeV1(None);
-    let mut merged = held.clone();
-    if merged.merge_from(&params, &carried).is_err() {
-        return true;
-    }
-    match (bytes(held), bytes(&merged)) {
-        (Some(before), Some(after)) => before != after,
-        _ => true,
-    }
+    (encoded(into)? != encoded(&merged)?).then_some(merged)
 }
 
 /// The PUT that carries `state` to `owner`'s room under the current key: its upgrade pointer

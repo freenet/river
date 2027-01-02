@@ -66,7 +66,7 @@
 //!   rooms earlier chat delegates hold and the current one does not are carried over
 //!   ([`super::carry`]), as a task. A room stored under an earlier room-contract key is followed
 //!   under the current one, and moved there when the network has no state under it;
-//!   when it has, what people on an older River still wrote to the earlier key is folded in
+//!   when it has, what people on an older River still wrote to an earlier key is folded in
 //!   ([`super::rekey`]).
 //! - **What can't be shown.** A room whose update from the network could not be applied, a
 //!   stored room this computer cannot read, and a node with no chat delegate under the key
@@ -197,6 +197,8 @@ pub(super) struct Pace {
     pub key_owed_cap: Duration,
     /// How often the rooms that changed are handed to the message history.
     pub history_every: Duration,
+    /// The wait between two reads of earlier room-contract keys ([`Rooms::fold_read`]).
+    pub fold_every: Duration,
     pub grant: GrantPacing,
     /// Checking River's pointer records for a newer River ([`super::generation`]).
     pub pointers: CheckPace,
@@ -255,6 +257,7 @@ impl Default for Pace {
             key_delay: Duration::from_secs(5),
             key_owed_cap: Duration::from_secs(30),
             history_every: Duration::from_secs(10),
+            fold_every: Duration::from_secs(1),
             grant: GrantPacing::default(),
             pointers: CheckPace::default(),
             #[cfg(test)]
@@ -1017,6 +1020,7 @@ fn follow_on(
     let mut resyncs = Resyncs::new(Instant::now());
     rooms.resync_wanted = false;
     rooms.merge_results.clear();
+    rooms.folds_connected();
     rooms.report(LinkStatus::Loading, report);
     report(RoomsUpdate::Access(Access::Ready));
     if let Err(e) = socket.set_read_timeout(pace.tick) {
@@ -1115,6 +1119,19 @@ fn follow_on(
         }
         if writes {
             rooms.seeds_due(Instant::now());
+            rooms.fold_puts();
+            if let Some(id) = rooms.fold_read(pace.fold_every, Instant::now()) {
+                let get = ContractRequest::Get {
+                    key: id,
+                    return_contract_code: false,
+                    subscribe: false,
+                    blocking_subscribe: false,
+                };
+                if let Err(e) = socket.send(&ClientRequest::ContractOp(get)) {
+                    return e;
+                }
+                resyncs.asked_late(id, Instant::now());
+            }
         }
         subs.keep_only(&rooms.contract_ids());
         rooms.archive_revival(unix_secs());
@@ -1166,8 +1183,7 @@ fn follow_on(
                 reload.is_some()
                     || rooms.keys.busy()
                     || resyncs.any_out()
-                    || rooms.short_resolver.has_out()
-                    || rooms.fold_waits(),
+                    || rooms.short_resolver.has_out(),
                 now,
             )
         {
@@ -1331,6 +1347,7 @@ fn follow_on(
                 }
                 changed |= rooms.merge_bytes(key.id(), state.as_ref());
                 rooms.fold_if_rekeyed(key.id(), state.as_ref());
+                rooms.fold_answer(key.id(), Some(state.as_ref()));
             }
             // A notification shows the subscription is in place, whatever came of its ask.
             Some(Ok(HostResponse::ContractResponse(ContractResponse::UpdateNotification {
@@ -1359,6 +1376,7 @@ fn follow_on(
                     resyncs.late_done(&instance_id);
                 }
                 resyncs.failed(&instance_id);
+                rooms.fold_answer(&instance_id, None);
             }
             Some(Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
                 instance_id,
@@ -1687,6 +1705,19 @@ fn reload_due(work: &mut super::work::Work, since_read: Duration, pace: &Pace) -
 /// How many times a run a moved room's earlier keys that did not answer, or answered NotFound
 /// while a merge is owed from them, are read again.
 const MAX_FOLD_RETRIES: u32 = 5;
+
+/// What a room's earlier keys add to its current one, while they are read
+/// ([`Rooms::fold_if_rekeyed`]).
+struct Fold {
+    /// What the current key answered with, and what earlier keys added to it since. Not the copy
+    /// shown: that one may hold a message the current key lacks.
+    state: ChatRoomStateV1,
+    /// Whether `state` has something the current key was not sent yet.
+    adds: bool,
+    /// The earlier keys that have not answered, newest first, and whether each was asked on this
+    /// connection.
+    left: Vec<(ContractInstanceId, bool)>,
+}
 
 /// What else may be out on the connection when an error that names nothing arrives.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2343,9 +2374,11 @@ struct Rooms {
     /// Moves to try again: attempts so far, when, and the earlier keys to read.
     /// `None` while that move is under way.
     seed_retry: HashMap<VerifyingKey, (u32, Option<Instant>, Vec<ContractInstanceId>)>,
-    /// Re-keyed rooms whose earlier keys were read this run, by a move or by
-    /// [`Rooms::fold_if_rekeyed`], or are being.
-    folded: HashSet<VerifyingKey>,
+    /// Re-keyed rooms whose current key had state: what their earlier keys add to it. `None` once
+    /// that is done, and for one this app moved itself, which folded them.
+    folds: HashMap<VerifyingKey, Option<Fold>>,
+    /// When an earlier key was last read for `folds`.
+    fold_read_at: Option<Instant>,
     /// The earlier room-contract keys each stored room's slot still owes a merge from.
     owed: HashMap<VerifyingKey, Vec<freenet_stdlib::prelude::ContractKey>>,
     /// While the store could not be set up: when the app next registers it by itself, and
@@ -4128,7 +4161,8 @@ impl Rooms {
             return None;
         }
         let candidates = self.seed_candidates(&owner, earlier);
-        self.start_seed(owner, candidates, None);
+        self.start_seed(owner, candidates);
+        self.folds.remove(&owner);
         self.on_earlier.insert(owner);
         let room = self.list.iter_mut().find(|r| r.stored.owner_vk == owner)?;
         room.stored.contract_key = earlier;
@@ -4139,45 +4173,116 @@ impl Rooms {
 
     /// The network answered with the state `bytes` under `id`. When `id` is the current contract
     /// key of a room stored under an earlier one, someone else moved the room first, and people on
-    /// an older River (this user's own, until this start) may have written to the earlier key
-    /// since: what it holds is folded into the current key, as the web UI's `start_rekey_merge`
-    /// does ([`super::rekey`]). Tried once a run: the next start reads the earlier key again. The
-    /// room is followed and used under its current key meanwhile.
+    /// an older River (this user's own, until this start) may have written to an earlier key
+    /// since: those keys are read once a run, and what they add is PUT under the current key, as
+    /// the web UI's `start_rekey_merge` does ([`super::rekey`]). The room is in use meanwhile, so
+    /// nothing waits for these reads.
     fn fold_if_rekeyed(&mut self, id: &ContractInstanceId, bytes: &[u8]) {
-        if self.update_required {
-            return;
-        }
-        let Some(room) = self.by_contract(id) else {
+        let Some(owner) = self.by_contract(id).map(|r| r.stored.owner_vk) else {
             return;
         };
-        let owner = room.stored.owner_vk;
         let Some(earlier) = self.rekeyed.get(&owner).copied() else {
             return;
         };
         if *id != *super::create::contract_key(&owner).id()
-            || self.folded.contains(&owner)
+            || self.folds.contains_key(&owner)
             || self.seeding.contains(&owner)
             || self.seed_retry.contains_key(&owner)
         {
             return;
         }
         // A state this build can't read is not written over.
-        let Ok(held) = ciborium::de::from_reader::<ChatRoomStateV1, _>(bytes) else {
+        let Ok(state) = ciborium::de::from_reader::<ChatRoomStateV1, _>(bytes) else {
             return;
         };
-        let candidates = self.seed_candidates(&owner, earlier);
-        self.folded.insert(owner);
-        self.start_seed(owner, candidates, Some(held));
+        let left = self.seed_candidates(&owner, earlier);
+        let fold = Fold {
+            state,
+            adds: false,
+            left: left.into_iter().map(|id| (id, false)).collect(),
+        };
+        self.folds.insert(owner, Some(fold));
     }
 
-    /// Whether the working task folds earlier keys into a room that owes an update's answer: the
-    /// room can be written to while its earlier keys are read, so the fold's next request (its PUT
-    /// goes to the same key) waits for that answer.
-    fn fold_waits(&self) -> bool {
-        self.outbox
-            .work
-            .folding()
-            .is_some_and(|owner| self.outbox.owes(&owner))
+    /// A new connection: what was asked on the last one is asked again.
+    fn folds_connected(&mut self) {
+        for (_, asked) in self.folds.values_mut().flatten().flat_map(|f| &mut f.left) {
+            *asked = false;
+        }
+    }
+
+    /// The next earlier key to read for a room in `folds`, at most one each `every`, and not while
+    /// a task works: while a read is out, an error that names nothing is put down to no request.
+    fn fold_read(&mut self, every: Duration, now: Instant) -> Option<ContractInstanceId> {
+        if self.update_required
+            || self.outbox.work.busy()
+            || self
+                .fold_read_at
+                .is_some_and(|at| now.saturating_duration_since(at) < every)
+        {
+            return None;
+        }
+        let list = &self.list;
+        let (id, asked) = self
+            .folds
+            .iter_mut()
+            .filter(|(owner, _)| list.iter().any(|r| r.stored.owner_vk == **owner))
+            .filter_map(|(_, fold)| fold.as_mut())
+            .flat_map(|f| &mut f.left)
+            .find(|(_, asked)| !asked)?;
+        *asked = true;
+        self.fold_read_at = Some(now);
+        Some(*id)
+    }
+
+    /// An earlier key `id` answered: with `bytes`, or that it has no state.
+    fn fold_answer(&mut self, id: &ContractInstanceId, bytes: Option<&[u8]>) {
+        for (owner, fold) in &mut self.folds {
+            let Some(fold) = fold else { continue };
+            let Some(i) = fold.left.iter().position(|(left, _)| left == id) else {
+                continue;
+            };
+            fold.left.remove(i);
+            if let Some(merged) = bytes.and_then(|b| super::rekey::fold(owner, &fold.state, b)) {
+                fold.state = merged;
+                fold.adds = true;
+            }
+        }
+    }
+
+    /// Start the PUT of what earlier keys add to a room's current key, once the room owes no
+    /// update's answer (the PUT goes to the same key). One that fails waits for the next start.
+    fn fold_puts(&mut self) {
+        if self.update_required {
+            return;
+        }
+        for (owner, entry) in &mut self.folds {
+            let Some(fold) = entry else { continue };
+            if !fold.adds {
+                // Every key answered, and what they added is under the current key.
+                if fold.left.is_empty() && !self.seeding.contains(owner) {
+                    *entry = None;
+                }
+                continue;
+            }
+            let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == *owner) else {
+                continue;
+            };
+            if self.outbox.owes(owner) || self.seeding.contains(owner) {
+                continue;
+            }
+            let (name, state) = (room.name(), fold.state.clone());
+            if self
+                .outbox
+                .work
+                .seed_owing(*owner, name, Vec::new(), Vec::new(), state)
+            {
+                fold.adds = false;
+                self.seeding.insert(*owner);
+                // The node may send what it took before it answers: old messages, not news.
+                room.arrivals.synced = false;
+            }
+        }
     }
 
     /// The earlier keys to fold when moving `owner`'s room, stored under `earlier`: down to the
@@ -4193,22 +4298,13 @@ impl Rooms {
         super::rekey::candidates_down_to_owed(owner, &owed)
     }
 
-    /// Start moving `owner`'s room from the earlier keys `candidates`. `held` is what the current
-    /// key is known to hold, if anything: nothing is PUT when the earlier keys add nothing to it.
-    fn start_seed(
-        &mut self,
-        owner: VerifyingKey,
-        candidates: Vec<ContractInstanceId>,
-        held: Option<ChatRoomStateV1>,
-    ) {
+    /// Start moving `owner`'s room from the earlier keys `candidates`.
+    fn start_seed(&mut self, owner: VerifyingKey, candidates: Vec<ContractInstanceId>) {
         let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == owner) else {
             return;
         };
-        // A move folds the earlier keys' history into the current one's state. A room that is
-        // live under its current key stays as it is until something is PUT there.
-        if held.is_none() {
-            room.arrivals.synced = false;
-        }
+        // The move folds the earlier keys' history into the current one's state.
+        room.arrivals.synced = false;
         let (name, local) = (room.name(), room.stored.room_state.clone());
         // The keys a merge is owed from: the one it was stored under, and its slot's.
         let owed: Vec<ContractInstanceId> = self
@@ -4221,7 +4317,7 @@ impl Rooms {
         if self
             .outbox
             .work
-            .seed_owing(owner, name, candidates, owed, local, held)
+            .seed_owing(owner, name, candidates, owed, local)
         {
             self.seeding.insert(owner);
         }
@@ -4229,13 +4325,27 @@ impl Rooms {
 
     /// Take the moves that ended: a room moved is followed under its current key (its id is
     /// returned, to ask for at once), with the earlier keys that did not answer folded in later;
-    /// one that did not move is tried again after a wait that doubles. A fold into a key that had the
-    /// room already ([`Rooms::fold_if_rekeyed`]) is never tried again in the same run.
+    /// one that did not move is tried again after a wait that doubles. What [`Rooms::fold_puts`]
+    /// PUT shows at once, and is not tried again.
     fn seed_ends(&mut self, pace: &Pace, now: Instant) -> Vec<ContractInstanceId> {
         let mut follow = Vec::new();
         for end in self.outbox.work.take_seed_ends() {
             let owner = end.room;
             self.seeding.remove(&owner);
+            if end.fold {
+                let current = *super::create::contract_key(&owner).id();
+                let mut bytes = Vec::new();
+                if let Some(Some(fold)) = self.folds.get(&owner)
+                    && end.moved
+                    && ciborium::ser::into_writer(&fold.state, &mut bytes).is_ok()
+                {
+                    self.merge_bytes(&current, &bytes);
+                    follow.push(current);
+                } else if let Some(room) = self.by_contract(&current) {
+                    room.arrivals.synced = true;
+                }
+                continue;
+            }
             let Some(earlier) = self.rekeyed.get(&owner).copied() else {
                 continue;
             };
@@ -4246,21 +4356,9 @@ impl Rooms {
                 self.on_earlier.remove(&owner);
                 continue;
             }
-            if end.fold {
-                // The room was live under its current key all along. What was PUT there is
-                // history on first sight; an earlier key that could not be read, or a PUT that
-                // failed, waits for the next start.
-                if end.moved
-                    && let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == owner)
-                {
-                    room.arrivals.synced = false;
-                    follow.push(room.contract_id());
-                }
-                continue;
-            }
             if end.moved {
                 self.on_earlier.remove(&owner);
-                self.folded.insert(owner);
+                self.folds.insert(owner, None);
                 let current = super::create::contract_key(&owner);
                 if let Some(room) = self.list.iter_mut().find(|r| r.stored.owner_vk == owner) {
                     room.stored.contract_key = current;
@@ -4317,7 +4415,7 @@ impl Rooms {
             if let Some(entry) = self.seed_retry.get_mut(&owner) {
                 entry.1 = None;
             }
-            self.start_seed(owner, candidates, None);
+            self.start_seed(owner, candidates);
         }
     }
 

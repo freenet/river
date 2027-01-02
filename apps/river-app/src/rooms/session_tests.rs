@@ -1746,6 +1746,7 @@ fn quick() -> Pace {
         key_delay: Duration::from_millis(200),
         key_owed_cap: Duration::from_secs(60),
         history_every: Duration::from_millis(20),
+        fold_every: Duration::from_millis(10),
         grant: GrantPacing {
             pause: Duration::ZERO,
             margin: Duration::ZERO,
@@ -11360,10 +11361,10 @@ mod rekey {
         });
     }
 
-    /// A message typed while an earlier key has not answered goes out at once. What the earlier
-    /// key turns out to hold is PUT only when that message's answer is in.
+    /// While earlier keys have not answered, a room can be created and a message sent at once. What
+    /// an earlier key turns out to hold is PUT only when that message's answer is in.
     #[test]
-    fn a_silent_earlier_key_does_not_hold_back_a_message() {
+    fn silent_earlier_keys_hold_nothing_back() {
         let node = fake_node(vec![]);
         let (room, earlier, current) = rekeyed_room(5);
         let push = |r: ContractResponse| {
@@ -11382,6 +11383,16 @@ mod rekey {
         session.wait_until("the earlier key is read", || {
             node.with(|w| w.reads_of(*earlier.id()) == 1)
         });
+        session.list(Action::CreateRoom {
+            name: "Book club".into(),
+            nickname: "Ada".into(),
+            private: false,
+            anyone_can_join: false,
+            list_in_discover: false,
+        });
+        session.wait_rooms("the new room is in the list", |r, _, _| {
+            r.iter().any(|r| r.name == "Book club")
+        });
         session.act(&room, say("typed meanwhile"));
         session.wait_until("the message is sent", || {
             node.with(|w| w.updates.len() == 1)
@@ -11397,14 +11408,47 @@ mod rekey {
             state: WrappedState::new(cbor(&late)),
         });
         std::thread::sleep(Duration::from_millis(200));
-        assert!(node.with(|w| w.puts.is_empty()), "a PUT beside the update");
+        assert!(
+            !node.with(|w| w.puts.contains(&current)),
+            "beside the update"
+        );
         push(ContractResponse::UpdateResponse {
             key: current,
             summary: freenet_stdlib::prelude::StateSummary::from(vec![]),
         });
         session.wait_until("the late message is carried", || {
-            node.with(|w| w.puts == vec![current])
+            node.with(|w| w.puts.contains(&current))
         });
+    }
+
+    /// An earlier key that did not answer is read again on the next connection, until it says it
+    /// has no state.
+    #[test]
+    fn an_earlier_key_is_read_on_each_connection_until_it_answers() {
+        let node = fake_node(vec![]);
+        let (room, earlier, current) = rekeyed_room(6);
+        node.with(|w| {
+            w.slots.insert(room_storage_key(&room.vk()), room.slot());
+            w.contracts
+                .insert(*current.id(), (current, Contract::State(cbor(&room.state))));
+        });
+        let session = start(&node, "rekey-reconnect", quick());
+        let reads = || node.with(|w| w.reads_of(*earlier.id()));
+        session.wait_until("it is read", || reads() == 1);
+        node.with(|w| {
+            w.contracts
+                .insert(*earlier.id(), (earlier, Contract::NotFound));
+            w.drop_live = true;
+        });
+        session.wait_until("it is read again", || reads() == 2);
+        // Its answer is in before the connection goes.
+        std::thread::sleep(Duration::from_millis(200));
+        node.with(|w| w.drop_live = true);
+        session.wait_until("a third connection follows the room", || {
+            node.with(|w| w.subscribes_to(*current.id()) == 3)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads(), 2);
     }
 
     /// A subscribe that fails for another reason than "no state" is not a re-key: nothing is
@@ -11564,53 +11608,28 @@ mod rekey_state {
         }
     }
 
-    /// Answer the read under way with `state` under `key`.
-    fn answer_read(rooms: &mut Rooms, now: Instant, key: ContractKey, state: &ChatRoomStateV1) {
-        let work = &mut rooms.outbox.work;
-        let Some(ClientRequest::ContractOp(CR::Get { key: asked, .. })) =
-            work.next_request(false, now)
-        else {
-            panic!("a read");
-        };
-        assert_eq!(asked, *key.id());
-        assert!(work.on_contract(&ContractResponse::GetResponse {
-            key,
-            contract: None,
-            state: WrappedState::new(cbor(state)),
-        }));
+    /// Start folding: the current key answered with `held`. The earlier key is asked for.
+    fn start_fold(rooms: &mut Rooms, room: &TestRoom, held: &ChatRoomStateV1, now: Instant) {
+        rooms.fold_if_rekeyed(contract_key(&room.vk()).id(), &cbor(held));
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), Some(room.id()));
+        assert!(!rooms.outbox.work.busy(), "reading holds nothing back");
     }
 
-    /// Read the earlier key `earlier` holds as `state`, for a room whose current key holds `held`.
-    fn fold(rooms: &mut Rooms, held: &TestRoom, earlier: ContractKey, state: &ChatRoomStateV1) {
-        let current = *contract_key(&held.vk()).id();
-        rooms.fold_if_rekeyed(&current, &cbor(&held.state));
-        assert!(rooms.outbox.work.views().is_empty(), "shown as being moved");
-        answer_read(rooms, Instant::now(), earlier, state);
+    /// `room`'s state with one more message in it.
+    fn with_late(room: &TestRoom) -> ChatRoomStateV1 {
+        let mut state = room.state.clone();
+        let late = message(&room.owner, SystemTime::now(), "sent late");
+        state.recent_messages.messages.push(late);
+        state
     }
 
-    /// The earlier key is read once a run. When it adds nothing, nothing is PUT, and the room,
-    /// live all along, is neither asked for again nor its next message taken for history.
+    /// An earlier key is read once a run, and nothing is PUT when it adds nothing. The upgrade
+    /// pointer its owner left there is never PUT, so it is nothing to add.
     #[test]
-    fn an_earlier_key_that_adds_nothing_is_read_once_and_changes_nothing() {
-        let (mut rooms, room, earlier) = rekeyed(7);
-        let current = *contract_key(&room.vk()).id();
-        let now = Instant::now();
-        rooms.merge_bytes(&current, &cbor(&room.state));
-        assert!(shown(&rooms, &room).arrivals.synced);
-        fold(&mut rooms, &room, earlier, &room.state);
-        assert!(rooms.outbox.work.next_request(false, now).is_none());
-        assert!(rooms.seed_ends(&pace(), now).is_empty());
-        assert!(shown(&rooms, &room).arrivals.synced);
-        assert!(rooms.seed_retry.is_empty());
-        rooms.fold_if_rekeyed(&current, &cbor(&room.state));
-        assert!(!rooms.outbox.work.busy());
-    }
-
-    /// The pointer the owner left on the earlier key is never PUT, so it is nothing to add.
-    #[test]
-    fn an_upgrade_pointer_on_the_earlier_key_is_nothing_to_add() {
+    fn an_earlier_key_that_adds_nothing_is_read_once_and_nothing_is_put() {
         use river_core::room_state::upgrade::{AuthorizedUpgradeV1, OptionalUpgradeV1, UpgradeV1};
-        let (mut rooms, room, earlier) = rekeyed(11);
+        let (mut rooms, room, earlier) = rekeyed(7);
+        let now = Instant::now();
         let pointer = UpgradeV1 {
             owner_member_id: MemberId::from(&room.vk()),
             version: 1,
@@ -11618,31 +11637,59 @@ mod rekey_state {
         };
         let mut left = room.state.clone();
         left.upgrade = OptionalUpgradeV1(Some(AuthorizedUpgradeV1::new(pointer, &room.owner)));
-        fold(&mut rooms, &room, earlier, &left);
-        assert!(
-            rooms
-                .outbox
-                .work
-                .next_request(false, Instant::now())
-                .is_none()
-        );
+        start_fold(&mut rooms, &room, &room.state, now);
+        rooms.fold_answer(earlier.id(), Some(&cbor(&left)));
+        rooms.fold_puts();
+        assert!(!rooms.outbox.work.busy());
+        rooms.folds_connected();
+        rooms.fold_if_rekeyed(contract_key(&room.vk()).id(), &cbor(&room.state));
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), None);
     }
 
-    /// While the earlier keys are read, the room can be written to. The PUT then waits for the
-    /// answer that write is owed, and nothing else goes to the room until the PUT is answered.
+    /// Every earlier key down to the stored one is read: this app does not store the key a later
+    /// build followed the room under, so late messages can be under a newer one than the slot's.
     #[test]
-    fn a_room_can_be_written_to_while_its_earlier_keys_are_read() {
-        let (mut rooms, mut room, earlier) = rekeyed(12);
-        let (vk, held) = (room.vk(), room.state.clone());
-        let current = contract_key(&vk);
+    fn earlier_keys_newer_than_the_stored_one_are_read_too() {
+        let owner = SigningKey::from_bytes(&[15; 32]);
+        let keys = river_core::migration::legacy_contract_keys_for_owner(&owner.verifying_key());
+        let mut room = TestRoom::new(15, "A", 1, &["mine"]);
+        room.key = keys[1];
+        let mut rooms = Rooms::default();
+        rooms.replace(loaded(vec![room.stored()]));
+        rooms.fold_if_rekeyed(contract_key(&room.vk()).id(), &cbor(&room.state));
         let now = Instant::now();
-        rooms.fold_if_rekeyed(current.id(), &cbor(&held));
-        assert!(!rooms.outbox.work.holds(&vk));
-        assert!(!rooms.fold_waits());
-        let late = message(&room.owner, SystemTime::now(), "sent late");
-        room.state.recent_messages.messages.push(late);
-        answer_read(&mut rooms, now, earlier, &room.state);
-        // A message sent meanwhile, its answer still owed.
+        let mut next = || rooms.fold_read(Duration::ZERO, now);
+        assert_eq!(next(), Some(*keys[0].id()));
+        assert_eq!(next(), Some(*keys[1].id()));
+        assert_eq!(next(), None);
+    }
+
+    /// A key that did not answer is asked again on the next connection, never on the same one;
+    /// reads keep their distance.
+    #[test]
+    fn an_earlier_key_with_no_answer_is_read_again_on_the_next_connection_only() {
+        let (mut rooms, room, earlier) = rekeyed(9);
+        let now = Instant::now();
+        let every = Duration::from_secs(1);
+        start_fold(&mut rooms, &room, &room.state, now);
+        assert_eq!(rooms.fold_read(every, now + every * 600), None);
+        rooms.folds_connected();
+        assert_eq!(rooms.fold_read(every, now + every / 2), None, "too soon");
+        assert_eq!(rooms.fold_read(every, now + every), Some(*earlier.id()));
+        rooms.fold_answer(earlier.id(), None);
+        rooms.folds_connected();
+        assert_eq!(rooms.fold_read(every, now + every * 2), None);
+    }
+
+    /// What an earlier key adds is PUT once the room owes no update's answer, with no line on
+    /// screen. Taken, it shows at once, as history, and is not PUT again.
+    #[test]
+    fn what_an_earlier_key_adds_is_put_once_and_shown() {
+        let (mut rooms, room, earlier) = rekeyed(10);
+        let current = *contract_key(&room.vk()).id();
+        let now = Instant::now();
+        rooms.merge_bytes(&current, &cbor(&room.state));
+        start_fold(&mut rooms, &room, &room.state, now);
         let typed = Action::Send {
             text: "typed meanwhile".into(),
             reply_to: None,
@@ -11651,78 +11698,90 @@ mod rekey_state {
         let mut changed = false;
         let live = &rooms.list[0];
         assert!(rooms.outbox.next_update(live, now, &mut changed).is_some());
-        assert!(rooms.fold_waits());
-        assert!(
-            rooms
-                .outbox
-                .work
-                .next_request(rooms.fold_waits(), now)
-                .is_none()
-        );
-        rooms.update_answered(current.id(), Ok(()));
-        assert!(!rooms.fold_waits());
-        assert!(matches!(
-            rooms.outbox.work.next_request(false, now),
-            Some(ClientRequest::ContractOp(CR::Put { .. }))
-        ));
-        assert!(rooms.outbox.work.holds(&vk));
+        rooms.fold_answer(earlier.id(), Some(&cbor(&with_late(&room))));
+        rooms.fold_puts();
+        assert!(!rooms.outbox.work.busy(), "beside an update");
+        rooms.update_answered(&current, Ok(()));
+        rooms.fold_puts();
+        assert!(rooms.outbox.work.holds(&room.vk()));
+        assert!(rooms.outbox.work.views().is_empty(), "shown as being moved");
+        drive(&mut rooms, now, Ok(()));
+        assert_eq!(rooms.seed_ends(&pace(), now), vec![current]);
+        assert_eq!(delay_of(&rooms, &room, "sent late"), None);
+        assert!(shown(&rooms, &room).arrivals.synced);
+        rooms.fold_puts();
+        assert!(!rooms.outbox.work.busy());
+        assert!(matches!(rooms.folds.get(&room.vk()), Some(None)));
     }
 
-    /// A room this app moved itself has its earlier keys folded in already.
+    /// A PUT the node refuses waits for the next start; the room stays live under its current key,
+    /// and no move of it starts.
     #[test]
-    fn a_room_just_moved_is_not_folded_again() {
-        let (mut rooms, room, earlier) = rekeyed(8);
+    fn a_fold_whose_put_is_refused_waits_for_the_next_start() {
+        let (mut rooms, room, earlier) = rekeyed(12);
         let current = *contract_key(&room.vk()).id();
         let now = Instant::now();
+        start_fold(&mut rooms, &room, &room.state, now);
+        rooms.fold_answer(earlier.id(), Some(&cbor(&with_late(&room))));
+        rooms.fold_puts();
+        drive(&mut rooms, now, Err(()));
+        assert!(rooms.seed_ends(&pace(), now).is_empty());
+        rooms.seeds_due(now + Duration::from_secs(600));
+        rooms.fold_puts();
+        assert!(!rooms.outbox.work.busy());
+        assert!(rooms.seed_retry.is_empty() && rooms.seeding.is_empty());
+        assert!(shown(&rooms, &room).arrivals.synced);
+        assert_eq!(rooms.contract_ids(), vec![current]);
+    }
+
+    /// A PUT that is not answered costs one new connection, not [`MAX_RECONNECTS`] of them: the
+    /// room is in use.
+    #[test]
+    fn a_folds_put_that_is_not_answered_costs_at_most_two_connections() {
+        let (mut rooms, room, earlier) = rekeyed(14);
+        let (now, wait) = (Instant::now(), Duration::from_secs(60));
+        start_fold(&mut rooms, &room, &room.state, now);
+        rooms.fold_answer(earlier.id(), Some(&cbor(&with_late(&room))));
+        rooms.fold_puts();
+        let work = &mut rooms.outbox.work;
+        for _ in 0..2 {
+            assert!(work.next_request(false, now).is_some());
+            assert!(work.expire(wait, wait, now + wait));
+            work.connection_lost();
+        }
+        assert!(!work.busy());
+    }
+
+    /// Nothing is read for a room that was left, one this app moves or moved itself, or once River
+    /// has moved on.
+    #[test]
+    fn earlier_keys_are_not_read_for_a_room_left_or_moved_or_by_an_outdated_app() {
+        let now = Instant::now();
+        let (mut rooms, room, earlier) = rekeyed(8);
+        let current = *contract_key(&room.vk()).id();
+        rooms.fold_if_rekeyed(&current, &cbor(&room.state));
+        rooms.update_required = true;
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), None);
+        rooms.update_required = false;
+        let left = std::mem::take(&mut rooms.list);
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), None);
+        rooms.list = left;
+        // The current key lost its state: the move reads the same keys.
         rooms.seed_if_rekeyed(&current);
+        assert!(rooms.folds.is_empty());
         rooms.fold_if_rekeyed(earlier.id(), &cbor(&room.state));
-        assert!(rooms.folded.is_empty(), "the earlier key's own state");
-        answer_read(&mut rooms, now, earlier, &room.state);
+        assert!(rooms.folds.is_empty(), "the earlier key's own state");
+        let work = &mut rooms.outbox.work;
+        assert!(work.next_request(false, now).is_some());
+        assert!(work.on_contract(&ContractResponse::GetResponse {
+            key: earlier,
+            contract: None,
+            state: WrappedState::new(cbor(&room.state)),
+        }));
         drive(&mut rooms, now, Ok(()));
         rooms.seed_ends(&pace(), now);
         rooms.fold_if_rekeyed(&current, &cbor(&room.state));
-        assert!(!rooms.outbox.work.busy());
-    }
-
-    /// Nothing is read or written once River has moved on.
-    #[test]
-    fn an_outdated_app_folds_nothing() {
-        let (mut rooms, room, _) = rekeyed(13);
-        rooms.update_required = true;
-        rooms.fold_if_rekeyed(contract_key(&room.vk()).id(), &cbor(&room.state));
-        assert!(!rooms.outbox.work.busy());
-    }
-
-    /// A fold that fails, as its earlier keys did not answer or its PUT was refused, waits for the
-    /// next start; the room stays live under its current key.
-    #[test]
-    fn a_fold_that_fails_waits_for_the_next_start() {
-        for put_refused in [false, true] {
-            let (mut rooms, mut room, earlier) = rekeyed(9);
-            let current = *contract_key(&room.vk()).id();
-            let pace = pace();
-            let now = Instant::now();
-            let held = cbor(&room.state);
-            rooms.fold_if_rekeyed(&current, &held);
-            if put_refused {
-                let late = message(&room.owner, SystemTime::now(), "sent late");
-                room.state.recent_messages.messages.push(late);
-                answer_read(&mut rooms, now, earlier, &room.state);
-                drive(&mut rooms, now, Err(()));
-            } else {
-                let work = &mut rooms.outbox.work;
-                assert!(work.next_request(false, now).is_some());
-                let (wait, later) = (Duration::from_secs(60), now + Duration::from_secs(61));
-                assert!(!work.expire(wait, wait, later), "a new connection");
-                assert!(work.next_request(false, later).is_none(), "a PUT");
-            }
-            assert!(rooms.seed_ends(&pace, now).is_empty());
-            rooms.seeds_due(now + Duration::from_secs(600));
-            rooms.fold_if_rekeyed(&current, &held);
-            assert!(!rooms.outbox.work.busy());
-            assert!(rooms.seed_retry.is_empty() && rooms.seeding.is_empty());
-            assert_eq!(rooms.contract_ids(), vec![current]);
-        }
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), None);
     }
 
     /// Mutation 11 of the round-1 review: a subscribe that failed for another reason than
@@ -11763,7 +11822,7 @@ mod rekey_state {
         assert!(about(arrive(&mut rooms, 7, "news"), 7));
         // An earlier key folded in later is history again.
         let owner = room.vk();
-        rooms.start_seed(owner, vec![*earlier.id()], None);
+        rooms.start_seed(owner, vec![*earlier.id()]);
         assert!(!shown(&rooms, &room).arrivals.synced);
     }
 
