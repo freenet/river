@@ -226,8 +226,11 @@ pub struct DmEnd {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SeedEnd {
     pub room: VerifyingKey,
-    /// The node took the room under its current key.
+    /// The node took a PUT of the room under its current key.
     pub moved: bool,
+    /// The current key had the room already, and the earlier ones were folded into it. Not
+    /// `moved` then also when they had nothing to add.
+    pub fold: bool,
     /// Earlier keys that did not answer: their states are still to fold in.
     pub unresolved: Vec<ContractInstanceId>,
 }
@@ -602,6 +605,11 @@ impl Task {
     /// Whether this moves a stored room to its current contract key.
     fn is_seed(&self) -> bool {
         matches!(self.kind, Kind::Seed { .. })
+    }
+
+    /// Whether this folds earlier keys into a current key that has the room already.
+    fn is_fold(&self) -> bool {
+        matches!(self.kind, Kind::Seed { held: Some(_), .. })
     }
 
     /// Whether this is work the app does on its own (carrying rooms over, moving a room), which
@@ -1197,7 +1205,9 @@ impl Work {
             };
             out.push(SeedEnd {
                 room,
-                moved: t.failed.is_none(),
+                // What a fold did not need to PUT is still carried ([`forward_or_done`]).
+                moved: t.failed.is_none() && t.carried.is_none(),
+                fold: t.is_fold(),
                 unresolved: std::mem::take(&mut t.unresolved),
             });
             false
@@ -1965,9 +1975,20 @@ impl Work {
     }
 
     /// Whether a task is working on the room owned by `owner`, so nothing else may be sent to
-    /// it: an answer names only the room, and the task's must not be taken for another's.
+    /// it: an answer names only the room, and the task's must not be taken for another's. A fold
+    /// reading earlier keys does not hold its room, which is live: only its PUT does.
     pub fn holds(&self, owner: &VerifyingKey) -> bool {
-        self.active_ref().and_then(Task::owner) == Some(*owner)
+        self.active_ref()
+            .filter(|t| !(t.is_fold() && t.step == Step::Probe))
+            .and_then(Task::owner)
+            == Some(*owner)
+    }
+
+    /// The room the working task folds earlier keys into, when it has its current key already.
+    pub fn folding(&self) -> Option<VerifyingKey> {
+        self.active_ref()
+            .filter(|t| t.is_fold())
+            .and_then(Task::owner)
     }
 
     /// Whether a read of the stored rooms is wanted because a task finished, without clearing it.
@@ -2729,8 +2750,8 @@ impl Work {
                 // Carrying rooms over is shown while it works, and when it failed with something
                 // to try again. Not once done (the rooms show), and not when River moved on
                 // (halted: the newer build carries them). A move of a room only while it works:
-                // the session tries one that failed again on its own. Nor one into a key that has
-                // the room already: it can be used meanwhile.
+                // the session tries one that failed again on its own. Never a fold into a key that
+                // has the room already: it can be used meanwhile.
                 Kind::Carry(_) => match &t.failed {
                     Some((_, retry)) => *retry,
                     None => t.step != Step::Done,
@@ -3018,8 +3039,9 @@ fn settle_probe(t: &mut Task, now: Instant) {
     }
 }
 
-/// Whether what a task carries goes to the room's current key, or that key holds all of it.
-fn forward_or_done(t: &mut Task) -> Step {
+/// Whether what a task carries goes to the room's current key, or that key holds all of it (then
+/// it stays in `carried`).
+fn forward_or_done(t: &Task) -> Step {
     if let Kind::Seed {
         room,
         held: Some(held),
@@ -3028,7 +3050,6 @@ fn forward_or_done(t: &mut Task) -> Step {
         && let Some(carried) = &t.carried
         && !rekey::adds(room, held, carried)
     {
-        t.carried = None;
         return Step::Done;
     }
     Step::Forward

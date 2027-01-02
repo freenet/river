@@ -2929,6 +2929,7 @@ fn a_move_folds_every_earlier_key_and_a_refused_put_ends_it_unmoved() {
         vec![SeedEnd {
             room: owner,
             moved: false,
+            fold: false,
             unresolved: Vec::new()
         }]
     );
@@ -2984,6 +2985,7 @@ fn a_room_no_earlier_key_holds_is_seeded_from_the_users_copy() {
         vec![SeedEnd {
             room: owner,
             moved: true,
+            fold: false,
             unresolved: Vec::new()
         }]
     );
@@ -3035,6 +3037,7 @@ fn a_silent_earlier_key_costs_no_connection_and_its_late_answer_is_dropped() {
         vec![SeedEnd {
             room: owner,
             moved: false,
+            fold: false,
             unresolved: Vec::new()
         }]
     );
