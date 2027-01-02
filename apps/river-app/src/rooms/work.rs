@@ -2664,9 +2664,9 @@ impl Work {
         t.out = None;
         t.wipe();
         t.reconnects += 1;
-        // A save of sent messages may not cost the session more than one new connection: it is
-        // tried again later on its own pace. Nor may a fold, whose room is in use: the next
-        // start tries it again.
+        // A save of sent messages is sent again on one new connection only, and given up on with a
+        // second: it is tried again later on its own pace. So is a fold, whose room is in use: the
+        // next start tries it again.
         let is_dm = t.is_dm();
         let limit = if is_dm || t.is_fold() {
             1

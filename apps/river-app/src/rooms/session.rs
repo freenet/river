@@ -4251,9 +4251,10 @@ impl Rooms {
     }
 
     /// Start the PUT of what earlier keys add to a room's current key, once the room owes no
-    /// update's answer (the PUT goes to the same key). One that fails waits for the next start.
+    /// update's answer (the PUT goes to the same key), and no task works: behind one, an update
+    /// could still go out first. One that fails waits for the next start.
     fn fold_puts(&mut self) {
-        if self.update_required {
+        if self.update_required || self.outbox.work.busy() {
             return;
         }
         for (owner, entry) in &mut self.folds {
@@ -4281,6 +4282,7 @@ impl Rooms {
                 self.seeding.insert(*owner);
                 // The node may send what it took before it answers: old messages, not news.
                 room.arrivals.synced = false;
+                return;
             }
         }
     }

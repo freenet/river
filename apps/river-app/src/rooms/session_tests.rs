@@ -11714,6 +11714,30 @@ mod rekey_state {
         assert!(matches!(rooms.folds.get(&room.vk()), Some(None)));
     }
 
+    /// While a task works (here, a move of another room) no earlier key is read and no PUT is queued
+    /// behind it.
+    #[test]
+    fn folding_waits_while_a_task_works() {
+        let (mut rooms, room, earlier) = rekeyed(16);
+        let now = Instant::now();
+        start_fold(&mut rooms, &room, &room.state, now);
+        rooms.fold_answer(earlier.id(), Some(&cbor(&with_late(&room))));
+        rooms.folds_connected();
+        let fold = rooms.folds.get_mut(&room.vk()).unwrap().as_mut().unwrap();
+        fold.left.push((*earlier.id(), false));
+        let other = TestRoom::new(17, "B", 1, &["b1"]);
+        let keys = vec![*earlier.id()];
+        let work = &mut rooms.outbox.work;
+        assert!(work.seed(other.vk(), "B".into(), keys, other.state.clone()));
+        assert_eq!(rooms.fold_read(Duration::ZERO, now), None);
+        rooms.fold_puts();
+        assert!(rooms.seeding.is_empty());
+        drive(&mut rooms, now, Ok(()));
+        rooms.seed_ends(&pace(), now);
+        rooms.fold_puts();
+        assert!(rooms.seeding.contains(&room.vk()));
+    }
+
     /// A PUT the node refuses waits for the next start; the room stays live under its current key,
     /// and no move of it starts.
     #[test]
