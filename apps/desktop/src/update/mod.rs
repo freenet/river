@@ -114,9 +114,11 @@
 //! not kept. The timeout is long (two minutes) because a slow machine can take a while to open
 //! a window, and killing a good binary is worse than waiting.
 //!
-//! The apply lock is held from the swap until the launch has finished, and the swap refuses to
-//! run if the installed file is no longer the one this River started as (another River or a
-//! package manager changed it), so a kept "previous" copy is always what it says.
+//! The apply lock (`apply.lock`) is held for the whole of a download, and again from the swap
+//! until the launch has finished, so a second River can neither clear a download in progress nor
+//! swap at the same time. The swap also refuses to run if the installed file is no longer the
+//! one this River started as (another River or a package manager changed it), so a kept
+//! "previous" copy is always what it says.
 //!
 //! The swap is recorded as "probation" in the state file until the new binary confirms. A
 //! new binary that is started by hand (no launcher) and fails to confirm
@@ -248,8 +250,6 @@ pub const CLEAN_EXIT_AFTER: Duration = Duration::from_secs(5);
 pub const MAX_UNCONFIRMED_STARTS: u32 = 2;
 /// The environment variable that carries the handshake file path to the new binary.
 pub const HANDSHAKE_ENV: &str = "RIVER_UPDATE_HANDSHAKE";
-/// How long an apply lock is honoured before it is taken to be left by a crash.
-const LOCK_STALE: Duration = Duration::from_secs(10 * 60);
 /// Leftovers of an interrupted update older than this are deleted.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60 * 60);
 
@@ -1188,50 +1188,36 @@ fn hash_file(mut file: fs::File) -> std::io::Result<([u8; 32], u64)> {
     }
 }
 
-/// A lock file that excludes a second River doing the same swap.
+/// Excludes a second River from downloading or swapping an update at the same time.
+///
+/// Like the update notes' lock ([`state::modify`]), it is an operating-system lock on a file
+/// that is created once and never deleted. The system drops it when its holder exits or crashes,
+/// so its age means nothing: a download may hold it for an hour
+/// ([`net::ARTIFACT_DEADLINE`]), and a file left by a killed River holds nobody up. Rivers
+/// before this scheme held the lock by the file's existence and deleted it afterwards; this one
+/// does not see their hold, and they take the file for a hold until it is ten minutes old.
 #[derive(Debug)]
-struct Lock(PathBuf);
+struct Lock(fs::File);
 
 impl Lock {
     fn take(path: &Path) -> Result<Lock, String> {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Ok(Lock(path.to_path_buf())),
-                // "Permission denied" is what Windows says for a lock file that was deleted a
-                // moment ago and has not gone yet: the same as being held.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    let stale = fs::metadata(path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > LOCK_STALE);
-                    if !stale {
-                        return Err("another River is updating right now".into());
-                    }
-                    let _ = fs::remove_file(path);
-                }
-                Err(e) => return Err(io("couldn't lock the update", e)),
-            }
+        let file = state::open_lock_file(path).map_err(|e| io("couldn't lock the update", e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Lock(file)),
+            Err(fs::TryLockError::WouldBlock) => Err("another River is updating right now".into()),
+            Err(fs::TryLockError::Error(e)) => Err(io("couldn't lock the update", e)),
         }
-        Err("another River is updating right now".into())
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Not left to closing the file: a child process being started at this moment shares the
+        // open file until it execs, and would keep the lock until then.
+        let _ = self.0.unlock();
     }
 }
 

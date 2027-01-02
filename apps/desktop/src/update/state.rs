@@ -175,18 +175,21 @@ fn lock_path(data_dir: &Path) -> PathBuf {
     data_dir.join(format!("{STATE_FILE}.lock"))
 }
 
-/// Open (creating once) the lock file. A file made by another user (a River run as root once)
+/// Open (creating once) a lock file. A file made by another user (a River run as root once)
 /// cannot be opened for writing; locking needs only read access (`flock` works on a read-only
 /// descriptor, `LockFileEx` needs read or write access), so that is tried next.
-fn open_lock(data_dir: &Path) -> Result<fs::File, String> {
-    let lock = lock_path(data_dir);
+pub(super) fn open_lock_file(lock: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    match options.open(&lock) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => fs::File::open(&lock),
+    match options.open(lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => fs::File::open(lock),
         other => other,
     }
-    .map_err(|e| {
+}
+
+fn open_lock(data_dir: &Path) -> Result<fs::File, String> {
+    let lock = lock_path(data_dir);
+    open_lock_file(&lock).map_err(|e| {
         format!(
             "couldn't open the update notes lock {}: {e}",
             lock.display()
