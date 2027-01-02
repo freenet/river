@@ -52,6 +52,7 @@ pub(crate) fn newcomer_marker_count(room: &ed25519_dalek::VerifyingKey) -> usize
     newcomer_limit::marker_count(room)
 }
 mod not_member_notification;
+mod notice_column;
 mod outbox;
 mod outbox_commit;
 pub(crate) use self::outbox_commit::clear_room_now as clear_outbox_for_room_now;
@@ -101,6 +102,7 @@ use self::mobile_message_actions::{MobileActionsEntry, RowTarget};
 use self::mobile_message_sheet::{MobileAction, MobileMessageSheet};
 use self::mobile_surface::MobileSurfaceGuard;
 use self::not_member_notification::NotMemberNotification;
+use self::notice_column::NoticeColumn;
 use self::outbox::{NewMessage, PendingEffect, PendingKind, OUTBOX};
 use self::pending_effects::{apply_pending_effects, own_reaction_after_pending};
 use self::reaction_picker::{ReactionInvoker, ReactionPicker, ReactionSurfaces};
@@ -3897,7 +3899,7 @@ pub fn Conversation() -> Element {
                         let report = initial_sync_error.unwrap();
                         rsx! {
                             {failed_send(room_data)}
-                            div { class: "px-4 mb-4",
+                            NoticeColumn {
                                 WithTooltip {
                                     tip: report.summary.clone(),
                                     copy: report.diagnostics(),
@@ -3912,9 +3914,11 @@ pub fn Conversation() -> Element {
                     Some(room_data) if room_data.is_awaiting_initial_sync() => {
                         rsx! {
                             {failed_send(room_data)}
-                            div { class: "px-4 py-3 mx-4 mb-4 bg-surface rounded-lg text-sm text-text-muted flex items-center gap-3",
-                                SmallDots { test_id: "room-sync-banner-dots" }
-                                span { "Syncing room state from the network. You'll be able to send messages once sync completes." }
+                            NoticeColumn {
+                                div { class: "px-4 py-3 bg-surface rounded-lg text-sm text-text-muted flex items-center gap-3",
+                                    SmallDots { test_id: "room-sync-banner-dots" }
+                                    span { "Syncing room state from the network. You'll be able to send messages once sync completes." }
+                                }
                             }
                         }
                     },
@@ -3925,10 +3929,12 @@ pub fn Conversation() -> Element {
                             // message sent without it would not be admitted.
                             Ok(()) if room_data.missing_room_secret() => rsx! {
                                 {failed_send(room_data)}
-                                div {
-                                    "data-testid": "missing-room-secret-notice",
-                                    class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
-                                    "This private room's key hasn't reached this device yet, so you can't send messages here until it does."
+                                NoticeColumn {
+                                    div {
+                                        "data-testid": "missing-room-secret-notice",
+                                        class: "px-4 py-3 bg-error-bg text-danger rounded-lg text-sm",
+                                        "This private room's key hasn't reached this device yet, so you can't send messages here until it does."
+                                    }
                                 }
                             },
                             Ok(()) if room_data.self_verifying_key().is_some() => {
@@ -4030,10 +4036,12 @@ pub fn Conversation() -> Element {
                             },
                             Err(SendMessageError::UserBanned) => rsx! {
                                 {failed_send(room_data)}
-                                div {
-                                    "data-testid": "banned-notice",
-                                    class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
-                                    "You have been banned from sending messages in this room."
+                                NoticeColumn {
+                                    div {
+                                        "data-testid": "banned-notice",
+                                        class: "px-4 py-3 bg-error-bg text-danger rounded-lg text-sm",
+                                        "You have been banned from sending messages in this room."
+                                    }
                                 }
                             },
                             // Same shape as the banned notice above: the
@@ -4042,10 +4050,12 @@ pub fn Conversation() -> Element {
                             // needs the verifying key, which is what is missing.
                             Err(SendMessageError::IdentityUnavailable) => rsx! {
                                 {failed_send(room_data)}
-                                div {
-                                    "data-testid": "identity-unavailable-notice",
-                                    class: "px-4 py-3 mx-4 mb-4 bg-error-bg text-danger rounded-lg text-sm",
-                                    "This device doesn't hold your key for this room, so you can't send messages here."
+                                NoticeColumn {
+                                    div {
+                                        "data-testid": "identity-unavailable-notice",
+                                        class: "px-4 py-3 bg-error-bg text-danger rounded-lg text-sm",
+                                        "This device doesn't hold your key for this room, so you can't send messages here."
+                                    }
                                 }
                             },
                         }
