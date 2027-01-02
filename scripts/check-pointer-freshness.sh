@@ -24,13 +24,15 @@
 #   2. The 100-byte `state` VERIFIES under the author key in FREENET.md, and
 #      carries that same code_hash and version. Catches a hand-edited hash that
 #      left its signature behind, which check 1 alone would accept.
-#   3. version strictly increased if the record changed since the base commit.
+#   3. version strictly increased if the record changed since the PR forked.
 #      A repeat version is a silent no-op on the network: the contract treats a
 #      stale update as success on purpose, so nothing downstream would tell us.
 #
+# In CI mode it also checks that no record present when the PR forked is gone.
+#
 # Usage:
-#   scripts/check-pointer-freshness.sh                         # HEAD vs working tree
-#   scripts/check-pointer-freshness.sh --ci BASE_SHA HEAD_SHA  # CI mode
+#   scripts/check-pointer-freshness.sh                         # checks 1 and 2 on the working tree
+#   scripts/check-pointer-freshness.sh --ci BASE_SHA HEAD_SHA  # everything, on commits
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -93,16 +95,30 @@ elif [ -n "${1:-}" ]; then
     die "unknown argument '$1' (expected nothing, or --ci BASE_SHA HEAD_SHA)"
 fi
 
-# Write the registry as it was at the base commit to $1. Returns 1 only when the file did
-# not exist there (a new file: nothing to compare). Any other git failure (unknown commit,
-# unreadable object) is fatal: treating it as "absent" would skip the vanish and version
-# checks silently.
-base_toml_to() {
+# The commit the PR forked from, which the base side of every comparison is read at. Not
+# $BASE_SHA: that is the tip of the base branch and may be ahead of the fork, so a record
+# added or re-signed there in the meantime would read as one this PR deleted or rolled back.
+FORK_SHA=""
+if [ "$MODE" = "ci" ]; then
     git rev-parse --verify -q "$BASE_SHA^{commit}" >/dev/null || die "base commit $BASE_SHA is not readable"
+    git rev-parse --verify -q "$HEAD_SHA^{commit}" >/dev/null || die "head commit $HEAD_SHA is not readable"
+    FORK_SHA="$(git merge-base --all "$BASE_SHA" "$HEAD_SHA")" \
+        || die "no common ancestor of base ($BASE_SHA) and head ($HEAD_SHA)"
+    # Two branches merged into each other can have several. Comparing with only one of them
+    # could miss a change made since another.
+    [ "$(wc -l <<<"$FORK_SHA")" -eq 1 ] \
+        || die "this branch has more than one merge base with its base branch, so there is no
+  single registry to compare with. Merge the base branch into it."
+fi
+
+# Write the registry as it was at the fork to $1. Returns 1 only when the file did not exist
+# there (a new file: nothing to compare). Any other git failure is fatal: treating it as
+# "absent" would skip the vanish and version checks silently.
+base_toml_to() {
     local listed
-    listed="$(git ls-tree --name-only "$BASE_SHA" -- "$TOML_REL")" || die "git ls-tree failed for $BASE_SHA"
+    listed="$(git ls-tree --name-only "$FORK_SHA" -- "$TOML_REL")" || die "git ls-tree failed for $FORK_SHA"
     [ -n "$listed" ] || return 1
-    git show "$BASE_SHA:$TOML_REL" > "$1" || die "git show $BASE_SHA:$TOML_REL failed"
+    git show "$FORK_SHA:$TOML_REL" > "$1" || die "git show $FORK_SHA:$TOML_REL failed"
 }
 
 [ -f "$TOML_PATH" ] || die "$TOML_PATH not found"
@@ -130,6 +146,7 @@ if [ "$MODE" = "ci" ]; then
     TOML_PATH="$HEAD_TREE/$(basename "$TOML_PATH")"
     FREENET_MD="$HEAD_TREE/$(basename "$FREENET_MD")"
     echo "== reading the registry and FREENET.md from head ($HEAD_SHA) =="
+    echo "== comparing with the registry where this branch forked ($FORK_SHA) =="
     echo ""
 fi
 
@@ -171,6 +188,17 @@ echo ""
 N="$(record_count)"
 [ "$N" -gt 0 ] || die "no [[record]] blocks in $TOML_PATH"
 
+# Exactly one app_id per record, and no app_id twice. The deleted-record check
+# reads every app_id line, while the per-record checks read only the blocks
+# counted in N. An app_id outside those blocks, or a second one inside a block,
+# would satisfy the first without ever reaching the second. Two records for one
+# app are two claims about a single address.
+[ "$(app_ids_in "$TOML_PATH" | wc -l)" -eq "$N" ] \
+    || die "$TOML_PATH has $N [[record]] blocks but a different number of app_id lines.
+  Each record needs exactly one."
+DUPLICATES="$(app_ids_in "$TOML_PATH" | sort | uniq -d)"
+[ -z "$DUPLICATES" ] || die "more than one record in $TOML_PATH for: $DUPLICATES"
+
 FAILED=0
 
 # ------------------------------------------------- no record may VANISH
@@ -203,7 +231,7 @@ if [ "$MODE" = "ci" ]; then
         done < <(app_ids_in "$BASE_TOML_ALL")
         rm -f "$HEAD_APPS"
         if [ -n "$MISSING" ]; then
-            echo "FAILED: a pointer record present at the base commit is GONE at head:"
+            echo "FAILED: a pointer record present when this branch forked is GONE at head:"
             for m in $MISSING; do echo "    $m"; done
             echo ""
             echo "The address that record published stays live on the network and keeps"
@@ -290,16 +318,14 @@ for i in $(seq 1 "$N"); do
             # and head apps differ, so both records dodge the version gate at
             # once, in a diff where nothing signals "skip me".
             BASE_I="$(index_of_app "$BASE_TOML" "$APP_ID")"
-            BASE_STATE=""
-            BASE_VERSION=""
             if [ -n "$BASE_I" ]; then
                 BASE_STATE="$(field_of_record "$BASE_I" state "$BASE_TOML")"
                 BASE_VERSION="$(field_of_record "$BASE_I" version "$BASE_TOML")"
-            fi
-            if [ -n "$BASE_STATE" ]; then
-                if [ "$BASE_STATE" != "$STATE" ] && [ "$VERSION" -le "$BASE_VERSION" ]; then
+                # `! -gt`, not `-le`: if the base version is missing or not a
+                # number the comparison errors, and must then fail, not pass.
+                if [ "$BASE_STATE" != "$STATE" ] && ! [ "$VERSION" -gt "$BASE_VERSION" ]; then
                     echo "  FAILED: the record changed but version did not increase"
-                    echo "    base ($BASE_SHA): version $BASE_VERSION"
+                    echo "    fork ($FORK_SHA): version $BASE_VERSION"
                     echo "    head ($HEAD_SHA): version $VERSION"
                     echo ""
                     echo "  Publishing at an already-used version is a silent no-op:"
