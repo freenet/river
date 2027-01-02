@@ -12,8 +12,10 @@
 //!   and each Gamma's tombstone; each Alpha is sent into, and the message is read back from the
 //!   room's CURRENT contract key.
 //! - `seed-late <node> <dir> T`: an older build again, after this one ran: create "T Delta" (a late
-//!   write from an earlier generation).
-//! - `load-late <node> <dir> T1,T2,...`: this build must show "T Delta" too, for the last tag.
+//!   write from an earlier generation), and send "T gap" in "T Alpha", which this build has
+//!   already moved to its current contract key.
+//! - `load-late <node> <dir> T1,T2,...`: this build must show "T Delta" and "T gap" too, for the
+//!   last tag, and "T gap" must reach Alpha's CURRENT contract key.
 //!
 //! Only API the older builds also have is used, so the file builds there too.
 
@@ -378,6 +380,10 @@ fn main() {
             let t = tags[0];
             app.create(&name(t, "Delta"));
             app.say(&name(t, "Delta"), &format!("{t} late"));
+            app.until("Alpha is still listed", |app| {
+                app.room(&name(t, "Alpha")).is_some()
+            });
+            app.say(&name(t, "Alpha"), &format!("{t} gap"));
         }
         "load-late" => {
             let t = tags[tags.len() - 1];
@@ -393,6 +399,21 @@ fn main() {
                 stored(authority, &dir, &delta),
                 Some(StoredRoomSlot::Present(_))
             ));
+            // Sent to Alpha's earlier key after Alpha had moved: folded into the current one.
+            let (alpha, gap) = (name(t, "Alpha"), format!("{t} gap"));
+            app.until(
+                "a message an older build sent after the move is shown",
+                |app| app.has_text(&alpha, &gap),
+            );
+            let owner = owner_of(app.room(&alpha).unwrap());
+            let deadline = Instant::now() + STEP;
+            while !current_texts(authority, &dir, &owner).contains(&gap) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{gap:?} never reached {alpha}'s current contract key"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
         other => panic!("unknown mode {other}"),
     }

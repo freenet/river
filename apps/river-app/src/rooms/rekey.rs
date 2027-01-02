@@ -28,12 +28,16 @@
 //!   read that goes unanswered is passed over without a new connection: its answer names a key
 //!   nothing else asks for. `NotFound` is not proof of absence; the PUT is safe because the room
 //!   contract merges.
-//! - **What is left to the web UI.** Folding earlier keys into a current key that already had
-//!   state when this app first followed it (the web UI's owed re-key merge, `rekey_merge`, which
-//!   a carried slot keeps). An owner who uses only this app does not publish the upgrade pointer
-//!   on the old contract. Messages posted to the earlier key between the move's reads and its
-//!   PUT are not folded (the web UI has the same window). While a room moves, the session also
-//!   subscribes to its earlier key: both are GETs of one key, so either answer serves either.
+//! - **A current key that has state already** (someone else moved the room first). People on an
+//!   older River may have written to the earlier key since, this user included until this start, so
+//!   the earlier keys are folded into the current one all the same, once a run, as the web UI's
+//!   owed re-key merge does (`rekey_merge`, which a carried slot keeps). The room is followed
+//!   under its current key meanwhile, and nothing is PUT when they add nothing ([`adds`]).
+//! - **What is left to the web UI.** An owner who uses only this app does not publish the upgrade
+//!   pointer on the old contract. Messages posted to the earlier key between the reads and the
+//!   PUT are not folded until the next start (the web UI has the same window). While a room moves,
+//!   the session also subscribes to its earlier key: both are GETs of one key, so either answer
+//!   serves either.
 
 use std::sync::Arc;
 
@@ -293,6 +297,26 @@ impl Probe {
 
     pub fn owner(&self) -> VerifyingKey {
         self.owner
+    }
+}
+
+/// Whether merging `carried` into `held`, the state under `owner`'s current key, would change it.
+/// True when that can't be told: a PUT that changes nothing does no harm.
+pub fn adds(owner: &VerifyingKey, held: &ChatRoomStateV1, carried: &ChatRoomStateV1) -> bool {
+    let params = ChatRoomParametersV1 { owner: *owner };
+    let bytes = |state: &ChatRoomStateV1| {
+        let normalized = state.normalized(&params).ok()?;
+        let mut out = Vec::new();
+        ciborium::ser::into_writer(&normalized, &mut out).ok()?;
+        Some(out)
+    };
+    let mut merged = held.clone();
+    if merged.merge_from(&params, carried).is_err() {
+        return true;
+    }
+    match (bytes(held), bytes(&merged)) {
+        (Some(before), Some(after)) => before != after,
+        _ => true,
     }
 }
 

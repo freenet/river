@@ -332,13 +332,15 @@ enum Kind {
     /// (`Probe`), then PUT the newest real state found, merged with `local` (`Forward`).
     /// `candidates` are the earlier keys to read, newest first; `owed` those of them a merge is
     /// owed from (the stored key, and the slot's `rekey_merge.owed`): one answering NotFound is
-    /// read again later, as the web UI keeps an owed key until it answered.
+    /// read again later, as the web UI keeps an owed key until it answered. `held` is the state
+    /// the current key has, when it has one: then nothing is PUT unless the result adds to it.
     Seed {
         room: VerifyingKey,
         name: String,
         candidates: Vec<ContractInstanceId>,
         owed: Vec<ContractInstanceId>,
         local: Box<ChatRoomStateV1>,
+        held: Option<Box<ChatRoomStateV1>>,
     },
     /// Refused before it started; never works.
     Refused(String),
@@ -1142,10 +1144,11 @@ impl Work {
         candidates: Vec<ContractInstanceId>,
         local: ChatRoomStateV1,
     ) -> bool {
-        self.seed_owing(room, name, candidates, Vec::new(), local)
+        self.seed_owing(room, name, candidates, Vec::new(), local, None)
     }
 
-    /// [`Work::seed`], with the earlier keys a merge is owed from (`owed`).
+    /// [`Work::seed`], with the earlier keys a merge is owed from (`owed`), and the state the
+    /// current key has, if any (`held`).
     pub fn seed_owing(
         &mut self,
         room: VerifyingKey,
@@ -1153,6 +1156,7 @@ impl Work {
         candidates: Vec<ContractInstanceId>,
         owed: Vec<ContractInstanceId>,
         local: ChatRoomStateV1,
+        held: Option<ChatRoomStateV1>,
     ) -> bool {
         if self
             .tasks
@@ -1171,6 +1175,7 @@ impl Work {
                 candidates,
                 owed,
                 local: Box::new(local),
+                held: held.map(Box::new),
             },
             Step::Probe,
         );
@@ -2724,12 +2729,13 @@ impl Work {
                 // Carrying rooms over is shown while it works, and when it failed with something
                 // to try again. Not once done (the rooms show), and not when River moved on
                 // (halted: the newer build carries them). A move of a room only while it works:
-                // the session tries one that failed again on its own.
+                // the session tries one that failed again on its own. Nor one into a key that has
+                // the room already: it can be used meanwhile.
                 Kind::Carry(_) => match &t.failed {
                     Some((_, retry)) => *retry,
                     None => t.step != Step::Done,
                 },
-                Kind::Seed { .. } => t.running(),
+                Kind::Seed { held, .. } => held.is_none() && t.running(),
                 _ => true,
             })
             .map(Task::view)
@@ -2993,14 +2999,14 @@ fn settle_probe(t: &mut Task, now: Instant) {
             t.carried = Some(state);
             t.unresolved = unresolved;
             t.unresolved.extend(owed_absent(t));
-            t.step = Step::Forward;
+            t.step = forward_or_done(t);
         }
         // Every earlier key answered and none holds the room: the user's copy goes to the
         // current key, as the web UI seeds it. Only a stored room has a copy.
         Found::Local(state) if t.is_seed() => {
             t.carried = Some(state);
             t.unresolved = owed_absent(t);
-            t.step = Step::Forward;
+            t.step = forward_or_done(t);
         }
         Found::Local(_) | Found::Nothing if !t.is_seed() => t.fail(NOT_FOUND, true),
         Found::Local(_) | Found::Nothing => {
@@ -3010,6 +3016,22 @@ fn settle_probe(t: &mut Task, now: Instant) {
             t.fail("Not all of the room's earlier keys answered.", true);
         }
     }
+}
+
+/// Whether what a task carries goes to the room's current key, or that key holds all of it.
+fn forward_or_done(t: &mut Task) -> Step {
+    if let Kind::Seed {
+        room,
+        held: Some(held),
+        ..
+    } = &t.kind
+        && let Some(carried) = &t.carried
+        && !rekey::adds(room, held, carried)
+    {
+        t.carried = None;
+        return Step::Done;
+    }
+    Step::Forward
 }
 
 /// The owed keys of a move that answered NotFound: kept to read again, since NotFound is not
