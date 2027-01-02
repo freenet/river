@@ -19,6 +19,7 @@
 //! Its own component, so an outbox change renders this and not the
 //! conversation around it.
 
+use super::notice_column::NoticeColumn;
 use super::outbox::{Outbox, PendingRow, OUTBOX};
 use super::outbox_commit;
 use super::value_for_room;
@@ -73,63 +74,67 @@ pub fn FailedSendNotice(
         }
     };
 
-    let panel = "mx-4 mb-2 px-4 py-3 bg-surface border border-border rounded-lg text-sm";
+    let panel = "px-4 py-3 bg-surface border border-border rounded-lg text-sm";
     match (shown, author) {
         (Some(Shown::Send(row)), Some(author)) => {
             let id = row.id;
             let reason = row.failed.clone().unwrap_or_default();
             rsx! {
-                div {
-                    "data-testid": "failed-send-notice",
-                    role: "group",
-                    "aria-label": "Message not sent",
-                    class: "{panel}",
-                    if let Some(reply) = row.reply.as_ref() {
-                        div {
-                            "data-testid": "failed-send-reply",
-                            class: "flex items-center gap-2 mb-1.5 text-[13px] text-text-quote",
-                            span { "aria-hidden": "true", class: "flex-shrink-0 inline-flex", {line_icon(REPLY_TARGET_ICON_PATH, 14)} }
-                            span { class: "flex-1 truncate",
-                                span { class: "font-bold text-text-secondary", "Replying to {reply.author_name} " }
-                                "{reply.content_preview}"
+                NoticeColumn { below: "pb-2",
+                    div {
+                        "data-testid": "failed-send-notice",
+                        role: "group",
+                        "aria-label": "Message not sent",
+                        class: "{panel}",
+                        if let Some(reply) = row.reply.as_ref() {
+                            div {
+                                "data-testid": "failed-send-reply",
+                                class: "flex items-center gap-2 mb-1.5 text-[13px] text-text-quote",
+                                span { "aria-hidden": "true", class: "flex-shrink-0 inline-flex", {line_icon(REPLY_TARGET_ICON_PATH, 14)} }
+                                span { class: "flex-1 truncate",
+                                    span { class: "font-bold text-text-secondary", "Replying to {reply.author_name} " }
+                                    "{reply.content_preview}"
+                                }
                             }
                         }
-                    }
-                    p {
-                        "data-testid": "failed-send-text",
-                        class: "max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] select-text text-text-message",
-                        "{row.text}"
-                    }
-                    div { class: "mt-2 flex items-start gap-3",
                         p {
-                            "data-testid": "failed-send-reason",
-                            role: "alert",
-                            class: "flex-1 text-xs text-danger [overflow-wrap:anywhere]",
-                            "Not sent: {reason}. It is kept here until you discard it, or until you can send in this room again."
+                            "data-testid": "failed-send-text",
+                            class: "max-h-40 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] select-text text-text-message",
+                            "{row.text}"
                         }
-                        button {
-                            r#type: "button",
-                            "data-testid": "failed-send-discard-button",
-                            class: "flex-shrink-0 px-3 py-1 rounded-lg border border-border text-xs text-text hover:bg-surface-hover transition-colors",
-                            // Checked again when it runs: a second click, or
-                            // a send the composer took back meanwhile, does
-                            // nothing.
-                            onclick: move |_| outbox_commit::discard_failed_send(room, author, id),
-                            "Discard"
+                        div { class: "mt-2 flex items-start gap-3",
+                            p {
+                                "data-testid": "failed-send-reason",
+                                role: "alert",
+                                class: "flex-1 text-xs text-danger [overflow-wrap:anywhere]",
+                                "Not sent: {reason}. It is kept here until you discard it, or until you can send in this room again."
+                            }
+                            button {
+                                r#type: "button",
+                                "data-testid": "failed-send-discard-button",
+                                class: "flex-shrink-0 px-3 py-1 rounded-lg border border-border text-xs text-text hover:bg-surface-hover transition-colors",
+                                // Checked again when it runs: a second click, or
+                                // a send the composer took back meanwhile, does
+                                // nothing.
+                                onclick: move |_| outbox_commit::discard_failed_send(room, author, id),
+                                "Discard"
+                            }
                         }
                     }
                 }
             }
         }
         (Some(Shown::Unattributed), None) => rsx! {
-            div {
-                "data-testid": "failed-send-notice",
-                role: "status",
-                class: "{panel}",
-                p {
-                    "data-testid": "failed-send-identity-note",
-                    class: "text-text",
-                    "A message written here could not be sent. Restore this room's original identity on this device and it comes back to the composer, to send again. Until then it is kept only until the page reloads."
+            NoticeColumn { below: "pb-2",
+                div {
+                    "data-testid": "failed-send-notice",
+                    role: "status",
+                    class: "{panel}",
+                    p {
+                        "data-testid": "failed-send-identity-note",
+                        class: "text-text",
+                        "A message written here could not be sent. Restore this room's original identity on this device and it comes back to the composer, to send again. Until then it is kept only until the page reloads."
+                    }
                 }
             }
         },
