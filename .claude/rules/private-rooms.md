@@ -297,6 +297,13 @@ bug from #251: newly-joined private-room members render
 because the back-filled blob arrives in a *subsequent* state update that
 the in-memory map never sees.
 
+`recent_messages.actions_state` (edits, deletions, reactions) is not
+serialized either, and every merge or `apply_delta` rebuilds it from PUBLIC
+actions only. So after the secrets, call `RoomData::rebuild_actions_state`, or
+a private room shows deleted messages again and loses its edits and reactions.
+`RoomData::adopt_network_state`, `RoomData::replace_room_state` and
+`Rooms::rebuild_unserialized` do this; use them for a new path.
+
 `repopulate_secrets_from_state` also folds in `room_data.invitation_secrets`
 (secrets carried in the `Invitation` artifact) for versions the contract
 has not yet provided an owner-signed blob for; the owner-signed blob is

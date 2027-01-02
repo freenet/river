@@ -242,19 +242,8 @@ pub async fn handle_get_response(
                         let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
                             return false;
                         };
-                        let params = ChatRoomParametersV1 { owner: owner_vk };
-                        match crate::room_data::merge_converging(
-                            &mut room_data.room_state,
-                            &params,
-                            &retrieved_state,
-                        ) {
-                            Ok(_) => {
-                                room_data.capture_self_membership_data(&params);
-                                let _ = room_data.repopulate_secrets_from_state();
-                                // A DM purge this device signed that the
-                                // network's winning envelope omits.
-                                room_data.heal_own_purges()
-                            }
+                        match room_data.adopt_network_state(retrieved_state) {
+                            Ok(purges_healed) => purges_healed,
                             Err(e) => {
                                 error!(
                                     "Re-accept refresh: failed to merge state for room \
@@ -784,13 +773,7 @@ pub async fn handle_get_response(
 
                     // Rebuild actions_state from action messages (edit, delete, reaction)
                     // This is needed because actions_state is #[serde(skip)] and not serialized
-                    if room_data.is_private() {
-                        // Re-derive with decrypted private action payloads (#310).
-                        room_data.rebuild_private_actions_state();
-                    } else {
-                        // Public room - rebuild from public action messages
-                        room_data.room_state.recent_messages.rebuild_actions_state();
-                    }
+                    room_data.rebuild_actions_state();
                 });
             });
 
@@ -1103,82 +1086,33 @@ pub async fn handle_get_response(
                     let Some(room_data) = rooms.map.get_mut(&owner_vk) else {
                         return false;
                     };
-                    {
-                        let params = ChatRoomParametersV1 { owner: owner_vk };
-
-                        // Note: we intentionally do NOT record receive times here.
-                        // GET responses don't reflect real-time message arrival —
-                        // we don't know when these messages actually propagated
-                        // to our node. Only subscription UPDATE notifications
-                        // capture the true arrival moment.
-
-                        if room_data.is_awaiting_initial_sync() {
-                            // Imported rooms have a placeholder default state
-                            // whose configuration is not signed by the owner.
-                            // A merge would now adopt the network's
-                            // configuration (freenet/river#703), but the
-                            // placeholder holds nothing worth keeping, so the
-                            // state is replaced wholesale.
+                    // Note: we intentionally do NOT record receive times here.
+                    // GET responses don't reflect real-time message arrival:
+                    // we don't know when these messages actually propagated
+                    // to our node. Only subscription UPDATE notifications
+                    // capture the true arrival moment.
+                    //
+                    // For an imported room the member-info heal entry was
+                    // folded into `retrieved_state_for_put` (the PUT payload),
+                    // NOT into `retrieved_state`. So the local `room_state`
+                    // briefly lacks it: self renders as "Unknown" locally
+                    // until the post-PUT subscription delivers the network
+                    // state back. Transient and self-healing.
+                    match room_data.adopt_network_state(retrieved_state) {
+                        Ok(purges_healed) => {
                             info!(
-                                "Replacing placeholder state for imported room {:?} with network state",
+                                "Took in the refreshed state for room {:?}",
                                 MemberId::from(owner_vk)
                             );
-                            // Note: for an imported room the member-info heal
-                            // entry was folded into `retrieved_state_for_put`
-                            // (the PUT payload), NOT into `retrieved_state`.
-                            // So this local `room_state` briefly lacks the
-                            // heal entry — self renders as "Unknown" locally
-                            // until the post-PUT subscription delivers the
-                            // network state back. Transient and self-healing.
-                            room_data.room_state = retrieved_state;
-                            room_data.capture_self_membership_data(&params);
-                            // #251: a refresh/suspension GET on an imported room
-                            // may be the first state arrival carrying our
-                            // encrypted_secrets back-fill. The wholesale
-                            // `room_state = retrieved_state` above does NOT
-                            // touch the in-memory `secrets` HashMap (that's a
-                            // separate #[serde(skip)] field on `RoomData`), so
-                            // any stale entries from a previous state would
-                            // linger; repopulate decrypts whatever versions
-                            // the new state carries for us, and the contains-
-                            // key guard inside the helper makes lingering
-                            // entries from a prior state harmless.
-                            let _ = room_data.repopulate_secrets_from_state();
-                            // A DM purge this device signed that the network's
-                            // winning envelope omits.
-                            room_data.heal_own_purges()
-                        } else {
-                            match crate::room_data::merge_converging(
-                                &mut room_data.room_state,
-                                &params,
-                                &retrieved_state,
-                            ) {
-                                Ok(_) => {
-                                    info!(
-                                        "Successfully merged refreshed state for room {:?}",
-                                        MemberId::from(owner_vk)
-                                    );
-                                    room_data.capture_self_membership_data(&params);
-                                    // #251: the refresh/suspension GET may be
-                                    // the first response carrying a
-                                    // newly-back-filled or newly-rotated
-                                    // encrypted_secrets blob for us. Without
-                                    // this, the in-memory `secrets` map stays
-                                    // stale until the next subscription update.
-                                    let _ = room_data.repopulate_secrets_from_state();
-                                    // A DM purge this device signed that the
-                                    // network's winning envelope omits.
-                                    room_data.heal_own_purges()
-                                }
-                                Err(e) => {
-                                    error!(
-                                        "Failed to merge refreshed state for room {:?}: {}",
-                                        MemberId::from(owner_vk),
-                                        e
-                                    );
-                                    false
-                                }
-                            }
+                            purges_healed
+                        }
+                        Err(e) => {
+                            error!(
+                                "Failed to merge refreshed state for room {:?}: {}",
+                                MemberId::from(owner_vk),
+                                e
+                            );
+                            false
                         }
                     }
                 });
@@ -1807,31 +1741,18 @@ pub(crate) fn merge_recovered_into_room(
     recovered: ChatRoomStateV1,
     owner_vk: ed25519_dalek::VerifyingKey,
 ) -> bool {
-    let params = ChatRoomParametersV1 { owner: owner_vk };
-    if room_data.is_awaiting_initial_sync() {
-        room_data.room_state = recovered;
-    } else {
-        // Merge into a copy and keep it only on success: `merge` applies field
-        // by field and can fail part-way, which must not leave a half-merged
-        // room behind.
-        let current_state = room_data.room_state.clone();
-        let mut merged = current_state.clone();
-        if let Err(e) = crate::room_data::merge_converging(&mut merged, &params, &recovered) {
+    // A purge re-signed here is published with the room's next sync.
+    match room_data.adopt_network_state(recovered) {
+        Ok(_) => true,
+        Err(e) => {
             error!(
                 "Backward probe: failed to merge recovered state for room {:?}: {}",
                 MemberId::from(owner_vk),
                 e
             );
-            return false;
+            false
         }
-        room_data.room_state = merged;
     }
-    room_data.capture_self_membership_data(&params);
-    let _ = room_data.repopulate_secrets_from_state();
-    // A DM purge this device signed that the recovered state's winning
-    // envelope omits (published with the room's next sync).
-    let _ = room_data.heal_own_purges();
-    true
 }
 
 /// Seed the CURRENT contract key with the device's local snapshot as the

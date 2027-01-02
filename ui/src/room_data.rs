@@ -971,9 +971,10 @@ impl RoomData {
     /// edit / delete / reaction carried by a PRIVATE action message is wiped
     /// until a later decrypt-aware rebuild restores it.
     ///
-    /// The network ingestion paths (`apply_delta_inner`,
-    /// `update_room_state_inner`, the GET handler) already follow their
-    /// `apply_delta`/`merge` with a decrypt-aware rebuild. The local
+    /// The subscription paths (`apply_delta_inner`, `update_room_state_inner`)
+    /// follow their `apply_delta`/`merge` with a decrypt-aware rebuild, and a
+    /// whole state from a GET or a backward probe gets one in
+    /// [`Self::adopt_network_state`]. The local
     /// optimistic send/edit/delete/react handlers in `conversation.rs` did
     /// not, which is why an edited private-room message briefly reverted to
     /// its original text whenever a new message (or any other local action)
@@ -1022,6 +1023,55 @@ impl RoomData {
         self.room_state
             .recent_messages
             .rebuild_actions_state_with_decrypted(&decrypted_actions);
+    }
+
+    /// Rebuild `recent_messages.actions_state` from this room's action
+    /// messages, public room or private. `actions_state` is not serialized, so
+    /// a state that came from the network or was normalized lacks the private
+    /// actions, and a decoded one lacks every action, until this runs.
+    pub fn rebuild_actions_state(&mut self) {
+        if self.is_private() {
+            self.rebuild_private_actions_state();
+        } else {
+            self.room_state.recent_messages.rebuild_actions_state();
+        }
+    }
+
+    /// Replace `room_state` wholesale, keeping edits, deletions and reactions
+    /// in effect ([`Self::rebuild_actions_state`]).
+    pub fn replace_room_state(&mut self, state: ChatRoomStateV1) {
+        self.room_state = state;
+        self.rebuild_actions_state();
+    }
+
+    /// Take in a whole `state` fetched from the network (a GET, or what a
+    /// backward probe recovered), and bring everything derived from the room
+    /// state up to date with it. `Ok(true)` when a DM purge this device signed
+    /// was re-signed and the room needs a sync to publish it. On `Err` the
+    /// room is unchanged.
+    ///
+    /// An imported room that has not synced yet holds a placeholder whose
+    /// configuration the owner did not sign. It has nothing worth keeping, so
+    /// the state replaces it; any other room merges the state in.
+    pub fn adopt_network_state(&mut self, state: ChatRoomStateV1) -> Result<bool, String> {
+        let params = self.parameters();
+        if self.is_awaiting_initial_sync() {
+            self.room_state = state;
+        } else {
+            merge_converging(&mut self.room_state, &params, &state)?;
+        }
+        self.capture_self_membership_data(&params);
+        // The state may be the first to carry a back-filled or rotated secret
+        // for us (#251). `secrets` is a separate field that replacing the
+        // state does not touch; entries it already holds are harmless.
+        let _ = self.repopulate_secrets_from_state();
+        // A DM purge this device signed that the network's winning envelope
+        // omits.
+        let purges_healed = self.heal_own_purges();
+        // Last: it reads the secrets, and each step that applies a delta
+        // leaves only the public actions in effect.
+        self.rebuild_actions_state();
+        Ok(purges_healed)
     }
 
     /// Get a reference to the current secret (convenience method)
@@ -3154,6 +3204,15 @@ impl Rooms {
         self.map.insert(owner_vk, room_data);
         info!("🟢 create_new_room_with_name completed successfully, returning owner_vk");
         owner_vk
+    }
+
+    /// After a merge, bring what is not serialized up to date in every room:
+    /// the secrets, then the edits, deletions and reactions they open.
+    pub fn rebuild_unserialized(&mut self) {
+        for room_data in self.map.values_mut() {
+            room_data.repopulate_secrets_from_state();
+            room_data.rebuild_actions_state();
+        }
     }
 
     /// Merge the other Rooms into this Rooms (eg. when Rooms are loaded from storage)
@@ -8202,6 +8261,259 @@ mod tests {
         );
     }
 
+    /// Three messages by the owner, with an edit of the first, a deletion of
+    /// the second and a reaction to the third. `seal` turns an action or a
+    /// text into a message body. Returns the ids of the three.
+    fn push_acted_on_messages(
+        room: &mut RoomData,
+        owner_sk: &SigningKey,
+        text: impl Fn(&str) -> river_core::room_state::message::RoomMessageBody,
+        action: impl Fn(
+            river_core::room_state::content::ActionContentV1,
+        ) -> river_core::room_state::message::RoomMessageBody,
+    ) -> [MessageId; 3] {
+        use river_core::room_state::content::ActionContentV1;
+        use river_core::room_state::message::{AuthorizedMessageV1, MessageV1};
+        let owner_id = MemberId::from(&owner_sk.verifying_key());
+        let start = get_current_system_time();
+        let mut n = 0;
+        let mut push = |content| {
+            let msg = MessageV1 {
+                room_owner: owner_id,
+                author: owner_id,
+                time: (start + std::time::Duration::from_secs(n)).into(),
+                content,
+            };
+            n += 1;
+            let msg = AuthorizedMessageV1::new(msg, owner_sk);
+            let id = msg.id();
+            room.room_state.recent_messages.messages.push(msg);
+            id
+        };
+        let ids = [push(text("one")), push(text("two")), push(text("three"))];
+        push(action(ActionContentV1::edit(ids[0].clone(), "ONE".into())));
+        push(action(ActionContentV1::delete(ids[1].clone())));
+        push(action(ActionContentV1::reaction(
+            ids[2].clone(),
+            "\u{1F44D}".into(),
+        )));
+        ids
+    }
+
+    /// A private room whose edit, deletion and reaction are sealed.
+    fn private_room_with_actions() -> (RoomData, [MessageId; 3]) {
+        use crate::util::ecies::encrypt_with_symmetric_key;
+        use river_core::room_state::content::{
+            TextContentV1, CONTENT_TYPE_TEXT, TEXT_CONTENT_VERSION,
+        };
+        use river_core::room_state::message::RoomMessageBody;
+        let owner_sk = SigningKey::from_bytes(&[61u8; 32]);
+        let mut room = make_private_owner_room(&owner_sk, &SigningKey::from_bytes(&[62u8; 32]));
+        let (secret, version) = room.get_secret().map(|(s, v)| (*s, v)).unwrap();
+        let ids = push_acted_on_messages(
+            &mut room,
+            &owner_sk,
+            |text| {
+                let (ct, nonce) = encrypt_with_symmetric_key(
+                    &secret,
+                    &TextContentV1::new(text.to_string()).encode(),
+                );
+                RoomMessageBody::private(
+                    CONTENT_TYPE_TEXT,
+                    TEXT_CONTENT_VERSION,
+                    ct,
+                    nonce,
+                    version,
+                )
+            },
+            |action| {
+                let (ct, nonce) = encrypt_with_symmetric_key(&secret, &action.encode());
+                RoomMessageBody::private_action(ct, nonce, version)
+            },
+        );
+        room.rebuild_private_actions_state();
+        assert_actions_in_effect(&room, &ids, "fixture");
+        (room, ids)
+    }
+
+    fn assert_actions_in_effect(room: &RoomData, ids: &[MessageId; 3], when: &str) {
+        let recent = &room.room_state.recent_messages;
+        assert_eq!(
+            recent.actions_state.edited_content.get(&ids[0]),
+            Some(&"ONE".to_string()),
+            "edit: {when}"
+        );
+        assert!(recent.is_deleted(&ids[1]), "deletion: {when}");
+        assert!(
+            recent
+                .reactions(&ids[2])
+                .is_some_and(|r| r.contains_key("\u{1F44D}")),
+            "reaction: {when}"
+        );
+    }
+
+    /// `state` as the network returns it: decoded, so with no actions cache.
+    fn as_fetched(state: &ChatRoomStateV1) -> ChatRoomStateV1 {
+        let fetched: ChatRoomStateV1 = crate::util::from_cbor_slice(&to_cbor_vec(state));
+        assert!(fetched.recent_messages.actions_state == Default::default());
+        fetched
+    }
+
+    /// A GET after a wake or a reconnect merges the network's state into the
+    /// room. Private edits, deletions and reactions stay in effect.
+    #[test]
+    fn private_actions_survive_a_refresh_from_the_network() {
+        let (mut room, ids) = private_room_with_actions();
+        let fetched = as_fetched(&room.room_state);
+        room.adopt_network_state(fetched).unwrap();
+        assert_actions_in_effect(&room, &ids, "after a refresh");
+    }
+
+    /// An imported room's first state replaces a placeholder, and the secret
+    /// that opens its actions can become usable in the same step.
+    #[test]
+    fn private_actions_apply_when_an_imported_room_gets_its_state() {
+        let (mut room, ids) = private_room_with_actions();
+        let fetched = as_fetched(&room.room_state);
+        room.room_state = ChatRoomStateV1::default();
+        assert!(room.is_awaiting_initial_sync());
+        room.invitation_secrets = room.secrets.drain().collect();
+        room.current_secret_version = None;
+        room.adopt_network_state(fetched).unwrap();
+        assert_actions_in_effect(&room, &ids, "after an import");
+    }
+
+    /// The same for a public room, whose decoded state has no actions either.
+    #[test]
+    fn public_actions_apply_when_an_imported_room_gets_its_state() {
+        use river_core::room_state::message::RoomMessageBody;
+        let owner_sk = SigningKey::from_bytes(&[63u8; 32]);
+        let mut room = make_private_owner_room(&owner_sk, &SigningKey::from_bytes(&[64u8; 32]));
+        room.room_state = ChatRoomStateV1 {
+            configuration: AuthorizedConfigurationV1::new(
+                Configuration {
+                    owner_member_id: room.owner_id(),
+                    ..Configuration::default()
+                },
+                &owner_sk,
+            ),
+            ..Default::default()
+        };
+        assert!(!room.is_private());
+        let ids = push_acted_on_messages(
+            &mut room,
+            &owner_sk,
+            |text| RoomMessageBody::public(text.to_string()),
+            |action| {
+                use river_core::room_state::content::{
+                    ACTION_CONTENT_VERSION, CONTENT_TYPE_ACTION,
+                };
+                RoomMessageBody::public_raw(
+                    CONTENT_TYPE_ACTION,
+                    ACTION_CONTENT_VERSION,
+                    action.encode(),
+                )
+            },
+        );
+        let fetched = as_fetched(&room.room_state);
+        room.room_state = ChatRoomStateV1::default();
+        room.adopt_network_state(fetched).unwrap();
+        assert_actions_in_effect(&room, &ids, "after an import");
+    }
+
+    /// A sync pass writes the normalized state back to the room, and
+    /// normalizing applies only public actions.
+    #[test]
+    fn private_actions_survive_the_normalized_write_back() {
+        let (mut room, ids) = private_room_with_actions();
+        let normalized = room.room_state.normalized(&room.parameters()).unwrap();
+        assert!(!normalized.recent_messages.is_edited(&ids[0]));
+        room.replace_room_state(normalized);
+        assert_actions_in_effect(&room, &ids, "after the write-back");
+    }
+
+    /// An older delegate's copy merged into a room that is already on screen,
+    /// and one of a room that is not loaded yet.
+    #[test]
+    fn private_actions_survive_an_import_from_an_older_delegate() {
+        for already_loaded in [true, false] {
+            let (live, ids) = private_room_with_actions();
+            let owner = live.owner_vk;
+            let mut stored = live.clone();
+            stored.room_state = as_fetched(&live.room_state);
+            stored.invitation_secrets = stored.secrets.drain().collect();
+            stored.current_secret_version = None;
+            let mut incoming = empty_rooms_for_merge();
+            incoming.map.insert(owner, stored);
+            let mut rooms = empty_rooms_for_merge();
+            if already_loaded {
+                rooms.map.insert(owner, live);
+            }
+            rooms.merge(incoming).unwrap();
+            rooms.rebuild_unserialized();
+            assert_actions_in_effect(&rooms.map[&owner], &ids, "after an import");
+        }
+    }
+
+    /// A state the room refuses changes nothing, its actions included.
+    #[test]
+    fn a_refused_network_state_leaves_the_actions_in_effect() {
+        let (mut room, ids) = private_room_with_actions();
+        let before = room.room_state.clone();
+        let mut bad = as_fetched(&before);
+        // A member record the owner did not sign.
+        bad.members.members.push(AuthorizedMember {
+            member: Member {
+                owner_member_id: room.owner_id(),
+                invited_by: room.owner_id(),
+                member_vk: SigningKey::from_bytes(&[65u8; 32]).verifying_key(),
+            },
+            signature: ed25519_dalek::Signature::from_bytes(&[0; 64]),
+        });
+        assert!(room.adopt_network_state(bad).is_err());
+        assert!(room.room_state == before);
+        assert_actions_in_effect(&room, &ids, "after a refusal");
+    }
+
+    /// The GET handler, the sync pass and the delegate merges are driven by
+    /// signals and a socket no native test has, so this pins that they take
+    /// whole states in through the methods tested above, and that the first two
+    /// never assign `room_state` themselves.
+    #[test]
+    fn every_whole_state_path_rebuilds_the_actions() {
+        let production = |full: &str| -> String {
+            crate::util::strip_comments(full.split("mod tests {").next().unwrap())
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let get = production(include_str!(
+            "components/app/freenet_api/response_handler/get_response.rs"
+        ));
+        // The re-accept refresh, an existing room, and a backward probe.
+        assert_eq!(get.matches("room_data.adopt_network_state(").count(), 3);
+        // The join, which adds the member itself and then rebuilds.
+        assert_eq!(get.matches("room_data.rebuild_actions_state()").count(), 1);
+        let sync = production(include_str!(
+            "components/app/freenet_api/room_synchronizer.rs"
+        ));
+        // Both write-backs of `process_rooms`.
+        assert_eq!(sync.matches("rd.replace_room_state(").count(), 2);
+        for src in [&get, &sync] {
+            assert_eq!(src.matches(".room_state=").count(), 0);
+        }
+        // Rooms merged from a delegate: an import from an older one, and the
+        // load on startup.
+        let import = production(include_str!(
+            "components/app/freenet_api/delegate_migration.rs"
+        ));
+        assert_eq!(import.matches("current.rebuild_unserialized()").count(), 1);
+        let load = production(include_str!(
+            "components/app/freenet_api/response_handler.rs"
+        ));
+        assert_eq!(load.matches("room_data.rebuild_actions_state()").count(), 1);
+    }
+
     /// Fix 1 (#228 PR 2 v2): UI-side `rotate_secret` derives the new
     /// secret deterministically via `key_derivation::derive_room_secret`,
     /// so two replicas (UI + delegate, or two devices) produce the
@@ -9525,19 +9837,10 @@ mod tests {
             ),
             (
                 "ui/src/components/app/freenet_api/response_handler/get_response.rs",
-                // re-accept refresh (freenet/river#367) + pending-invite branch
-                // + existing-room (replace) + existing-room (merge)
-                // + `merge_recovered_into_room`.
-                // The #367 path is the structural re-accept backstop: when a GET
-                // for a pending invite arrives for a room the user is ALREADY in
-                // under their held self_sk, the handler short-circuits to a no-op
-                // refresh (merge + repopulate secrets) instead of a duplicate join.
-                // The last is the freenet/river#292 recovery path and the #769
-                // re-key merge: state recovered from an older contract generation
-                // is adopted into RoomData (placeholder replace or CRDT merge,
-                // one call after either) and its private-room secrets must be
-                // repopulated, exactly like the normal existing-room GET path.
-                5,
+                // The pending-invite branch. The other GET paths go through
+                // `RoomData::adopt_network_state`, pinned by
+                // `every_whole_state_path_rebuilds_the_actions`.
+                1,
                 include_str!("components/app/freenet_api/response_handler/get_response.rs"),
             ),
         ];

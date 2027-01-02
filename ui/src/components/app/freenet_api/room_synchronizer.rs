@@ -1313,7 +1313,7 @@ impl RoomSynchronizer {
                 // Persist the cleaned state back to ROOMS
                 ROOMS.with_mut(|rooms| {
                     if let Some(rd) = rooms.map.get_mut(&room_vk) {
-                        rd.room_state = state.clone();
+                        rd.replace_room_state(state.clone());
                     }
                 });
             }
@@ -1378,7 +1378,7 @@ impl RoomSynchronizer {
             if to_cbor_vec(&normalized) != to_cbor_vec(&state) {
                 ROOMS.with_mut(|rooms| {
                     if let Some(rd) = rooms.map.get_mut(&room_vk) {
-                        rd.room_state = normalized.clone();
+                        rd.replace_room_state(normalized.clone());
                     }
                 });
             }
@@ -2928,10 +2928,11 @@ mod tests {
     }
 
     /// Every GET path that brings network state into a held room re-signs a
-    /// lost DM purge after the state lands: the re-accept refresh, the join,
-    /// the imported-room replacement, the refresh merge and the recovered
-    /// state of a backward probe, and the two whose sync is not otherwise
-    /// marked mark it. None of the calls sits behind a constant condition.
+    /// lost DM purge after the state lands: the join itself, and the re-accept
+    /// refresh, an existing room and the recovered state of a backward probe
+    /// through `RoomData::adopt_network_state`. The two whose sync is not
+    /// otherwise marked mark it. None of the calls sits behind a constant
+    /// condition.
     #[test]
     fn every_get_ingestion_path_heals_own_purges() {
         let raw = include_str!("response_handler/get_response.rs");
@@ -2943,7 +2944,8 @@ mod tests {
             .flat_map(|l| l.chars())
             .filter(|c| !c.is_whitespace())
             .collect();
-        assert_eq!(src.matches("room_data.heal_own_purges()").count(), 5);
+        assert_eq!(src.matches("room_data.heal_own_purges()").count(), 1);
+        assert_eq!(src.matches("room_data.adopt_network_state(").count(), 3);
         assert_eq!(
             src.matches("ifpurges_healed{crate::components::app::mark_needs_sync(owner_vk);}")
                 .count(),

@@ -101,11 +101,11 @@
 //!   bounded because tombstones are RANKED observations (freenet/river#590): a
 //!   room left in a newer generation carries a tombstone that outranks an older
 //!   generation's `Present`, so the merge suppresses the resurrection.
-//! * A walk-recovered room is merged and persisted, and its secrets are
-//!   re-decrypted, but it is NOT run through the sweep's full hydrate
-//!   orchestration (subscriptions, actions_state rebuild) — those complete on
-//!   the next page load. Release 2 (sweep retirement) moves that orchestration
-//!   into the import seam.
+//! * A walk-recovered room is merged and persisted, its secrets are
+//!   re-decrypted and its edits, deletions and reactions applied, but it is
+//!   NOT run through the sweep's full hydrate orchestration (subscriptions),
+//!   which completes on the next page load. Release 2 (sweep retirement) moves
+//!   that orchestration into the import seam.
 //! * `LegacyBridge` is ignored: River's successor store was never written by
 //!   the crate's older generation-keyed `import_secrets_once` API, so there are
 //!   no legacy generation-keyed markers to bridge.
@@ -1390,11 +1390,8 @@ impl RiverImportSeam for LiveImportSeam {
                 let merged = chat_delegate::with_identity_source_ranks(|ranks| {
                     apply_recovered_rooms(current, rooms, source_rank, ranks)
                 });
-                // Re-decrypt secrets for merged rooms (they are #[serde(skip)]),
-                // as the sweep's hydrate does. Idempotent and cheap.
-                for room_data in current.map.values_mut() {
-                    room_data.repopulate_secrets_from_state();
-                }
+                // As the sweep's hydrate does. Idempotent and cheap.
+                current.rebuild_unserialized();
                 crate::components::direct_messages::commit_dm_cutoff_plan(
                     crate::components::direct_messages::dm_cutoff_plan(
                         &incoming_dms,

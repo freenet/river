@@ -37,7 +37,6 @@ use crate::components::app::sync_info::SYNC_INFO;
 use crate::components::app::{CURRENT_ROOM, ROOMS};
 use crate::room_data::CurrentRoom;
 use crate::room_data::{RoomSlot, Rooms, RoomsMeta};
-use crate::util::ecies::decrypt_with_symmetric_key;
 use ciborium::de::from_reader;
 use dioxus::logger::tracing::{debug, error, info, warn};
 use dioxus::prelude::ReadableExt;
@@ -50,8 +49,6 @@ use river_core::chat_delegate::{
     CasStoreResult, ChatDelegateKey, ChatDelegateRequestMsg, ChatDelegateResponseMsg,
     OutboundDmStore,
 };
-use river_core::room_state::message::{MessageId, RoomMessageBody};
-use river_core::room_state::privacy::PrivacyMode;
 use std::collections::HashMap;
 pub use subscribe_response::handle_subscribe_response;
 pub use update_notification::handle_update_notification;
@@ -2174,50 +2171,7 @@ fn hydrate_loaded_rooms_with_authority(
                 // Rebuild actions_state for each loaded room
                 // This is needed because actions_state is #[serde(skip)] and not serialized
                 for room_data in current_rooms.map.values_mut() {
-                    let is_private = room_data
-                        .room_state
-                        .configuration
-                        .configuration
-                        .privacy_mode
-                        == PrivacyMode::Private;
-                    if is_private {
-                        // Decrypt all private action messages using version-aware lookup
-                        let decrypted_actions: HashMap<MessageId, Vec<u8>> = room_data
-                            .room_state
-                            .recent_messages
-                            .messages
-                            .iter()
-                            .filter(|msg| msg.message.content.is_action())
-                            .filter_map(|msg| {
-                                if let RoomMessageBody::Private {
-                                    ciphertext,
-                                    nonce,
-                                    secret_version,
-                                    ..
-                                } = &msg.message.content
-                                {
-                                    // Look up the secret for this message's version
-                                    room_data.get_secret_for_version(*secret_version).and_then(
-                                        |secret| {
-                                            decrypt_with_symmetric_key(secret, ciphertext, nonce)
-                                                .ok()
-                                                .map(|plaintext| (msg.id(), plaintext))
-                                        },
-                                    )
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-
-                        room_data
-                            .room_state
-                            .recent_messages
-                            .rebuild_actions_state_with_decrypted(&decrypted_actions);
-                    } else {
-                        // Public room - rebuild from public action messages
-                        room_data.room_state.recent_messages.rebuild_actions_state();
-                    }
+                    room_data.rebuild_actions_state();
                 }
             }
         });
